@@ -1,14 +1,18 @@
 // Copyright 2026 The ros2ci authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The coordinator's database: the connection, the schema, and every
+//! The coordinator's database: its connections, the schema, and every
 //! query.
 //!
 //! All state lives here. The coordinator process keeps nothing in memory
 //! that it could not read back, so a restart loses nothing.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::ops::Sub;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use ci_postgres::{Config, Connection, Error, Param, Row};
 use ci_protocol::Outcome;
@@ -18,6 +22,11 @@ use crate::repo::{Format, Planned, Repository, Stored};
 /// The advisory lock that marks the one active coordinator. The number is
 /// arbitrary; it only has to be the same in every coordinator.
 const COORDINATOR_LOCK: i64 = 0x726f_7332_6369;
+
+/// How often a new session looks for another coordinator's sessions
+/// before it gives up, and how long it waits between looks.
+const OTHER_HOLDER_LOOKS: u32 = 5;
+const OTHER_HOLDER_WAIT: Duration = Duration::from_millis(100);
 
 /// Schema changes, in order. Each runs once, in its own transaction, and
 /// they only ever move forward: a released migration is never edited.
@@ -195,7 +204,79 @@ const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
 
 pub struct Db {
     config: Config,
-    connection: Mutex<Option<Connection>>,
+    /// What this coordinator's sessions call themselves, so that they
+    /// can tell each other from another coordinator's.
+    name: String,
+    /// At most this many connections are open at once.
+    limit: usize,
+    pool: Mutex<Pool>,
+    /// Signalled when a connection comes back or a place frees up.
+    freed: Condvar,
+    /// The use every thread together has made of the connections.
+    calls: AtomicU64,
+    waited_micros: AtomicU64,
+    held_micros: AtomicU64,
+}
+
+#[derive(Default)]
+struct Pool {
+    /// Connections nobody is using, the last one used on top.
+    idle: Vec<Connection>,
+    /// How many connections exist or are being opened, idle or not.
+    open: usize,
+}
+
+/// A connection out of the pool, or the right to open one. It goes back
+/// when this is dropped, unless it broke.
+struct Lease<'a> {
+    db: &'a Db,
+    connection: Option<Connection>,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        let mut pool = self.db.pool.lock().unwrap_or_else(|e| e.into_inner());
+        match self.connection.take() {
+            Some(connection) if !connection.is_usable() => {
+                pool.open -= 1;
+                // What broke this one has most likely broken the idle
+                // ones too, and each would cost a caller its call.
+                pool.open -= pool.idle.len();
+                pool.idle.clear();
+            }
+            // A panic may have left a transaction open.
+            Some(connection) if !std::thread::panicking() => pool.idle.push(connection),
+            // That, or the connection was never opened.
+            _ => pool.open -= 1,
+        }
+        drop(pool);
+        self.db.freed.notify_all();
+    }
+}
+
+/// How much the database connections were used: how often, how long the
+/// callers waited for one, and how long they then kept it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Use {
+    pub calls: u64,
+    pub waited_micros: u64,
+    pub held_micros: u64,
+}
+
+impl Sub for Use {
+    type Output = Use;
+
+    fn sub(self, earlier: Use) -> Use {
+        Use {
+            calls: self.calls - earlier.calls,
+            waited_micros: self.waited_micros - earlier.waited_micros,
+            held_micros: self.held_micros - earlier.held_micros,
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_USE: Cell<Use> = const { Cell::new(Use { calls: 0, waited_micros: 0, held_micros: 0 }) };
 }
 
 #[derive(Debug, Clone)]
@@ -348,47 +429,150 @@ pub enum Requeue {
 
 impl Db {
     /// Connects, takes the coordinator lock and brings the schema up to
-    /// date.
-    pub fn open(config: Config) -> Result<Db, String> {
+    /// date. No more than `connections` connections are opened.
+    pub fn open(config: Config, connections: usize) -> Result<Db, String> {
         let db = Db {
             config,
-            connection: Mutex::new(None),
+            name: format!("ros2ci coordinator {}", ci_crypto::random_token(8)),
+            limit: connections.max(1),
+            pool: Mutex::new(Pool::default()),
+            freed: Condvar::new(),
+            calls: AtomicU64::new(0),
+            waited_micros: AtomicU64::new(0),
+            held_micros: AtomicU64::new(0),
         };
         db.with(migrate).map_err(|e| e.to_string())?;
         Ok(db)
     }
 
-    /// Runs `body` with the connection, reconnecting first if the last
-    /// use left it broken.
+    /// Runs `body` with a connection of its own. Calls run side by side,
+    /// up to the number of connections, so what must not be interleaved
+    /// with other calls belongs in one transaction that locks its rows.
     pub fn with<T>(
         &self,
         body: impl FnOnce(&mut Connection) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.as_ref().is_some_and(Connection::is_usable) {
-            *guard = None;
-            let mut connection = Connection::connect(&self.config)?;
-            // The lock belongs to the session, so a new session has to
-            // take it again. If another coordinator took it meanwhile,
-            // this one must not carry on beside it.
-            let locked = connection
+        let asked = Instant::now();
+        let mut lease = self.lease();
+        let got = Instant::now();
+        let result = match &mut lease.connection {
+            Some(connection) => body(connection),
+            None => self
+                .connect()
+                .and_then(|connection| body(lease.connection.insert(connection))),
+        };
+        drop(lease);
+        let waited = (got - asked).as_micros() as u64;
+        let held = got.elapsed().as_micros() as u64;
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.waited_micros.fetch_add(waited, Ordering::Relaxed);
+        self.held_micros.fetch_add(held, Ordering::Relaxed);
+        THREAD_USE.with(|cell| {
+            let before = cell.get();
+            cell.set(Use {
+                calls: before.calls + 1,
+                waited_micros: before.waited_micros + waited,
+                held_micros: before.held_micros + held,
+            });
+        });
+        result
+    }
+
+    /// The use this thread has made of the connections so far.
+    pub fn thread_use() -> Use {
+        THREAD_USE.with(Cell::get)
+    }
+
+    /// The use every thread together has made of the connections so far.
+    pub fn total_use(&self) -> Use {
+        Use {
+            calls: self.calls.load(Ordering::Relaxed),
+            waited_micros: self.waited_micros.load(Ordering::Relaxed),
+            held_micros: self.held_micros.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Waits for an idle connection, or for room to open another.
+    fn lease(&self) -> Lease<'_> {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(connection) = pool.idle.pop() {
+                return Lease {
+                    db: self,
+                    connection: Some(connection),
+                };
+            }
+            if pool.open < self.limit {
+                pool.open += 1;
+                return Lease {
+                    db: self,
+                    connection: None,
+                };
+            }
+            pool = self.freed.wait(pool).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Opens a connection and makes its session one of this coordinator's.
+    ///
+    /// Every session holds the coordinator lock, shared, for as long as
+    /// it lives, and is let in only if every other holder is a session
+    /// of this same coordinator. A session checks after it has the lock,
+    /// so of two coordinators that start together at least one sees the
+    /// other; and a session that is in keeps every other coordinator out
+    /// until it ends. So a coordinator that lost all its sessions, and
+    /// finds another in its place, cannot carry on beside it.
+    fn connect(&self) -> Result<Connection, Error> {
+        let another = || {
+            Error::Config(
+                "another coordinator is already running against this database".to_string(),
+            )
+        };
+        let mut connection = Connection::connect(&self.config)?;
+        connection.query(
+            "SELECT set_config('application_name', $1, false)",
+            &[self.name.as_str().into()],
+        )?;
+        let locked = connection
+            .query(
+                "SELECT pg_try_advisory_lock_shared($1)",
+                &[COORDINATOR_LOCK.into()],
+            )?
+            .first()
+            .map(|row| row.bool(0))
+            .transpose()?
+            .unwrap_or(false);
+        if !locked {
+            // Held unshared: a coordinator from before there was a pool.
+            return Err(another());
+        }
+        // A session of this coordinator that is just ending can show
+        // for a moment without its name, so look more than once.
+        for attempt in 0..OTHER_HOLDER_LOOKS {
+            if attempt > 0 {
+                std::thread::sleep(OTHER_HOLDER_WAIT);
+            }
+            let others = connection
                 .query(
-                    "SELECT pg_try_advisory_lock($1)",
-                    &[COORDINATOR_LOCK.into()],
+                    "SELECT count(*) FROM pg_locks l
+                     LEFT JOIN pg_stat_activity a ON a.pid = l.pid
+                     WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+                       AND l.database = (SELECT oid FROM pg_database
+                                         WHERE datname = current_database())
+                       AND l.classid::bigint = $1::bigint >> 32
+                       AND l.objid::bigint = $1::bigint & 4294967295
+                       AND l.pid <> pg_backend_pid()
+                       AND a.application_name IS DISTINCT FROM $2",
+                    &[COORDINATOR_LOCK.into(), self.name.as_str().into()],
                 )?
                 .first()
-                .map(|row| row.bool(0))
-                .transpose()?
-                .unwrap_or(false);
-            if !locked {
-                return Err(Error::Config(
-                    "another coordinator is already running against this database".to_string(),
-                ));
+                .ok_or_else(no_row)?
+                .int(0)?;
+            if others == 0 {
+                return Ok(connection);
             }
-            *guard = Some(connection);
         }
-        let connection = guard.as_mut().expect("the connection was just set");
-        body(connection)
+        Err(another())
     }
 
     /// Records a stored file, replacing any earlier one of that name.

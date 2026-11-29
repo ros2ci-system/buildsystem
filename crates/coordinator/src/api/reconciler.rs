@@ -39,7 +39,7 @@ use ci_json::Value;
 use ci_protocol::Outcome;
 
 use super::{json_ok, read_json, reject, str_field, Coordinator, Reject};
-use crate::db::{ArchivedRelease, Intake, JobStatus, PackageBuild};
+use crate::db::{ArchivedRelease, Db, Intake, JobStatus, PackageBuild, Use};
 use crate::gitrefs;
 
 /// Where a job runs.
@@ -349,6 +349,7 @@ impl Coordinator {
         // queued: a build is queued when the index lists what it
         // depends on.
         let started = Instant::now();
+        let (mine_before, all_before) = (Db::thread_use(), self.db.total_use());
         let mut progress = Vec::new();
         for target in &config.targets {
             progress.push(self.finished_builds(&config, target, &wanted, &mut done)?);
@@ -368,6 +369,7 @@ impl Coordinator {
             done.indexes += usize::from(written);
         }
         let indexed = Instant::now();
+        let (mine_indexed, all_indexed) = (Db::thread_use(), self.db.total_use());
         for (target, progress) in config.targets.iter().zip(progress) {
             self.queue_builds(&config, target, &commit, progress, &distribution, &mut done)?;
         }
@@ -381,6 +383,29 @@ impl Coordinator {
                 (indexed - published).as_millis(),
                 done.queued,
                 indexed.elapsed().as_millis(),
+            );
+            // Where the time went: this thread's turns on the one
+            // database connection, and everybody's.
+            let line = |phase: &str, mine: Use, all: Use| {
+                eprintln!(
+                    "reconciler: step: {phase}: {} database calls, waited {} ms for the connection, used it for {} ms; all callers: {} calls, waited {} ms, used it for {} ms",
+                    mine.calls,
+                    mine.waited_micros / 1000,
+                    mine.held_micros / 1000,
+                    all.calls,
+                    all.waited_micros / 1000,
+                    all.held_micros / 1000,
+                );
+            };
+            line(
+                "before queueing",
+                mine_indexed - mine_before,
+                all_indexed - all_before,
+            );
+            line(
+                "queueing",
+                Db::thread_use() - mine_indexed,
+                self.db.total_use() - all_indexed,
             );
         }
         Ok(())

@@ -61,6 +61,8 @@ option, so that the password does not show in the process list.
   --retry-backoff-seconds <n>
                              Delay before the first retry; it doubles each
                              time. Default 30.
+  --database-connections <n> How many connections to the database may be
+                             open at once. Default 8.
 ";
 
 struct Options {
@@ -73,6 +75,7 @@ struct Options {
     signing_key: Option<PathBuf>,
     settings_numbers: [i64; 5],
     reconcile_interval: u64,
+    database_connections: usize,
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
@@ -84,6 +87,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut repo_listen = None;
     let mut signing_key = None;
     let mut reconcile_interval = 5;
+    let mut database_connections = 8;
     // lease, report interval, claim interval, max failures, backoff
     let mut numbers = [60i64, 10, 3, 3, 30];
     let mut iter = args.iter();
@@ -108,6 +112,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--repo-listen" => repo_listen = Some(value()?),
             "--signing-key" => signing_key = Some(PathBuf::from(value()?)),
             "--reconcile-interval-seconds" => reconcile_interval = number(value()?)? as u64,
+            "--database-connections" => database_connections = number(value()?)? as usize,
             "--lease-seconds" => numbers[0] = number(value()?)?,
             "--report-interval-seconds" => numbers[1] = number(value()?)?,
             "--claim-interval-seconds" => numbers[2] = number(value()?)?,
@@ -131,6 +136,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         repo_listen,
         signing_key,
         reconcile_interval,
+        database_connections,
         settings_numbers: numbers,
     })
 }
@@ -188,7 +194,7 @@ fn run(args: &[String]) -> Result<(), String> {
         reconciling: std::sync::Mutex::new(()),
         reconcile_millis: std::sync::atomic::AtomicU64::new(0),
         forges: ci_net::Connector::with_public_roots(None).map_err(|e| e.to_string())?,
-        db: db::Db::open(database)?,
+        db: db::Db::open(database, options.database_connections)?,
         settings: Settings {
             data_dir: options.data_dir.clone(),
             lease_seconds: lease,

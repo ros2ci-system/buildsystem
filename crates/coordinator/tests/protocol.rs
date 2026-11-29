@@ -9,6 +9,7 @@
 //! may create databases. Each test gets its own database and its own
 //! coordinator process, and drops the database afterwards.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -1072,6 +1073,102 @@ fn only_one_coordinator_runs_against_a_database() {
     let mut message = String::new();
     std::io::Read::read_to_string(&mut second.stderr.take().unwrap(), &mut message).unwrap();
     assert!(message.contains("another coordinator"), "{message}");
+}
+
+/// The coordinator's sessions in its database, by what they call
+/// themselves.
+fn coordinator_sessions(c: &Coordinator) -> Vec<String> {
+    let config = ci_postgres::Config::parse(&c.database_url).unwrap();
+    let mut connection = ci_postgres::Connection::connect(&config).unwrap();
+    connection
+        .query(
+            "SELECT application_name FROM pg_stat_activity
+             WHERE datname = current_database() AND pid <> pg_backend_pid()",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.text(0).unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn jobs_claimed_at_the_same_moment_go_to_one_worker_each() {
+    let Some(c) = Coordinator::start(&["--database-connections", "4"]) else {
+        return;
+    };
+    let submitted: BTreeSet<i64> = (0..60)
+        .map(|_| c.submit("default", "linux", "amd64"))
+        .collect();
+    let claimed: Vec<(i64, i64)> = thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    let session = c.register("default", "linux", "amd64");
+                    let mut mine = Vec::new();
+                    while let Some(job) = c.claim(&session) {
+                        mine.push(job);
+                    }
+                    mine
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    assert_eq!(claimed.len(), 60, "every job was claimed, and only once");
+    assert_eq!(
+        claimed.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>(),
+        submitted
+    );
+    assert!(claimed.iter().all(|(_, attempt)| *attempt == 1));
+
+    // The calls ran over several sessions, no more than allowed, and
+    // all of them this one coordinator's.
+    let sessions = coordinator_sessions(&c);
+    assert!(
+        (2..=4).contains(&sessions.len()),
+        "{} sessions",
+        sessions.len()
+    );
+    assert!(sessions[0].starts_with("ros2ci coordinator "));
+    assert!(sessions.iter().all(|name| *name == sessions[0]));
+}
+
+#[test]
+fn a_session_that_is_not_its_own_keeps_a_coordinator_out() {
+    let Some(mut c) = Coordinator::start(&[]) else {
+        return;
+    };
+    c.stop();
+    let config = ci_postgres::Config::parse(&c.database_url).unwrap();
+    // First as a coordinator from before there was a pool held the
+    // lock, then as a session of another coordinator of today does.
+    for take in ["pg_advisory_lock", "pg_advisory_lock_shared"] {
+        let mut other = ci_postgres::Connection::connect(&config).unwrap();
+        other
+            .query(&format!("SELECT {take}($1)"), &[0x726f_7332_6369i64.into()])
+            .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_ci-coordinator"))
+            .env("CI_DATABASE_URL", &c.database_url)
+            .arg("--data-dir")
+            .arg(&c.data_dir)
+            .arg("--worker-listen")
+            .arg("127.0.0.1:0")
+            .arg("--admin-listen")
+            .arg("127.0.0.1:0")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{take}");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains("another coordinator"), "{take}: {message}");
+    }
+    // With those sessions gone it starts again.
+    c.process = Some(c.spawn());
+    c.wait_until_listening();
+    assert_eq!(c.admin("GET", "/admin/v1/workers", None).0, 200);
 }
 
 #[test]

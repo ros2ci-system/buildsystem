@@ -370,7 +370,7 @@ parameter that says what to pretend to build;
 below were made with, for repositories named `scale-resolute`,
 `scale-trixie` and `scale-el10`.
 
-Measured on 2026-11-26 with 2,000 packages in 690 repositories on 5
+Measured on 2026-11-28 with 2,000 packages in 690 repositories on 5
 targets (three apt, two RPM, in three repositories), 100 stand-in
 workers, and the coordinator and PostgreSQL 17 together on one machine
 with 4 cores and 8 GB of memory:
@@ -378,25 +378,42 @@ with 4 cores and 8 GB of memory:
 | | Full build from nothing | New version of the lowest package |
 |---|---|---|
 | Builds | 10,000 | 9,605, which is every build that depends on it and no other |
-| Time | 9 min 45 s | 9 min 30 s |
-| Coordinator | 88 s of processor time, 189 MB at its largest | 90 s, 199 MB |
-| PostgreSQL | 107 s of processor time, 396,000 transactions | 106 s, 368,000 transactions |
-| Database size | 9 MB to 245 MB | 246 MB to 442 MB |
-| Longest step of the reconciler | 32 s, to queue 960 builds | 33 s |
+| Time | 7 min | 7 min |
+| Coordinator | 99 s of processor time, 193 MB at its largest | 101 s, 204 MB |
+| PostgreSQL | 106 s of processor time, 388,000 transactions | 107 s, 361,000 transactions |
+| Database size | 9 MB to 246 MB | 246 MB to 449 MB |
+| Longest step of the reconciler | 16 s, to queue 960 builds | 16 s |
 
 In both, every build was queued only after the builds it depends on
 were published and listed in the index. The time is the reconciler's:
-the dependency chain is 42 packages long, each link needs a step, and a
-step that queues hundreds of builds waits its turn at the database
-behind the stand-in workers, which all answer at once as real ones do
-not. With nothing to do, a step takes 0.2 s.
+the dependency chain is 42 packages long and each link needs a step.
+With nothing to do, a step takes 0.2 s.
+
+How many connections the coordinator may open to the database
+(`--database-connections`) decides how long a step that queues hundreds
+of builds waits behind the stand-in workers, which all answer at once as
+real ones do not. The same test with 1, 4 and 8 connections:
+
+| Connections | 1 | 4 | 8 |
+|---|---|---|---|
+| Full build | 9 min 45 s | 7 min 30 s | 7 min |
+| Mass rebuild | 9 min 30 s | 7 min 45 s | 7 min |
+| Longest step | 33 s | 20 s | 16 s |
+| Queueing a build | 32.9 ms | 15.7 ms | 12.5 ms |
+| of which waiting for a connection | 24.2 ms | 5.1 ms | 1.7 ms |
+| Worker calls that were dropped and made again | 3,288 | 3,164 | 1,699 |
+
+The reconciler logs, with each step that did something, how long it
+waited for a connection and how long it used one, beside the same for
+all callers together. With 8 connections the machine's four processors
+are the limit, not the connections.
 
 What the database grows by is the jobs: each build job carries the list
 of the distribution's 690 releases, about 110 kB, which the database
 stores in about 16 kB. Nothing removes old jobs yet.
 
-About 2% of the stand-in workers' calls found the coordinator's
-connection queue full, were closed, and were made again. None was lost.
+The dropped calls are those that found the coordinator's connection
+queue full; they were closed and made again, and none was lost.
 
 ### What has been tested where
 
