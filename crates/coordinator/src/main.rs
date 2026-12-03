@@ -50,6 +50,9 @@ option, so that the password does not show in the process list.
   --reconcile-interval-seconds <n>
                              How often the reconciler takes a step.
                              Default 5.
+  --main-records-kept <n>    How many of the last promotions of main keep
+                             their packages stored, so that main can be
+                             set back to them. Default 3.
   --lease-seconds <n>        How long a job stays claimed without a Report.
                              Default 60.
   --report-interval-seconds <n>
@@ -76,6 +79,7 @@ struct Options {
     settings_numbers: [i64; 5],
     reconcile_interval: u64,
     database_connections: usize,
+    main_records_kept: i64,
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
@@ -88,6 +92,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut signing_key = None;
     let mut reconcile_interval = 5;
     let mut database_connections = 8;
+    let mut main_records_kept = 3;
     // lease, report interval, claim interval, max failures, backoff
     let mut numbers = [60i64, 10, 3, 3, 30];
     let mut iter = args.iter();
@@ -113,6 +118,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--signing-key" => signing_key = Some(PathBuf::from(value()?)),
             "--reconcile-interval-seconds" => reconcile_interval = number(value()?)? as u64,
             "--database-connections" => database_connections = number(value()?)? as usize,
+            "--main-records-kept" => main_records_kept = number(value()?)?,
             "--lease-seconds" => numbers[0] = number(value()?)?,
             "--report-interval-seconds" => numbers[1] = number(value()?)?,
             "--claim-interval-seconds" => numbers[2] = number(value()?)?,
@@ -137,6 +143,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         signing_key,
         reconcile_interval,
         database_connections,
+        main_records_kept,
         settings_numbers: numbers,
     })
 }
@@ -203,6 +210,7 @@ fn run(args: &[String]) -> Result<(), String> {
             max_infrastructure_failures: max_failures,
             retry_backoff_seconds: backoff,
             max_artifact_bytes: 16 * 1024 * 1024 * 1024,
+            main_records_kept: options.main_records_kept,
         },
     });
 

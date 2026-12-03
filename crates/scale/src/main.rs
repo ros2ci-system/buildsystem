@@ -40,10 +40,13 @@ Usage: ci-scale <command> [options]
 
   run --distribution <file> --coordinator <url> --git-listen <addr>
       --workers <os>:<arch>:<count>:<token file> ... [--job-millis <n>]
+      [--fail-file <file>]
       Stands in for the rosdistro's git server, which answers at
       http://<addr>/rosdistro.git with one branch, main, and for workers.
       A worker's pool is that of its token. Jobs finish at once, or after
-      --job-millis. Runs until stopped.
+      --job-millis. The builds of the packages named in the fail file,
+      one a line, fail; the file is read for every build, so it can
+      change while this runs. Runs until stopped.
 
 The package build jobs must carry a parameter named scale that says what
 to pretend to build: an object with format (deb or rpm), suffix (what
@@ -221,6 +224,7 @@ fn stand_in(options: &Options) -> Result<(), String> {
         distribution_path: PathBuf::from(path),
         distribution: RwLock::new(Arc::new(distribution)),
         job_time: Duration::from_millis(options.number("job-millis", 0)?),
+        fail_path: options.get("fail-file").map(PathBuf::from),
         counters: Counters::default(),
     });
     shared.follow_distribution();

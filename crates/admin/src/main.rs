@@ -84,9 +84,9 @@ Commands:
       to build for. From then on it takes in each new rosdistro commit
       and builds and publishes what is missing, in dependency order.
   reconcile-status [--all] [--json]
-      Shows the rosdistro commit being built from and the state of the
-      packages of each target. Without --all, only packages that are not
-      up to date are listed.
+      Shows the rosdistro commit being built from, the state of the
+      packages of each target, and where its testing stage stands.
+      Without --all, only packages that are not up to date are listed.
   reconcile-now
       Makes the reconciler take the rosdistro in again now, even if its
       commit has not changed.
@@ -106,8 +106,33 @@ Commands:
       name for apt (resolute), the dist tag for RPM (.el10). Source
       packages are taken from the builds of the source architecture. An
       apt repository needs its suite.
-  repository <name>
-      Prints a repository's settings and what is published in it, as JSON.
+      A repository has three stages, each a whole signed repository of
+      its own: <name>/building, which holds every build as soon as it is
+      published and is what package builds read; <name>/testing, which
+      the coordinator brings up to date when a target has no build
+      queued or running; and <name>/main, which only promote changes.
+  repository <name> [--stage building|testing|main]
+      Prints a repository's settings and what its building stage lists,
+      as JSON. With --stage, prints what that stage lists.
+  promote [--to <record>] [--yes] [--all]
+      Makes main list what testing lists, on every target of the
+      distribution together. It first shows what would be added, updated
+      and removed on each target, and asks before it does anything; --yes
+      answers for you. With --to, sets main back to what it listed after
+      an earlier promotion instead. Each promotion is recorded with who
+      made it, and the packages of the last few records stay stored so
+      that main can be set back to them. --all lists every package that
+      changes, not the first twenty of each kind.
+  promotions [--stage testing|main]
+      Lists the records of promotions, the newest first: main's unless
+      --stage says testing's.
+  promotion <record>
+      Prints one record with the list of builds it left, as JSON.
+  hold-testing <target> [--reason <text>]
+      Holds the testing stage of a target: nothing is promoted to it
+      until release-testing.
+  release-testing <target>
+      Lifts the hold on a target's testing stage.
   repository-key <name>
       Prints the public key that a repository's index is signed with.
   next-revision --repository <name> --package <package> --version <version>
@@ -116,9 +141,14 @@ Commands:
       Give it to the build as its revision.
   publish --repository <name> --job <job-id> --package <package>
           --version <version> --revision <n> --name <name> [--name <name>]
-      Publishes the packages a successful job built. Each --name is a
-      binary or source package name the build may publish; anything else
-      the job built, or a version other than the one stated, is refused.
+          [--built-against <package>=<version>-<n> | --built-against none]
+      Publishes the packages a successful job built, into the building
+      stage. Each --name is a binary or source package name the build
+      may publish; anything else the job built, or a version other than
+      the one stated, is refused. Each --built-against names the build
+      of a dependency that this one was built against, or none says it
+      has no such dependency. A build published without either is never
+      promoted to testing, because nothing says what it belongs beside.
 
   --admin-url <url>    The coordinator's admin API. Defaults to the
                        CI_ADMIN_URL environment variable, then to
@@ -771,6 +801,19 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                     packages.len(),
                     counts.join(", ")
                 );
+                if let Some(testing) = target.get("testing") {
+                    println!(
+                        "  testing: {}{}",
+                        match word(testing, "status").as_str() {
+                            "" => "not looked at yet".to_string(),
+                            status => status.to_string(),
+                        },
+                        match word(testing, "promoted_at").as_str() {
+                            "" => String::new(),
+                            at => format!("; last promoted {at}"),
+                        }
+                    );
+                }
                 for package in packages {
                     let state = word(&package, "state");
                     if state == "up_to_date" && !all {
@@ -829,11 +872,25 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
         }
         "repository" | "repository-key" => {
             let (options, positional) = parse_args(args, &[])?;
-            only_options(&options, &[])?;
+            only_options(
+                &options,
+                if command == "repository" {
+                    &["stage"]
+                } else {
+                    &[]
+                },
+            )?;
             let name = positional.first().ok_or("a repository name is required")?;
+            let stage = match option(&options, "stage") {
+                Ok(stage) => format!("/stages/{}", ci_http::percent_encode(stage)),
+                Err(_) => String::new(),
+            };
             let status = admin.json(
                 "GET",
-                &format!("/admin/v1/repositories/{}", ci_http::percent_encode(name)),
+                &format!(
+                    "/admin/v1/repositories/{}{stage}",
+                    ci_http::percent_encode(name)
+                ),
                 None,
             )?;
             if command == "repository" {
@@ -886,6 +943,7 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                     "version",
                     "revision",
                     "name",
+                    "built-against",
                 ],
             )?;
             if !positional.is_empty() {
@@ -900,19 +958,38 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                 .iter()
                 .filter(|(name, _)| name == "name")
                 .map(|(_, value)| value.as_str());
+            let mut body = vec![
+                ("job_id", Value::Int(number("job")?)),
+                ("package", Value::from(option(&options, "package")?)),
+                ("version", Value::from(option(&options, "version")?)),
+                ("revision", Value::Int(number("revision")?)),
+                ("names", Value::strings(names)),
+            ];
+            let against: Vec<&str> = options
+                .iter()
+                .filter(|(name, _)| name == "built-against")
+                .map(|(_, value)| value.as_str())
+                .collect();
+            if !against.is_empty() {
+                let mut builds = Vec::new();
+                for build in against.iter().filter(|build| **build != "none") {
+                    let (package, build) = build
+                        .split_once('=')
+                        .ok_or("--built-against needs <package>=<version>-<n>, or none")?;
+                    builds.push((package, Value::from(build)));
+                }
+                if builds.len() != against.len() && against.len() != 1 {
+                    return Err("--built-against none stands alone".to_string());
+                }
+                body.push(("built_against", Value::object(builds)));
+            }
             let reply = admin.json(
                 "POST",
                 &format!(
                     "/admin/v1/repositories/{}/publish",
                     ci_http::percent_encode(option(&options, "repository")?)
                 ),
-                Some(&Value::object([
-                    ("job_id", Value::Int(number("job")?)),
-                    ("package", Value::from(option(&options, "package")?)),
-                    ("version", Value::from(option(&options, "version")?)),
-                    ("revision", Value::Int(number("revision")?)),
-                    ("names", Value::strings(names)),
-                ])),
+                Some(&Value::object(body)),
             )?;
             for file in reply
                 .get("files")
@@ -921,6 +998,189 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
             {
                 println!("{}", file.as_str().unwrap_or_default());
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        "promote" => {
+            let (options, positional) = parse_args(args, &["yes", "all"])?;
+            only_options(&options, &["to", "yes", "all"])?;
+            if !positional.is_empty() {
+                return Err(format!("unexpected argument {:?}", positional[0]));
+            }
+            let has = |flag: &str| options.iter().any(|(name, _)| name == flag);
+            let to = match option(&options, "to") {
+                Ok(text) => Value::Int(
+                    text.parse()
+                        .map_err(|_| "--to needs the number of a record".to_string())?,
+                ),
+                Err(_) => Value::Null,
+            };
+            let shown = admin.json(
+                "POST",
+                "/admin/v1/promotions",
+                Some(&Value::object([("to", to.clone())])),
+            )?;
+            let list = |value: &Value, name: &str| -> Vec<String> {
+                value
+                    .get(name)
+                    .and_then(Value::as_array)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            };
+            let word = |value: &Value, name: &str| {
+                value
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            match &to {
+                Value::Null => println!("Main would list what testing lists now:"),
+                to => println!("Main would be set back to record {}:", to.to_json()),
+            }
+            for target in shown
+                .get("targets")
+                .and_then(Value::as_array)
+                .unwrap_or_default()
+            {
+                let kinds = [
+                    ("added", list(target, "added")),
+                    ("updated", list(target, "updated")),
+                    ("removed", list(target, "removed")),
+                ];
+                println!(
+                    "{} ({} {}): {} added, {} updated, {} removed",
+                    match word(target, "target").as_str() {
+                        "" => "no target now".to_string(),
+                        name => name.to_string(),
+                    },
+                    word(target, "repository"),
+                    word(target, "arch"),
+                    kinds[0].1.len(),
+                    kinds[1].1.len(),
+                    kinds[2].1.len()
+                );
+                for (kind, lines) in &kinds {
+                    let limit = if has("all") { lines.len() } else { 20 };
+                    for line in lines.iter().take(limit) {
+                        println!("  {kind:<8} {line}");
+                    }
+                    if lines.len() > limit {
+                        println!(
+                            "  {kind:<8} ... and {} more; --all lists them",
+                            lines.len() - limit
+                        );
+                    }
+                }
+            }
+            if shown.get("changes").and_then(Value::as_i64) == Some(0) {
+                println!("Nothing would change.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            if !has("yes") {
+                print!("Change main now? Type yes to go on: ");
+                io::stdout().flush().map_err(|e| e.to_string())?;
+                let mut answer = String::new();
+                io::stdin()
+                    .read_line(&mut answer)
+                    .map_err(|e| e.to_string())?;
+                if answer.trim() != "yes" {
+                    println!("Nothing was changed.");
+                    return Ok(ExitCode::from(1));
+                }
+            }
+            let done = admin.json(
+                "POST",
+                "/admin/v1/promotions",
+                Some(&Value::object([
+                    ("to", to),
+                    ("mark", Value::from(word(&shown, "mark"))),
+                ])),
+            )?;
+            println!(
+                "Main was changed. This is record {}.",
+                done.get("record").and_then(Value::as_i64).unwrap_or(0)
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        "promotions" => {
+            let (options, positional) = parse_args(args, &[])?;
+            only_options(&options, &["stage"])?;
+            if !positional.is_empty() {
+                return Err(format!("unexpected argument {:?}", positional[0]));
+            }
+            let stage = option(&options, "stage").unwrap_or("main");
+            let reply = admin.json(
+                "GET",
+                &format!(
+                    "/admin/v1/promotions/stages/{}",
+                    ci_http::percent_encode(stage)
+                ),
+                None,
+            )?;
+            for record in reply
+                .get("promotions")
+                .and_then(Value::as_array)
+                .unwrap_or_default()
+            {
+                let word = |name: &str| record.get(name).and_then(Value::as_str).unwrap_or("");
+                let number = |name: &str| record.get(name).and_then(Value::as_i64);
+                let mut line = format!(
+                    "{:>5}  {}  {}  by {}: {}",
+                    number("record").unwrap_or(0),
+                    word("at"),
+                    match (word("kind"), number("set_back_to")) {
+                        ("set_back", Some(to)) => format!("set back to {to}"),
+                        _ => "promoted".to_string(),
+                    },
+                    word("admin"),
+                    word("summary"),
+                );
+                if stage == "main" {
+                    line.push_str(&match number("builds_no_longer_stored") {
+                        Some(0) | None => String::new(),
+                        Some(missing) => format!(
+                            " ({missing} of its {} builds are no longer stored)",
+                            number("builds").unwrap_or(0)
+                        ),
+                    });
+                }
+                println!("{line}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "promotion" => {
+            let (options, positional) = parse_args(args, &[])?;
+            only_options(&options, &[])?;
+            let record: i64 = positional
+                .first()
+                .and_then(|text| text.parse().ok())
+                .ok_or("the number of a record is required")?;
+            let reply = admin.json("GET", &format!("/admin/v1/promotions/{record}"), None)?;
+            print!("{}", reply.to_json_pretty());
+            Ok(ExitCode::SUCCESS)
+        }
+        "hold-testing" | "release-testing" => {
+            let (options, positional) = parse_args(args, &[])?;
+            let held = command == "hold-testing";
+            only_options(&options, if held { &["reason"] } else { &[] })?;
+            let target = positional.first().ok_or("a target is required")?;
+            admin.json(
+                "POST",
+                &format!(
+                    "/admin/v1/reconciler/targets/{}/hold",
+                    ci_http::percent_encode(target)
+                ),
+                Some(&Value::object([
+                    ("held", Value::Bool(held)),
+                    (
+                        "reason",
+                        Value::from(option(&options, "reason").unwrap_or("")),
+                    ),
+                ])),
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         other => Err(format!("unknown command {other:?}; see ci-admin --help")),

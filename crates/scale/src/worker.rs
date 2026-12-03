@@ -51,6 +51,9 @@ pub struct Shared {
     pub distribution_path: PathBuf,
     pub distribution: RwLock<Arc<Distribution>>,
     pub job_time: Duration,
+    /// A file that names the packages whose builds are to fail, one a
+    /// line. It is read for every build, so it can change during a run.
+    pub fail_path: Option<PathBuf>,
     pub counters: Counters,
 }
 
@@ -240,10 +243,22 @@ impl Shared {
                 answers::source_archive(&distribution, parameters),
                 &self.counters.archives,
             ),
-            _ => (
-                answers::package_build(&distribution, parameters, arch),
-                &self.counters.builds,
-            ),
+            _ => {
+                let package = parameters
+                    .get("package")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let fails = self.fail_path.as_ref().is_some_and(|path| {
+                    fs::read_to_string(path)
+                        .is_ok_and(|names| names.lines().any(|name| name.trim() == package))
+                });
+                let answer = if fails {
+                    Err(format!("{package} was told to fail"))
+                } else {
+                    answers::package_build(&distribution, parameters, arch)
+                };
+                (answer, &self.counters.builds)
+            }
         };
         let report = |offset: i64, chunk: &[u8]| {
             self.post(

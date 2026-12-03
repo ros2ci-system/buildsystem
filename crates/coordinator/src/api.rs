@@ -48,6 +48,9 @@ pub struct Settings {
     pub retry_backoff_seconds: i64,
     /// Largest single artifact accepted.
     pub max_artifact_bytes: u64,
+    /// How many of the last records of main keep their builds stored,
+    /// so that main can be set back to them.
+    pub main_records_kept: i64,
 }
 
 pub struct Coordinator {
@@ -634,6 +637,15 @@ impl Coordinator {
             }
             ("POST", ["admin", "v1", "repositories", name, "publish"]) => {
                 self.publish(&admin, name, request)
+            }
+            ("GET", ["admin", "v1", "repositories", name, "stages", stage]) => {
+                self.stage_status(name, stage)
+            }
+            ("POST", ["admin", "v1", "promotions"]) => self.promote(&admin, request),
+            ("GET", ["admin", "v1", "promotions", "stages", stage]) => self.list_promotions(stage),
+            ("GET", ["admin", "v1", "promotions", id]) => self.promotion_record(id),
+            ("POST", ["admin", "v1", "reconciler", "targets", target, "hold"]) => {
+                self.hold_testing(&admin, target, request)
             }
             _ => Err(reject(404, "not found")),
         }

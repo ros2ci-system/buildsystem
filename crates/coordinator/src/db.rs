@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use ci_postgres::{Config, Connection, Error, Param, Row};
 use ci_protocol::Outcome;
 
-use crate::repo::{Format, Planned, Repository, Stored};
+use crate::repo::{Format, Planned, Repository, Stage, Stored};
 
 /// The advisory lock that marks the one active coordinator. The number is
 /// arbitrary; it only has to be the same in every coordinator.
@@ -198,6 +198,88 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (repository, path)
     );
     CREATE INDEX repository_files_build ON repository_files (repository, package, arch);",
+    // 9: repository stages. A repository now stores every build that a
+    // stage lists, or that a kept record of main does, and each of its
+    // three stages lists one build for each package and architecture.
+    // What a repository held before becomes its building stage. Every
+    // stage starts with its index to be written. Then the record of
+    // each promotion, and what the reconciler knows of each target's
+    // testing stage.
+    "CREATE TABLE repository_stages (
+        repository text NOT NULL REFERENCES repositories (name),
+        stage text NOT NULL CHECK (stage IN ('building', 'testing', 'main')),
+        index_stale boolean NOT NULL DEFAULT true,
+        PRIMARY KEY (repository, stage)
+    );
+    INSERT INTO repository_stages (repository, stage)
+        SELECT name, stage FROM repositories
+        CROSS JOIN (VALUES ('building'), ('testing'), ('main')) AS stages (stage);
+    ALTER TABLE repositories DROP COLUMN index_stale;
+    ALTER TABLE repository_builds DROP CONSTRAINT repository_builds_pkey;
+    ALTER TABLE repository_builds ADD PRIMARY KEY (repository, package, arch, version, revision);
+    ALTER TABLE repository_builds ADD COLUMN built_against text;
+    CREATE TABLE repository_stage_builds (
+        repository text NOT NULL,
+        stage text NOT NULL,
+        package text NOT NULL,
+        arch text NOT NULL,
+        version text NOT NULL,
+        revision bigint NOT NULL,
+        listed_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (repository, stage, package, arch),
+        FOREIGN KEY (repository, stage) REFERENCES repository_stages (repository, stage),
+        FOREIGN KEY (repository, package, arch, version, revision)
+            REFERENCES repository_builds (repository, package, arch, version, revision)
+    );
+    CREATE INDEX repository_stage_builds_build
+        ON repository_stage_builds (repository, package, arch, version, revision);
+    INSERT INTO repository_stage_builds
+            (repository, stage, package, arch, version, revision, listed_at)
+        SELECT repository, 'building', package, arch, version, revision, published_at
+        FROM repository_builds;
+    ALTER TABLE repository_files ADD COLUMN version text;
+    ALTER TABLE repository_files ADD COLUMN revision bigint;
+    UPDATE repository_files f SET version = b.version, revision = b.revision
+        FROM repository_builds b
+        WHERE b.repository = f.repository AND b.package = f.package AND b.arch = f.arch;
+    INSERT INTO repository_garbage (repository, path)
+        SELECT repository, path FROM repository_files WHERE version IS NULL
+        ON CONFLICT DO NOTHING;
+    DELETE FROM repository_files WHERE version IS NULL;
+    ALTER TABLE repository_files ALTER COLUMN version SET NOT NULL;
+    ALTER TABLE repository_files ALTER COLUMN revision SET NOT NULL;
+    DROP INDEX repository_files_build;
+    CREATE INDEX repository_files_build
+        ON repository_files (repository, package, arch, version, revision);
+    CREATE TABLE promotions (
+        id bigserial PRIMARY KEY,
+        rosdistro text NOT NULL,
+        stage text NOT NULL CHECK (stage IN ('testing', 'main')),
+        kind text NOT NULL CHECK (kind IN ('promote', 'set_back')),
+        admin text NOT NULL,
+        set_back_to bigint REFERENCES promotions (id),
+        summary text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE promotion_builds (
+        promotion bigint NOT NULL REFERENCES promotions (id),
+        repository text NOT NULL,
+        package text NOT NULL,
+        arch text NOT NULL,
+        version text NOT NULL,
+        revision bigint NOT NULL,
+        PRIMARY KEY (promotion, repository, package, arch)
+    );
+    CREATE INDEX promotion_builds_build
+        ON promotion_builds (repository, package, arch, version, revision);
+    CREATE TABLE target_stages (
+        target text PRIMARY KEY,
+        held boolean NOT NULL DEFAULT false,
+        held_by text NOT NULL DEFAULT '',
+        hold_reason text NOT NULL DEFAULT '',
+        status text NOT NULL DEFAULT '',
+        promoted_at timestamptz
+    );",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -368,6 +450,65 @@ pub struct PublishedBuild {
     pub job_id: i64,
     pub attempt: i64,
     pub published_at: String,
+    /// The build of each dependency it was built against, as
+    /// `name=version-revision` separated by blanks. `None` when that
+    /// was not recorded.
+    pub built_against: Option<String>,
+}
+
+/// A change to the list of one stage of a repository, for one
+/// architecture.
+#[derive(Debug, Clone)]
+pub struct StageChange {
+    pub repository: String,
+    pub arch: String,
+    /// The packages that leave the list.
+    pub remove: Vec<String>,
+    /// The packages that join it or change their build: name, version
+    /// and rebuild counter.
+    pub set: Vec<(String, String, i64)>,
+}
+
+/// The record of a promotion.
+#[derive(Debug, Clone)]
+pub struct Promotion {
+    pub id: i64,
+    pub rosdistro: String,
+    pub stage: String,
+    /// `promote` or `set_back`.
+    pub kind: String,
+    pub admin: String,
+    pub set_back_to: Option<i64>,
+    pub summary: String,
+    pub created_at: String,
+    /// How many builds its list holds. None for a promotion to testing,
+    /// whose list is not kept.
+    pub builds: i64,
+    /// How many of those the repositories no longer store.
+    pub missing: i64,
+}
+
+/// One build in the list a promotion recorded.
+#[derive(Debug, Clone)]
+pub struct RecordedBuild {
+    pub repository: String,
+    pub package: String,
+    pub arch: String,
+    pub version: String,
+    pub revision: i64,
+    /// Whether the repository still stores the build.
+    pub stored: bool,
+}
+
+/// What is kept about a target's testing stage.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetStage {
+    pub held: bool,
+    pub held_by: String,
+    pub hold_reason: String,
+    /// Why testing is as it is, for showing.
+    pub status: String,
+    pub promoted_at: Option<String>,
 }
 
 /// A rosdistro commit the reconciler took in, or is taking in.
@@ -623,18 +764,29 @@ impl Db {
     /// Records a new repository. Returns `false` when the name is taken.
     pub fn create_repository(&self, repository: &Repository) -> Result<bool, Error> {
         self.with(|c| {
-            Ok(c.execute(
-                "INSERT INTO repositories (name, format, suite, version_suffix, architectures, source_arch)
-                 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (name) DO NOTHING",
-                &[
-                    (&repository.name).into(),
-                    repository.format.as_str().into(),
-                    (&repository.suite).into(),
-                    (&repository.version_suffix).into(),
-                    (&repository.architectures.join(" ")).into(),
-                    (&repository.source_arch).into(),
-                ],
-            )? > 0)
+            c.transaction(|c| {
+                let created = c.execute(
+                    "INSERT INTO repositories (name, format, suite, version_suffix, architectures, source_arch)
+                     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (name) DO NOTHING",
+                    &[
+                        (&repository.name).into(),
+                        repository.format.as_str().into(),
+                        (&repository.suite).into(),
+                        (&repository.version_suffix).into(),
+                        (&repository.architectures.join(" ")).into(),
+                        (&repository.source_arch).into(),
+                    ],
+                )? > 0;
+                if created {
+                    c.execute(
+                        "INSERT INTO repository_stages (repository, stage)
+                         SELECT $1, stage
+                         FROM (VALUES ('building'), ('testing'), ('main')) AS stages (stage)",
+                        &[(&repository.name).into()],
+                    )?;
+                }
+                Ok(created)
+            })
         })
     }
 
@@ -705,15 +857,21 @@ impl Db {
         })
     }
 
-    pub fn repository_builds(&self, repository: &str) -> Result<Vec<PublishedBuild>, Error> {
+    /// The builds a stage of a repository lists.
+    pub fn stage_builds(
+        &self,
+        repository: &str,
+        stage: Stage,
+    ) -> Result<Vec<PublishedBuild>, Error> {
         self.with(|c| {
             c.query(
                 &format!(
-                    "SELECT package, arch, version, revision, job_id, attempt,
-                            to_char(published_at AT TIME ZONE 'UTC', {TIMESTAMP})
-                     FROM repository_builds WHERE repository = $1 ORDER BY package, arch"
+                    "SELECT {BUILD_COLUMNS}
+                     FROM repository_stage_builds s
+                     JOIN repository_builds b USING (repository, package, arch, version, revision)
+                     WHERE s.repository = $1 AND s.stage = $2 ORDER BY package, arch"
                 ),
-                &[repository.into()],
+                &[repository.into(), stage.as_str().into()],
             )?
             .iter()
             .map(published_build_from_row)
@@ -721,7 +879,8 @@ impl Db {
         })
     }
 
-    /// The published build of a package for an architecture, if any.
+    /// The build of a package for an architecture that the building
+    /// stage lists, if any.
     pub fn repository_build(
         &self,
         repository: &str,
@@ -731,10 +890,11 @@ impl Db {
         self.with(|c| {
             c.query(
                 &format!(
-                    "SELECT package, arch, version, revision, job_id, attempt,
-                            to_char(published_at AT TIME ZONE 'UTC', {TIMESTAMP})
-                     FROM repository_builds
-                     WHERE repository = $1 AND package = $2 AND arch = $3"
+                    "SELECT {BUILD_COLUMNS}
+                     FROM repository_stage_builds s
+                     JOIN repository_builds b USING (repository, package, arch, version, revision)
+                     WHERE s.repository = $1 AND s.stage = 'building'
+                       AND s.package = $2 AND s.arch = $3"
                 ),
                 &[repository.into(), package.into(), arch.into()],
             )?
@@ -744,12 +904,43 @@ impl Db {
         })
     }
 
-    /// Makes a build the published one for its package and architecture,
-    /// in one transaction. The repository's index is then out of date,
-    /// and the files of the build it replaced wait to be removed, both
-    /// until [`Db::index_written`].
+    /// One build that a repository stores, whichever stages list it.
+    pub fn stored_build(
+        &self,
+        repository: &str,
+        package: &str,
+        arch: &str,
+        version: &str,
+        revision: i64,
+    ) -> Result<Option<PublishedBuild>, Error> {
+        self.with(|c| {
+            c.query(
+                &format!(
+                    "SELECT {BUILD_COLUMNS} FROM repository_builds b
+                     WHERE repository = $1 AND package = $2 AND arch = $3
+                       AND version = $4 AND revision = $5"
+                ),
+                &[
+                    repository.into(),
+                    package.into(),
+                    arch.into(),
+                    version.into(),
+                    revision.into(),
+                ],
+            )?
+            .first()
+            .map(published_build_from_row)
+            .transpose()
+        })
+    }
+
+    /// Stores a build and makes it the one the building stage lists for
+    /// its package and architecture, in one transaction. The index of
+    /// the building stage is then out of date. The build it replaces in
+    /// the list stays stored for as long as another stage lists it;
+    /// [`Db::sweep_repository`] finds out when nothing does.
     #[allow(clippy::too_many_arguments)]
-    pub fn replace_repository_build(
+    pub fn publish_build(
         &self,
         repository: &str,
         package: &str,
@@ -758,31 +949,46 @@ impl Db {
         revision: i64,
         job_id: i64,
         attempt: i64,
+        built_against: Option<&str>,
         files: &[Planned],
     ) -> Result<(), Error> {
         self.with(|c| {
             c.transaction(|c| {
+                let build: [Param<'_>; 5] = [
+                    repository.into(),
+                    package.into(),
+                    arch.into(),
+                    version.into(),
+                    revision.into(),
+                ];
+                // The same build published a second time: what it held
+                // before goes, unless it holds the same again.
                 c.execute(
                     "INSERT INTO repository_garbage (repository, path)
                      SELECT repository, path FROM repository_files
                      WHERE repository = $1 AND package = $2 AND arch = $3
+                       AND version = $4 AND revision = $5
                      ON CONFLICT DO NOTHING",
-                    &[repository.into(), package.into(), arch.into()],
+                    &build,
                 )?;
                 c.execute(
                     "DELETE FROM repository_files
-                     WHERE repository = $1 AND package = $2 AND arch = $3",
-                    &[repository.into(), package.into(), arch.into()],
+                     WHERE repository = $1 AND package = $2 AND arch = $3
+                       AND version = $4 AND revision = $5",
+                    &build,
                 )?;
                 for file in files {
                     c.execute(
                         "INSERT INTO repository_files
-                             (repository, package, arch, path, section, size, sha256, metadata)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                             (repository, package, arch, version, revision,
+                              path, section, size, sha256, metadata)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
                         &[
                             repository.into(),
                             package.into(),
                             arch.into(),
+                            version.into(),
+                            revision.into(),
                             (&file.path).into(),
                             (&file.section).into(),
                             file.size.into(),
@@ -798,12 +1004,12 @@ impl Db {
                 }
                 c.execute(
                     "INSERT INTO repository_builds
-                         (repository, package, arch, version, revision, job_id, attempt)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7)
-                     ON CONFLICT (repository, package, arch) DO UPDATE
-                     SET version = excluded.version, revision = excluded.revision,
-                         job_id = excluded.job_id, attempt = excluded.attempt,
-                         published_at = now()",
+                         (repository, package, arch, version, revision, job_id, attempt,
+                          built_against)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                     ON CONFLICT (repository, package, arch, version, revision) DO UPDATE
+                     SET job_id = excluded.job_id, attempt = excluded.attempt,
+                         built_against = excluded.built_against, published_at = now()",
                     &[
                         repository.into(),
                         package.into(),
@@ -812,35 +1018,81 @@ impl Db {
                         revision.into(),
                         job_id.into(),
                         attempt.into(),
+                        built_against.into(),
                     ],
                 )?;
                 c.execute(
-                    "UPDATE repositories SET index_stale = true WHERE name = $1",
-                    &[repository.into()],
+                    "INSERT INTO repository_stage_builds
+                         (repository, stage, package, arch, version, revision)
+                     VALUES ($1, 'building', $2, $3, $4, $5)
+                     ON CONFLICT (repository, stage, package, arch) DO UPDATE
+                     SET version = excluded.version, revision = excluded.revision,
+                         listed_at = now()",
+                    &build,
+                )?;
+                // Every stage that lists this build: building now does.
+                c.execute(
+                    "UPDATE repository_stages SET index_stale = true
+                     WHERE repository = $1 AND stage IN
+                         (SELECT stage FROM repository_stage_builds
+                          WHERE repository = $1 AND package = $2 AND arch = $3
+                            AND version = $4 AND revision = $5)",
+                    &build,
                 )?;
                 Ok(())
             })
         })
     }
 
-    /// Whether a repository's contents changed since its index was
-    /// last written.
-    pub fn index_stale(&self, repository: &str) -> Result<bool, Error> {
+    /// Writes down what a stored build was built against, for a build
+    /// from before that was recorded.
+    pub fn set_built_against(
+        &self,
+        repository: &str,
+        package: &str,
+        arch: &str,
+        version: &str,
+        revision: i64,
+        built_against: &str,
+    ) -> Result<(), Error> {
         self.with(|c| {
-            Ok(!c
-                .query(
-                    "SELECT 1 FROM repositories WHERE name = $1 AND index_stale",
-                    &[repository.into()],
-                )?
-                .is_empty())
+            c.execute(
+                "UPDATE repository_builds SET built_against = $6
+                 WHERE repository = $1 AND package = $2 AND arch = $3
+                   AND version = $4 AND revision = $5 AND built_against IS NULL",
+                &[
+                    repository.into(),
+                    package.into(),
+                    arch.into(),
+                    version.into(),
+                    revision.into(),
+                    built_against.into(),
+                ],
+            )
+            .map(|_| ())
         })
     }
 
-    /// The repositories whose index is out of date.
+    /// The stages of a repository whose list changed since their index
+    /// was last written.
+    pub fn stale_stages(&self, repository: &str) -> Result<Vec<Stage>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT stage FROM repository_stages WHERE repository = $1 AND index_stale",
+                &[repository.into()],
+            )?
+            .iter()
+            .map(|row| stage_from_text(row.text(0)?))
+            .collect()
+        })
+    }
+
+    /// The repositories with a stage whose index is out of date.
     pub fn stale_repositories(&self) -> Result<Vec<String>, Error> {
         self.with(|c| {
             c.query(
-                "SELECT name FROM repositories WHERE index_stale ORDER BY name",
+                "SELECT DISTINCT repository FROM repository_stages
+                 WHERE index_stale ORDER BY repository",
                 &[],
             )?
             .iter()
@@ -849,35 +1101,299 @@ impl Db {
         })
     }
 
-    /// The files of a repository that nothing lists any more.
-    pub fn repository_garbage(&self, repository: &str) -> Result<Vec<String>, Error> {
+    /// Records that the index of a stage was written from its present
+    /// list. The caller holds the lock on publishing, so nothing changed
+    /// between.
+    pub fn stage_written(&self, repository: &str, stage: Stage) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE repository_stages SET index_stale = false
+                 WHERE repository = $1 AND stage = $2",
+                &[repository.into(), stage.as_str().into()],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Stops storing the builds of a repository that nothing needs any
+    /// more: those that no stage lists, and that none of the last
+    /// `kept_records` records of main does either. Returns the paths of
+    /// every file that is now to be removed, these and any left from
+    /// before. To be called only while every stage's index is written,
+    /// with the lock on publishing held: until then an index on disk
+    /// may still name a file of a build that left its list.
+    pub fn sweep_repository(
+        &self,
+        repository: &str,
+        kept_records: i64,
+    ) -> Result<Vec<String>, Error> {
+        // A build, named `x`, that nothing lists.
+        const UNLISTED: &str = "NOT EXISTS (
+                SELECT 1 FROM repository_stage_builds s
+                WHERE s.repository = x.repository AND s.package = x.package
+                  AND s.arch = x.arch AND s.version = x.version AND s.revision = x.revision)
+            AND NOT EXISTS (
+                SELECT 1 FROM promotion_builds p
+                WHERE p.repository = x.repository AND p.package = x.package
+                  AND p.arch = x.arch AND p.version = x.version AND p.revision = x.revision
+                  AND p.promotion IN (
+                      SELECT id FROM (
+                          SELECT id, row_number() OVER
+                              (PARTITION BY rosdistro ORDER BY id DESC) AS place
+                          FROM promotions WHERE stage = 'main') ranked
+                      WHERE place <= $2))";
+        self.with(|c| {
+            c.transaction(|c| {
+                let params: [Param<'_>; 2] = [repository.into(), kept_records.into()];
+                c.execute(
+                    &format!(
+                        "INSERT INTO repository_garbage (repository, path)
+                         SELECT x.repository, x.path FROM repository_files x
+                         WHERE x.repository = $1 AND {UNLISTED}
+                         ON CONFLICT DO NOTHING"
+                    ),
+                    &params,
+                )?;
+                c.execute(
+                    &format!(
+                        "DELETE FROM repository_files x WHERE x.repository = $1 AND {UNLISTED}"
+                    ),
+                    &params,
+                )?;
+                c.execute(
+                    &format!(
+                        "DELETE FROM repository_builds x WHERE x.repository = $1 AND {UNLISTED}"
+                    ),
+                    &params,
+                )?;
+                c.query(
+                    "SELECT path FROM repository_garbage WHERE repository = $1",
+                    &[repository.into()],
+                )?
+                .iter()
+                .map(|row| row.text(0).map(str::to_string))
+                .collect()
+            })
+        })
+    }
+
+    /// Records that the files [`Db::sweep_repository`] named were
+    /// removed.
+    pub fn garbage_removed(&self, repository: &str) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM repository_garbage WHERE repository = $1",
+                &[repository.into()],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Changes the lists of a stage and records the promotion, in one
+    /// transaction. The indexes of the stages changed are then out of
+    /// date. With `record_lists`, the whole list the stage then has in
+    /// each of `repositories` is kept with the record. Returns the
+    /// record's number.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_promotion(
+        &self,
+        stage: Stage,
+        rosdistro: &str,
+        kind: &str,
+        admin: &str,
+        set_back_to: Option<i64>,
+        summary: &str,
+        changes: &[StageChange],
+        record_lists: Option<&[String]>,
+    ) -> Result<i64, Error> {
+        self.with(|c| {
+            c.transaction(|c| {
+                for change in changes {
+                    for package in &change.remove {
+                        c.execute(
+                            "DELETE FROM repository_stage_builds
+                             WHERE repository = $1 AND stage = $2 AND package = $3 AND arch = $4",
+                            &[
+                                (&change.repository).into(),
+                                stage.as_str().into(),
+                                package.into(),
+                                (&change.arch).into(),
+                            ],
+                        )?;
+                    }
+                    for (package, version, revision) in &change.set {
+                        c.execute(
+                            "INSERT INTO repository_stage_builds
+                                 (repository, stage, package, arch, version, revision)
+                             VALUES ($1, $2, $3, $4, $5, $6)
+                             ON CONFLICT (repository, stage, package, arch) DO UPDATE
+                             SET version = excluded.version, revision = excluded.revision,
+                                 listed_at = now()",
+                            &[
+                                (&change.repository).into(),
+                                stage.as_str().into(),
+                                package.into(),
+                                (&change.arch).into(),
+                                version.into(),
+                                (*revision).into(),
+                            ],
+                        )?;
+                    }
+                    if !change.remove.is_empty() || !change.set.is_empty() {
+                        c.execute(
+                            "UPDATE repository_stages SET index_stale = true
+                             WHERE repository = $1 AND stage = $2",
+                            &[(&change.repository).into(), stage.as_str().into()],
+                        )?;
+                    }
+                }
+                let id = c
+                    .query(
+                        "INSERT INTO promotions (rosdistro, stage, kind, admin, set_back_to, summary)
+                         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+                        &[
+                            rosdistro.into(),
+                            stage.as_str().into(),
+                            kind.into(),
+                            admin.into(),
+                            set_back_to.into(),
+                            summary.into(),
+                        ],
+                    )?
+                    .first()
+                    .ok_or_else(no_row)?
+                    .int(0)?;
+                for repository in record_lists.unwrap_or_default() {
+                    c.execute(
+                        "INSERT INTO promotion_builds
+                             (promotion, repository, package, arch, version, revision)
+                         SELECT $1, repository, package, arch, version, revision
+                         FROM repository_stage_builds WHERE repository = $2 AND stage = $3",
+                        &[id.into(), repository.into(), stage.as_str().into()],
+                    )?;
+                }
+                Ok(id)
+            })
+        })
+    }
+
+    /// The records of the promotions of a stage, the newest first.
+    pub fn promotions(&self, stage: Stage, limit: i64) -> Result<Vec<Promotion>, Error> {
         self.with(|c| {
             c.query(
-                "SELECT path FROM repository_garbage WHERE repository = $1",
-                &[repository.into()],
+                &format!("{PROMOTION_SELECT} WHERE r.stage = $1 ORDER BY r.id DESC LIMIT $2"),
+                &[stage.as_str().into(), limit.into()],
             )?
             .iter()
-            .map(|row| row.text(0).map(str::to_string))
+            .map(promotion_from_row)
             .collect()
         })
     }
 
-    /// Records that a repository's index was written from its present
-    /// contents and that the files nothing lists were removed. The
-    /// caller holds the lock on publishing, so nothing changed between.
-    pub fn index_written(&self, repository: &str) -> Result<(), Error> {
+    pub fn promotion(&self, id: i64) -> Result<Option<Promotion>, Error> {
         self.with(|c| {
-            c.transaction(|c| {
-                c.execute(
-                    "DELETE FROM repository_garbage WHERE repository = $1",
-                    &[repository.into()],
-                )?;
-                c.execute(
-                    "UPDATE repositories SET index_stale = false WHERE name = $1",
-                    &[repository.into()],
-                )?;
-                Ok(())
+            c.query(&format!("{PROMOTION_SELECT} WHERE r.id = $1"), &[id.into()])?
+                .first()
+                .map(promotion_from_row)
+                .transpose()
+        })
+    }
+
+    /// The list a promotion recorded.
+    pub fn promotion_builds(&self, id: i64) -> Result<Vec<RecordedBuild>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT p.repository, p.package, p.arch, p.version, p.revision,
+                        EXISTS (SELECT 1 FROM repository_builds b
+                                WHERE b.repository = p.repository AND b.package = p.package
+                                  AND b.arch = p.arch AND b.version = p.version
+                                  AND b.revision = p.revision)
+                 FROM promotion_builds p WHERE p.promotion = $1
+                 ORDER BY p.repository, p.arch, p.package",
+                &[id.into()],
+            )?
+            .iter()
+            .map(|row| {
+                Ok(RecordedBuild {
+                    repository: row.text(0)?.to_string(),
+                    package: row.text(1)?.to_string(),
+                    arch: row.text(2)?.to_string(),
+                    version: row.text(3)?.to_string(),
+                    revision: row.int(4)?,
+                    stored: row.bool(5)?,
+                })
             })
+            .collect()
+        })
+    }
+
+    /// What is kept about the testing stage of each target, by name.
+    pub fn target_stages(&self) -> Result<BTreeMap<String, TargetStage>, Error> {
+        self.with(|c| {
+            c.query(
+                &format!(
+                    "SELECT target, held, held_by, hold_reason, status,
+                            to_char(promoted_at AT TIME ZONE 'UTC', {TIMESTAMP})
+                     FROM target_stages"
+                ),
+                &[],
+            )?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.text(0)?.to_string(),
+                    TargetStage {
+                        held: row.bool(1)?,
+                        held_by: row.text(2)?.to_string(),
+                        hold_reason: row.text(3)?.to_string(),
+                        status: row.text(4)?.to_string(),
+                        promoted_at: row.get(5).map(str::to_string),
+                    },
+                ))
+            })
+            .collect()
+        })
+    }
+
+    /// Holds a target's testing stage, or lifts the hold.
+    pub fn hold_target_stage(
+        &self,
+        target: &str,
+        held: bool,
+        admin: &str,
+        reason: &str,
+    ) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO target_stages (target, held, held_by, hold_reason)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (target) DO UPDATE
+                 SET held = excluded.held, held_by = excluded.held_by,
+                     hold_reason = excluded.hold_reason",
+                &[target.into(), held.into(), admin.into(), reason.into()],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Writes why a target's testing stage is as it is, and with
+    /// `promoted`, that it was promoted now.
+    pub fn save_target_stage_status(
+        &self,
+        target: &str,
+        status: &str,
+        promoted: bool,
+    ) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO target_stages (target, status, promoted_at)
+                 VALUES ($1, $2, CASE WHEN $3 THEN now() END)
+                 ON CONFLICT (target) DO UPDATE
+                 SET status = excluded.status,
+                     promoted_at = coalesce(excluded.promoted_at, target_stages.promoted_at)",
+                &[target.into(), status.into(), promoted.into()],
+            )
+            .map(|_| ())
         })
     }
 
@@ -1260,12 +1776,15 @@ impl Db {
         })
     }
 
-    /// Every file a repository holds, as its index needs them.
-    pub fn repository_files(&self, repository: &str) -> Result<Vec<Stored>, Error> {
+    /// Every file of the builds a stage lists, as its index needs them.
+    pub fn stage_files(&self, repository: &str, stage: Stage) -> Result<Vec<Stored>, Error> {
         self.with(|c| {
             c.query(
-                "SELECT path, section, metadata FROM repository_files WHERE repository = $1",
-                &[repository.into()],
+                "SELECT f.path, f.section, f.metadata
+                 FROM repository_stage_builds s
+                 JOIN repository_files f USING (repository, package, arch, version, revision)
+                 WHERE s.repository = $1 AND s.stage = $2",
+                &[repository.into(), stage.as_str().into()],
             )?
             .iter()
             .map(|row| {
@@ -1818,6 +2337,10 @@ fn artifact_from_row(row: &Row) -> Result<Artifact, Error> {
     })
 }
 
+/// The columns of a stored build, from a table named `b`.
+const BUILD_COLUMNS: &str = "b.package, b.arch, b.version, b.revision, b.job_id, b.attempt,
+    to_char(b.published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), b.built_against";
+
 fn published_build_from_row(row: &Row) -> Result<PublishedBuild, Error> {
     Ok(PublishedBuild {
         package: row.text(0)?.to_string(),
@@ -1827,6 +2350,37 @@ fn published_build_from_row(row: &Row) -> Result<PublishedBuild, Error> {
         job_id: row.int(4)?,
         attempt: row.int(5)?,
         published_at: row.text(6)?.to_string(),
+        built_against: row.get(7).map(str::to_string),
+    })
+}
+
+fn stage_from_text(text: &str) -> Result<Stage, Error> {
+    Stage::parse(text).ok_or_else(|| Error::Protocol("a stage has an unknown name".to_string()))
+}
+
+/// A promotion's record, with how many builds its list holds and how
+/// many of them are no longer stored.
+const PROMOTION_SELECT: &str = "SELECT r.id, r.rosdistro, r.stage, r.kind, r.admin, r.set_back_to,
+        r.summary, to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+        (SELECT count(*) FROM promotion_builds p WHERE p.promotion = r.id),
+        (SELECT count(*) FROM promotion_builds p WHERE p.promotion = r.id AND NOT EXISTS
+            (SELECT 1 FROM repository_builds b
+             WHERE b.repository = p.repository AND b.package = p.package AND b.arch = p.arch
+               AND b.version = p.version AND b.revision = p.revision))
+    FROM promotions r";
+
+fn promotion_from_row(row: &Row) -> Result<Promotion, Error> {
+    Ok(Promotion {
+        id: row.int(0)?,
+        rosdistro: row.text(1)?.to_string(),
+        stage: row.text(2)?.to_string(),
+        kind: row.text(3)?.to_string(),
+        admin: row.text(4)?.to_string(),
+        set_back_to: row.opt_int(5)?,
+        summary: row.text(6)?.to_string(),
+        created_at: row.text(7)?.to_string(),
+        builds: row.int(8)?,
+        missing: row.int(9)?,
     })
 }
 

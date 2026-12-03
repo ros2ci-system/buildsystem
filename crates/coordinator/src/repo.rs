@@ -12,6 +12,12 @@
 //! and writes every name, size, hash and path in the index itself. The
 //! job's text is copied only as field values, escaped.
 //!
+//! A repository stores the files of each build once, and has three
+//! stages, building, testing and main. A stage is a list of builds with
+//! an index of its own, in a directory of its own, and that directory
+//! reaches the stored files through a link. Moving a build from one
+//! stage to the next writes an index and copies nothing.
+//!
 //! The index is plain files: `Packages`, `Sources` and `Release` for
 //! apt; `primary.xml`, `filelists.xml`, `other.xml` and `repomd.xml` for
 //! RPM. None are compressed, because there is no compressor here, and
@@ -59,6 +65,33 @@ impl Format {
             Format::Apt => "deb",
             Format::Rpm => "rpm",
         }
+    }
+}
+
+/// A stage of a repository: one list of builds, with its own index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    /// Every build, as soon as it is published. Package builds read it.
+    Building,
+    /// The last consistent set of builds that passed the health gate.
+    Testing,
+    /// What users install. Only a person changes it.
+    Main,
+}
+
+impl Stage {
+    pub const ALL: [Stage; 3] = [Stage::Building, Stage::Testing, Stage::Main];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stage::Building => "building",
+            Stage::Testing => "testing",
+            Stage::Main => "main",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Stage> {
+        Stage::ALL.into_iter().find(|stage| stage.as_str() == text)
     }
 }
 
@@ -312,10 +345,13 @@ fn plan_deb(
                     "{name} is for architecture {architecture:?}, and the job ran on {arch}"
                 ));
             }
+            // A directory for each build: two builds of a package are
+            // stored side by side while different stages list them.
             let path = format!(
-                "pool/{}/{}/{}",
+                "pool/{}/{}/{}/{}",
                 build.arch,
                 build.package,
+                build.version,
                 base_name(&artifact.path)
             );
             for (field, value) in &fields {
@@ -346,7 +382,7 @@ fn plan_deb(
             let name = deb_field(&fields, "Source")?;
             check_name(build, name)?;
             check_version(build, name, deb_field(&fields, "Version")?)?;
-            let directory = format!("pool/source/{}", build.package);
+            let directory = format!("pool/source/{}/{}", build.package, build.version);
             let mut checksums = format!(
                 "\n {} {} {}",
                 artifact.sha256,
@@ -584,7 +620,13 @@ fn plan_rpm(
         (_, true) => format!("{arch}/debug"),
         (_, false) => arch.to_string(),
     };
-    let location = format!("Packages/{}", base_name(&artifact.path));
+    // A directory for each build, as for Debian packages.
+    let location = format!(
+        "Packages/{}/{}/{}",
+        build.package,
+        build.version,
+        base_name(&artifact.path)
+    );
 
     let mut parts = Vec::new();
     let mut rendered = String::new();
@@ -693,9 +735,90 @@ fn section_entries<'a>(files: &'a [Stored], section: &str) -> Vec<&'a Stored> {
     entries
 }
 
-/// Writes the whole index of a repository under `root` and signs it.
-/// `files` is everything the repository holds. `now` is in seconds since
-/// 1970.
+/// The directories of an RPM repository, each with an index of its own.
+fn rpm_sections(repository: &Repository) -> Vec<String> {
+    let mut sections = vec!["SRPMS".to_string()];
+    for arch in &repository.architectures {
+        if let Some(arch) = format_arch(Format::Rpm, arch) {
+            sections.push(arch.to_string());
+            sections.push(format!("{arch}/debug"));
+        }
+    }
+    sections
+}
+
+/// Makes `link` a link to the directory `target`, which is given as the
+/// link's own directory sees it.
+fn link_directory(link: &Path, target: &Path) -> io::Result<()> {
+    if fs::read_link(link).is_ok_and(|existing| existing == target) {
+        return Ok(());
+    }
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let _ = fs::remove_file(link);
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, link);
+    #[cfg(not(unix))]
+    return Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "repository stages need symbolic links",
+    ));
+}
+
+/// Writes the index of one stage of the repository stored under `root`
+/// and signs it. `files` is what the builds in the stage's list hold;
+/// their paths are relative to `root`, where every stage's files are.
+/// The stage's own directory reaches them through a link, so that it is
+/// a whole repository to a client and to any plain file server.
+pub fn write_stage_index(
+    root: &Path,
+    stage: Stage,
+    repository: &Repository,
+    files: &[Stored],
+    key: &SigningKey,
+    now: u64,
+) -> io::Result<()> {
+    let stage_root = root.join(stage.as_str());
+    match repository.format {
+        Format::Apt => {
+            fs::create_dir_all(root.join("pool"))?;
+            link_directory(&stage_root.join("pool"), Path::new("../pool"))?;
+        }
+        Format::Rpm => {
+            for section in rpm_sections(repository) {
+                fs::create_dir_all(root.join(&section).join("Packages"))?;
+                // From the section's directory in the stage up to the
+                // repository's root.
+                let up = "../".repeat(1 + section.split('/').count());
+                link_directory(
+                    &stage_root.join(&section).join("Packages"),
+                    Path::new(&format!("{up}{section}/Packages")),
+                )?;
+            }
+        }
+    }
+    write_index(&stage_root, repository, files, key, now)
+}
+
+/// Removes the index a repository had at its root before it had stages.
+/// The files stay where they are: every stage reaches them there.
+pub fn remove_index_without_stages(root: &Path, repository: &Repository) -> io::Result<()> {
+    let gone = |result: io::Result<()>| match result {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    gone(fs::remove_file(root.join("key.asc")))?;
+    match repository.format {
+        Format::Apt => gone(fs::remove_dir_all(root.join("dists"))),
+        Format::Rpm => rpm_sections(repository)
+            .iter()
+            .try_for_each(|section| gone(fs::remove_dir_all(root.join(section).join("repodata")))),
+    }
+}
+
+/// Writes a whole index under `root` and signs it. `files` is everything
+/// it lists. `now` is in seconds since 1970.
 pub fn write_index(
     root: &Path,
     repository: &Repository,
@@ -707,14 +830,7 @@ pub fn write_index(
     match repository.format {
         Format::Apt => write_apt_index(root, repository, files, key, now),
         Format::Rpm => {
-            let mut sections = vec!["SRPMS".to_string()];
-            for arch in &repository.architectures {
-                if let Some(arch) = format_arch(Format::Rpm, arch) {
-                    sections.push(arch.to_string());
-                    sections.push(format!("{arch}/debug"));
-                }
-            }
-            for section in sections {
+            for section in rpm_sections(repository) {
                 write_rpm_index(
                     &root.join(&section),
                     &section_entries(files, &section),
@@ -981,7 +1097,7 @@ mod tests {
         let binary = &planned[0];
         assert_eq!(
             binary.path,
-            "pool/amd64/my_tool/ros-rolling-my-tool_1.2.3-4resolute_amd64.deb"
+            "pool/amd64/my_tool/1.2.3-4resolute/ros-rolling-my-tool_1.2.3-4resolute_amd64.deb"
         );
         assert_eq!(binary.section, "binary-amd64");
         assert_eq!(
@@ -997,7 +1113,7 @@ mod tests {
         assert_eq!(planned[1].section, "");
         assert_eq!(
             planned[1].path,
-            "pool/source/my_tool/ros-rolling-my-tool_1.2.3.orig.tar.gz"
+            "pool/source/my_tool/1.2.3-4resolute/ros-rolling-my-tool_1.2.3.orig.tar.gz"
         );
         let source = &planned[2];
         assert_eq!(source.section, "source");
@@ -1005,7 +1121,7 @@ mod tests {
             source.metadata,
             format!(
                 "Package: ros-rolling-my-tool\nFormat: 3.0 (quilt)\nVersion: 1.2.3-4resolute\n\
-                 Directory: pool/source/my_tool\nChecksums-Sha256:\n \
+                 Directory: pool/source/my_tool/1.2.3-4resolute\nChecksums-Sha256:\n \
                  {} 200 ros-rolling-my-tool_1.2.3-4resolute.dsc\n \
                  {} 300 ros-rolling-my-tool_1.2.3.orig.tar.gz\n",
                 "c".repeat(64),
@@ -1107,7 +1223,7 @@ mod tests {
         assert_eq!(planned[0].section, "x86_64");
         assert_eq!(
             planned[0].path,
-            "x86_64/Packages/ros-rolling-my-tool-runtime-1.2.3-4.el10.x86_64.rpm"
+            "x86_64/Packages/my_tool/1.2.3-4.el10/ros-rolling-my-tool-runtime-1.2.3-4.el10.x86_64.rpm"
         );
         let parts = ci_json::parse(&planned[0].metadata).unwrap();
         let primary = parts.get("primary").unwrap().as_str().unwrap();
@@ -1116,7 +1232,7 @@ mod tests {
         );
         assert!(primary.contains("<summary>Tools &amp; &lt;things&gt;</summary>"));
         assert!(primary.contains(
-            "<location href=\"Packages/ros-rolling-my-tool-runtime-1.2.3-4.el10.x86_64.rpm\"/>"
+            "<location href=\"Packages/my_tool/1.2.3-4.el10/ros-rolling-my-tool-runtime-1.2.3-4.el10.x86_64.rpm\"/>"
         ));
         assert!(!primary.contains("evil") && !primary.contains("passwd"));
         assert!(primary.contains("<rpm:entry name=\"ros-rolling(my_tool)\"/>"));
@@ -1218,6 +1334,99 @@ mod tests {
         for empty in ["SRPMS", "x86_64/debug", "aarch64"] {
             assert!(rpm.join(empty).join("repodata/repomd.xml.asc").exists());
         }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn each_stage_is_a_whole_repository_over_the_same_files() {
+        let root = std::env::temp_dir().join(format!("ros2ci-stage-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let key = SigningKey::generate("Test <test@example.invalid>", 1).unwrap();
+        let stored = |planned: &[Planned]| -> Vec<Stored> {
+            planned
+                .iter()
+                .map(|p| Stored {
+                    path: p.path.clone(),
+                    section: p.section.clone(),
+                    metadata: p.metadata.clone(),
+                })
+                .collect()
+        };
+
+        // apt: the file is stored once, under the repository's root, and
+        // the path the index gives leads to it from the stage.
+        let apt = root.join("apt");
+        let planned = deb_plan("amd64", "ros-rolling-my-tool", "1.2.3-4resolute").unwrap();
+        let binary = &planned[0].path;
+        fs::create_dir_all(apt.join(binary).parent().unwrap()).unwrap();
+        fs::write(apt.join(binary), "a package").unwrap();
+        // An index from before there were stages.
+        fs::create_dir_all(apt.join("dists/resolute")).unwrap();
+        fs::write(apt.join("key.asc"), "old").unwrap();
+        let repository = repository(Format::Apt);
+        write_stage_index(
+            &apt,
+            Stage::Building,
+            &repository,
+            &stored(&planned),
+            &key,
+            1_795_694_400,
+        )
+        .unwrap();
+        write_stage_index(&apt, Stage::Testing, &repository, &[], &key, 1_795_694_400).unwrap();
+        // A second time changes nothing about the link.
+        write_stage_index(&apt, Stage::Testing, &repository, &[], &key, 1_795_694_460).unwrap();
+        let listed = |stage: &str| {
+            fs::read_to_string(
+                apt.join(stage)
+                    .join("dists/resolute/main/binary-amd64/Packages"),
+            )
+            .unwrap()
+        };
+        assert!(listed("building").contains(&format!("Filename: {binary}\n")));
+        assert_eq!(listed("testing"), "");
+        for stage in ["building", "testing"] {
+            assert_eq!(
+                fs::read_to_string(apt.join(stage).join(binary)).unwrap(),
+                "a package"
+            );
+            assert!(apt.join(stage).join("key.asc").exists());
+        }
+        assert!(!apt.join("main").exists());
+        remove_index_without_stages(&apt, &repository).unwrap();
+        remove_index_without_stages(&apt, &repository).unwrap();
+        assert!(!apt.join("dists").exists() && !apt.join("key.asc").exists());
+        assert!(apt.join(binary).exists());
+
+        // RPM: each section's directory in the stage reaches the stored
+        // packages of that section.
+        let rpm = root.join("rpm");
+        let repository = self::repository(Format::Rpm);
+        let binary = rpm_plan("ros-rolling-my-tool-runtime", "x86_64", "amd64").unwrap();
+        let debug = rpm_plan("ros-rolling-my-tool-debugsource", "x86_64", "amd64").unwrap();
+        for planned in [&binary[0], &debug[0]] {
+            fs::create_dir_all(rpm.join(&planned.path).parent().unwrap()).unwrap();
+            fs::write(rpm.join(&planned.path), &planned.section).unwrap();
+        }
+        fs::create_dir_all(rpm.join("x86_64/repodata")).unwrap();
+        let files = [stored(&binary), stored(&debug)].concat();
+        write_stage_index(&rpm, Stage::Main, &repository, &files, &key, 1_795_694_400).unwrap();
+        for planned in [&binary[0], &debug[0]] {
+            // The index names the file from its section's directory.
+            let section = rpm.join("main").join(&planned.section);
+            let parts = ci_json::parse(&planned.metadata).unwrap();
+            let primary = parts.get("primary").unwrap().as_str().unwrap();
+            let start = primary.find("href=\"").unwrap() + 6;
+            let href = &primary[start..start + primary[start..].find('"').unwrap()];
+            assert_eq!(
+                fs::read_to_string(section.join(href)).unwrap(),
+                planned.section
+            );
+            assert!(section.join("repodata/repomd.xml").exists());
+        }
+        remove_index_without_stages(&rpm, &repository).unwrap();
+        assert!(!rpm.join("x86_64/repodata").exists());
+        assert!(rpm.join(&binary[0].path).exists());
         fs::remove_dir_all(&root).unwrap();
     }
 

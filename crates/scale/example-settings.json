@@ -39,7 +39,7 @@
    "os": "linux",
    "arch": "amd64",
    "repository": "scale-resolute",
-   "repository_url": "http://repo.invalid/scale-resolute",
+   "repository_url": "http://repo.invalid/scale-resolute/building",
    "platform": {
     "os": "ubuntu",
     "version": "resolute"
@@ -70,7 +70,7 @@
    "os": "linux",
    "arch": "arm64",
    "repository": "scale-resolute",
-   "repository_url": "http://repo.invalid/scale-resolute",
+   "repository_url": "http://repo.invalid/scale-resolute/building",
    "platform": {
     "os": "ubuntu",
     "version": "resolute"
@@ -101,7 +101,7 @@
    "os": "linux",
    "arch": "amd64",
    "repository": "scale-trixie",
-   "repository_url": "http://repo.invalid/scale-trixie",
+   "repository_url": "http://repo.invalid/scale-trixie/building",
    "platform": {
     "os": "debian",
     "version": "trixie"
@@ -132,7 +132,7 @@
    "os": "linux",
    "arch": "amd64",
    "repository": "scale-el10",
-   "repository_url": "http://repo.invalid/scale-el10",
+   "repository_url": "http://repo.invalid/scale-el10/building",
    "platform": {
     "os": "rhel",
     "version": "10"
@@ -163,7 +163,7 @@
    "os": "linux",
    "arch": "arm64",
    "repository": "scale-el10",
-   "repository_url": "http://repo.invalid/scale-el10",
+   "repository_url": "http://repo.invalid/scale-el10/building",
    "platform": {
     "os": "rhel",
     "version": "10"

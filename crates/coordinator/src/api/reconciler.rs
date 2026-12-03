@@ -28,6 +28,13 @@
 //! changed, once, and only then queues builds. Writing an index costs
 //! as much as the repository is large, so it is not done per build; and
 //! a build is queued only when the index lists what it depends on.
+//!
+//! **Testing.** Builds are published into a repository's building stage,
+//! and that is the index meant above. Last in a step, a target with no
+//! build queued or running has its testing stage brought up to date: it
+//! is given the largest set of the target's builds in which every build
+//! was built against the builds of its dependencies in the set, if that
+//! set passes the target's health gate. Main is changed only by a person.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,9 +45,11 @@ use ci_http::server::{Request, Response};
 use ci_json::Value;
 use ci_protocol::Outcome;
 
+use super::repositories::{build_list, difference, Place as StagePlace};
 use super::{json_ok, read_json, reject, str_field, Coordinator, Reject};
-use crate::db::{ArchivedRelease, Db, Intake, JobStatus, PackageBuild, Use};
+use crate::db::{ArchivedRelease, Db, Intake, JobStatus, PackageBuild, TargetStage, Use};
 use crate::gitrefs;
+use crate::repo::Stage;
 
 /// Where a job runs.
 #[derive(Debug, Clone)]
@@ -70,6 +79,76 @@ struct Target {
     /// The package names a build may publish, with `{name}` standing for
     /// the ROS package's name with dashes.
     names: Vec<String>,
+    /// What a set of builds must hold to be promoted to testing.
+    health_gate: HealthGate,
+}
+
+/// What a set of builds must hold to be promoted to testing. These are
+/// the sync criteria of the existing build farm, under their own names.
+#[derive(Debug, Clone, Default)]
+struct HealthGate {
+    /// Packages that must be in the set.
+    packages: Vec<String>,
+    /// How many packages the set must hold at least.
+    package_count: Option<i64>,
+    /// The same as a share of the target's packages, from 0 to 100.
+    package_percent: Option<f64>,
+}
+
+impl HealthGate {
+    fn parse(value: Option<&Value>) -> Result<HealthGate, String> {
+        let Some(value) = value.filter(|value| !value.is_null()) else {
+            return Ok(HealthGate::default());
+        };
+        if value.as_object().is_none() {
+            return Err("\"health_gate\" must be an object".to_string());
+        }
+        let package_percent = match value.get("package_percent") {
+            None => None,
+            Some(percent) => Some(
+                percent
+                    .as_f64()
+                    .filter(|percent| (0.0..=100.0).contains(percent))
+                    .ok_or("\"package_percent\" must be a number from 0 to 100")?,
+            ),
+        };
+        Ok(HealthGate {
+            packages: strings(value, "packages"),
+            package_count: match value.get("package_count") {
+                None => None,
+                Some(_) => Some(number(value, "package_count", 0)?),
+            },
+            package_percent,
+        })
+    }
+
+    /// Why a set of builds may not be promoted, if it may not. `wanted`
+    /// is how many packages the target has.
+    fn refusal(&self, wanted: usize, set: &BTreeMap<String, String>) -> Option<String> {
+        let missing: Vec<&str> = self
+            .packages
+            .iter()
+            .filter(|package| !set.contains_key(*package))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Some(format!(
+                "the health gate needs {}, and the consistent set does not hold {}",
+                missing.join(", "),
+                if missing.len() == 1 { "it" } else { "them" }
+            ));
+        }
+        let mut needed = self.package_count.unwrap_or(0) as usize;
+        if let Some(percent) = self.package_percent {
+            needed = needed.max((wanted as f64 * percent / 100.0) as usize);
+        }
+        (set.len() < needed).then(|| {
+            format!(
+                "the health gate needs {needed} packages, and the consistent set holds {}",
+                set.len()
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +256,8 @@ impl Config {
                 skip_keys: strings(target, "skip_keys"),
                 tests: target.get("tests").and_then(Value::as_bool).unwrap_or(true),
                 names,
+                health_gate: HealthGate::parse(target.get("health_gate"))
+                    .map_err(|message| format!("target {name}: {message}"))?,
                 name,
             });
         }
@@ -292,6 +373,53 @@ fn inputs_of(wanted: &Wanted, published: &BTreeMap<String, (String, i64)>) -> Op
     Some(inputs)
 }
 
+/// The dependency builds among a build's inputs, as `name=version-counter`
+/// separated by blanks.
+fn built_against(inputs: &str) -> String {
+    inputs.split(' ').skip(2).collect::<Vec<_>>().join(" ")
+}
+
+/// The largest set of builds in which every build was built against the
+/// builds of its dependencies that are in the set. `builds` gives, for
+/// each package that has one, its build as `version-counter` and what
+/// that was built against, as `name=version-counter` separated by
+/// blanks; a build for which that is not known is in no set. Returns
+/// the packages of the set, each with its build.
+fn consistent_set(builds: &BTreeMap<String, (String, Option<String>)>) -> BTreeMap<String, String> {
+    // A package, its build, and the builds that one was built against.
+    type Candidate<'a> = (&'a String, &'a String, Vec<(&'a str, &'a str)>);
+    let mut left: Vec<Candidate<'_>> = builds
+        .iter()
+        .filter_map(|(name, (build, against))| {
+            let against = against.as_ref()?;
+            let parts: Option<Vec<(&str, &str)>> = against
+                .split(' ')
+                .filter(|part| !part.is_empty())
+                .map(|part| part.split_once('='))
+                .collect();
+            Some((name, build, parts?))
+        })
+        .collect();
+    // In rounds: a build joins once all it was built against has joined.
+    // What is left at the end waits for something that never will.
+    let mut set: BTreeMap<String, String> = BTreeMap::new();
+    loop {
+        let before = set.len();
+        left.retain(|(name, build, against)| {
+            let joins = against
+                .iter()
+                .all(|(dependency, with)| set.get(*dependency).is_some_and(|has| has == with));
+            if joins {
+                set.insert((*name).clone(), (*build).clone());
+            }
+            !joins
+        });
+        if set.len() == before {
+            return set;
+        }
+    }
+}
+
 /// The packages the rosdistro says should exist, by name.
 type WantedPackages = BTreeMap<String, Wanted>;
 
@@ -302,6 +430,8 @@ struct Done {
     failed: usize,
     indexes: usize,
     queued: usize,
+    /// Targets whose testing stage was changed.
+    promoted: usize,
 }
 
 /// Where a target's packages stand in the middle of a step: after its
@@ -366,12 +496,34 @@ impl Coordinator {
                 .map_err(|Reject(_, message)| {
                     format!("writing the index of {repository}: {message}")
                 })?;
-            done.indexes += usize::from(written);
+            done.indexes += written;
         }
         let indexed = Instant::now();
         let (mine_indexed, all_indexed) = (Db::thread_use(), self.db.total_use());
+        let mut waiting = Vec::new();
         for (target, progress) in config.targets.iter().zip(progress) {
-            self.queue_builds(&config, target, &commit, progress, &distribution, &mut done)?;
+            waiting.push(self.queue_builds(
+                &config,
+                target,
+                &commit,
+                progress,
+                &distribution,
+                &mut done,
+            )?);
+        }
+        // Last, the testing stage of each target that has come to rest.
+        let stages = self.db.target_stages().map_err(|e| e.to_string())?;
+        for (target, waiting) in config.targets.iter().zip(waiting) {
+            let stage = stages.get(&target.name).cloned().unwrap_or_default();
+            self.promote_testing(&config, target, &wanted, waiting, &stage, &mut done)?;
+        }
+        if done.promoted > 0 {
+            for target in &config.targets {
+                self.write_stale_index(&target.repository)
+                    .map_err(|Reject(_, message)| {
+                        format!("writing the index of {}: {message}", target.repository)
+                    })?;
+            }
         }
         if done.published + done.failed + done.queued > 0 {
             eprintln!(
@@ -740,14 +892,10 @@ impl Coordinator {
                 (name.clone(), package)
             })
             .collect();
-        let mut published: BTreeMap<String, (String, i64)> = self
+        let building = self
             .db
-            .repository_builds(&target.repository)
-            .map_err(err)?
-            .into_iter()
-            .filter(|build| build.arch == target.place.arch)
-            .map(|build| (build.package, (build.version, build.revision)))
-            .collect();
+            .stage_builds(&target.repository, Stage::Building)
+            .map_err(err)?;
         let mut rows: BTreeMap<String, PackageBuild> = self
             .db
             .package_builds(&target.name)
@@ -755,6 +903,34 @@ impl Coordinator {
             .into_iter()
             .map(|row| (row.package.clone(), row))
             .collect();
+        let mut published: BTreeMap<String, (String, i64)> = BTreeMap::new();
+        for build in building {
+            if build.arch != target.place.arch {
+                continue;
+            }
+            // A build published before stages existed does not say what
+            // it was built against. The reconciler's own record of it
+            // does, if this is still the build it describes.
+            let row = rows.get(&build.package).filter(|row| {
+                build.built_against.is_none()
+                    && row.state == "published"
+                    && row.version == build.version
+                    && row.revision == build.revision
+            });
+            if let Some(row) = row {
+                self.db
+                    .set_built_against(
+                        &target.repository,
+                        &build.package,
+                        &build.arch,
+                        &build.version,
+                        build.revision,
+                        &built_against(&row.inputs),
+                    )
+                    .map_err(err)?;
+            }
+            published.insert(build.package, (build.version, build.revision));
+        }
         // A package that is no longer wanted is forgotten here. What was
         // published of it stays in the repository.
         for name in rows.keys().filter(|name| !wanted.contains_key(*name)) {
@@ -808,6 +984,17 @@ impl Coordinator {
                                         .names
                                         .iter()
                                         .map(|n| n.replace("{name}", &name.replace('_', "-"))),
+                                ),
+                            ),
+                            // The builds of its dependencies that the
+                            // index listed when this build was queued.
+                            (
+                                "built_against",
+                                Value::object(
+                                    built_against(&row.inputs)
+                                        .split(' ')
+                                        .filter_map(|part| part.split_once('='))
+                                        .map(|(name, build)| (name, Value::from(build))),
                                 ),
                             ),
                         ]);
@@ -895,7 +1082,7 @@ impl Coordinator {
         progress: Progress,
         distribution: &OnceCell<Value>,
         done: &mut Done,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         let err = |e: ci_postgres::Error| e.to_string();
         let Progress {
             wanted,
@@ -906,6 +1093,9 @@ impl Coordinator {
             unfinished,
         } = progress;
         let wanted = &wanted;
+        // The builds of this target that are queued or running, those
+        // queued below among them.
+        let mut waiting = rows.values().filter(|row| row.state == "building").count();
         let mut up_to_date = BTreeSet::new();
         let mut later = Vec::new();
         for name in &order {
@@ -984,6 +1174,7 @@ impl Coordinator {
             row.job_id = Some(job_id);
             row.message.clear();
             done.queued += 1;
+            waiting += 1;
             eprintln!(
                 "reconciler: {}: queued {name} {} revision {revision} as job {job_id}",
                 target.name, package.version
@@ -1013,6 +1204,125 @@ impl Coordinator {
         self.db
             .save_package_statuses(&target.name, &later)
             .map_err(err)?;
+        Ok(waiting)
+    }
+
+    /// The last part of a target's step: brings its testing stage up to
+    /// date, if the target has come to rest. `waiting` is how many of
+    /// its builds are queued or running.
+    fn promote_testing(
+        &self,
+        config: &Config,
+        target: &Target,
+        wanted: &WantedPackages,
+        waiting: usize,
+        stage: &TargetStage,
+        done: &mut Done,
+    ) -> Result<(), String> {
+        let err = |e: ci_postgres::Error| e.to_string();
+        let mut promoted = false;
+        let status = if stage.held {
+            match stage.hold_reason.as_str() {
+                "" => format!("held by {}", stage.held_by),
+                reason => format!("held by {}: {reason}", stage.held_by),
+            }
+        } else if waiting > 0 {
+            format!("waiting for {waiting} builds that are queued or running")
+        } else {
+            // Nothing is published or promoted while this is worked out.
+            let _guard = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
+            let of_target = |stage: Stage| {
+                self.db
+                    .stage_builds(&target.repository, stage)
+                    .map(|builds| {
+                        builds
+                            .into_iter()
+                            .filter(|build| build.arch == target.place.arch)
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(err)
+            };
+            // A package that is no longer released is in no set, so it
+            // leaves testing here.
+            let building = of_target(Stage::Building)?;
+            let candidates: BTreeMap<String, (String, Option<String>)> = building
+                .iter()
+                .filter(|build| wanted.contains_key(&build.package))
+                .map(|build| {
+                    (
+                        build.package.clone(),
+                        (
+                            format!("{}-{}", build.version, build.revision),
+                            build.built_against.clone(),
+                        ),
+                    )
+                })
+                .collect();
+            let set = consistent_set(&candidates);
+            let left_out: Vec<&str> = wanted
+                .keys()
+                .filter(|name| !set.contains_key(*name))
+                .map(String::as_str)
+                .collect();
+            let holds = match left_out.len() {
+                0 => format!("all {} packages", set.len()),
+                n => format!(
+                    "{} of {} packages; not {}{}",
+                    set.len(),
+                    wanted.len(),
+                    left_out[..n.min(10)].join(", "),
+                    if n > 10 {
+                        format!(" and {} more", n - 10)
+                    } else {
+                        String::new()
+                    }
+                ),
+            };
+            if let Some(refusal) = target.health_gate.refusal(wanted.len(), &set) {
+                format!("not promoted: {refusal} ({holds})")
+            } else {
+                let to = build_list(
+                    &building
+                        .into_iter()
+                        .filter(|build| set.contains_key(&build.package))
+                        .collect::<Vec<_>>(),
+                );
+                let from = build_list(&of_target(Stage::Testing)?);
+                let (change, [added, updated, removed]) =
+                    difference(&target.repository, &target.place.arch, &from, &to);
+                if !change.set.is_empty() || !change.remove.is_empty() {
+                    let summary = format!(
+                        "{}: {} added, {} updated, {} removed",
+                        target.name,
+                        added.len(),
+                        updated.len(),
+                        removed.len()
+                    );
+                    let record = self
+                        .db
+                        .apply_promotion(
+                            Stage::Testing,
+                            &config.rosdistro,
+                            "promote",
+                            "coordinator",
+                            None,
+                            &summary,
+                            &[change],
+                            None,
+                        )
+                        .map_err(err)?;
+                    eprintln!("reconciler: promoted testing of {summary}; record {record}");
+                    promoted = true;
+                    done.promoted += 1;
+                }
+                format!("lists {holds}")
+            }
+        };
+        if promoted || status != stage.status {
+            self.db
+                .save_target_stage_status(&target.name, &status, promoted)
+                .map_err(err)?;
+        }
         Ok(())
     }
 
@@ -1200,8 +1510,10 @@ impl Coordinator {
             .db
             .last_done_intake()?
             .map_or(Value::Null, |intake| Value::from(intake.commit));
+        let stages = self.db.target_stages()?;
         let mut targets = Vec::new();
         for target in &config.targets {
+            let stage = stages.get(&target.name).cloned().unwrap_or_default();
             let rows = self.db.package_builds(&target.name)?;
             let mut counts: BTreeMap<&str, i64> = BTreeMap::new();
             for row in &rows {
@@ -1210,6 +1522,19 @@ impl Coordinator {
             targets.push(Value::object([
                 ("name", Value::from(target.name.as_str())),
                 ("repository", Value::from(target.repository.as_str())),
+                (
+                    "testing",
+                    Value::object([
+                        ("status", Value::from(stage.status)),
+                        ("held", Value::Bool(stage.held)),
+                        ("held_by", Value::from(stage.held_by)),
+                        ("hold_reason", Value::from(stage.hold_reason)),
+                        (
+                            "promoted_at",
+                            stage.promoted_at.map_or(Value::Null, Value::from),
+                        ),
+                    ]),
+                ),
                 (
                     "counts",
                     Value::object(
@@ -1279,6 +1604,69 @@ impl Coordinator {
             "targets",
             Value::Int(changed as i64),
         )])))
+    }
+
+    /// Promotes main for every target of the distribution together, or
+    /// sets it back; see [`Coordinator::promote_main`].
+    pub(super) fn promote(
+        &self,
+        admin: &str,
+        request: &mut Request<'_>,
+    ) -> Result<Response, Reject> {
+        let body = read_json(request)?;
+        let config = self
+            .reconciler_config()
+            .map_err(|message| Reject(500, message))?
+            .ok_or_else(|| reject(404, "the reconciler is not configured"))?;
+        let places: Vec<StagePlace> = config
+            .targets
+            .iter()
+            .map(|target| {
+                (
+                    target.name.clone(),
+                    target.repository.clone(),
+                    target.place.arch.clone(),
+                )
+            })
+            .collect();
+        self.promote_main(admin, &config.rosdistro, &places, &body)
+    }
+
+    /// Holds the testing stage of a target, so that nothing is promoted
+    /// to it, or lifts the hold.
+    pub(super) fn hold_testing(
+        &self,
+        admin: &str,
+        target: &str,
+        request: &mut Request<'_>,
+    ) -> Result<Response, Reject> {
+        let body = read_json(request)?;
+        let held = body
+            .get("held")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| reject(400, "\"held\" must be true or false"))?;
+        let reason = body.get("reason").and_then(Value::as_str).unwrap_or("");
+        if reason.len() > 500 || reason.chars().any(char::is_control) {
+            return Err(reject(400, "\"reason\" must be a line of text"));
+        }
+        let config = self
+            .reconciler_config()
+            .map_err(|message| Reject(500, message))?
+            .ok_or_else(|| reject(404, "the reconciler is not configured"))?;
+        if !config.targets.iter().any(|t| t.name == target) {
+            return Err(reject(404, "no such target"));
+        }
+        self.db.hold_target_stage(
+            target,
+            held,
+            if held { admin } else { "" },
+            if held { reason } else { "" },
+        )?;
+        eprintln!(
+            "admin {admin:?}: {} the testing stage of {target}",
+            if held { "holds" } else { "no longer holds" }
+        );
+        Ok(json_ok(Value::object([("held", Value::Bool(held))])))
     }
 
     /// Makes the reconciler look at the rosdistro again now, and take
@@ -1357,6 +1745,126 @@ mod tests {
             inputs_of(&wanted("1.0.1", &["a", "b"]), &published).unwrap(),
             first
         );
+    }
+
+    /// Builds as `consistent_set` takes them, from (package, build,
+    /// what it was built against).
+    fn builds(list: &[(&str, &str, Option<&str>)]) -> BTreeMap<String, (String, Option<String>)> {
+        list.iter()
+            .map(|(name, build, against)| {
+                (
+                    name.to_string(),
+                    (build.to_string(), against.map(str::to_string)),
+                )
+            })
+            .collect()
+    }
+
+    fn names(set: &BTreeMap<String, String>) -> Vec<&str> {
+        set.keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn what_a_build_was_built_against_comes_from_its_inputs() {
+        let package = wanted("1.0.0", &["a", "b"]);
+        let mut published = BTreeMap::new();
+        published.insert("a".to_string(), ("2.0.0".to_string(), 1));
+        published.insert("b".to_string(), ("3.0.0".to_string(), 4));
+        let inputs = inputs_of(&package, &published).unwrap();
+        assert_eq!(built_against(&inputs), "a=2.0.0-1 b=3.0.0-4");
+        let alone = inputs_of(&wanted("1.0.0", &[]), &published).unwrap();
+        assert_eq!(built_against(&alone), "");
+    }
+
+    #[test]
+    fn a_consistent_set_holds_builds_that_belong_together() {
+        // Everything built against what is there: all of it.
+        let all = builds(&[
+            ("low", "1.0.0-1", Some("")),
+            ("mid", "1.0.0-1", Some("low=1.0.0-1")),
+            ("high", "1.0.0-1", Some("low=1.0.0-1 mid=1.0.0-1")),
+        ]);
+        assert_eq!(names(&consistent_set(&all)), ["high", "low", "mid"]);
+    }
+
+    #[test]
+    fn a_failed_rebuild_takes_its_dependents_out_of_the_set() {
+        // "low" was built again. "mid" could not be built against it,
+        // so what is published of "mid" was built against the "low"
+        // before, and "high" was built against that "mid".
+        let set = consistent_set(&builds(&[
+            ("low", "1.0.0-2", Some("")),
+            ("mid", "1.0.0-1", Some("low=1.0.0-1")),
+            ("high", "1.0.0-1", Some("mid=1.0.0-1")),
+            ("other", "1.0.0-2", Some("low=1.0.0-2")),
+        ]));
+        assert_eq!(names(&set), ["low", "other"]);
+    }
+
+    #[test]
+    fn a_failed_new_release_keeps_the_build_before_it_in_the_set() {
+        // "mid" has a new release that does not build. What is published
+        // is still its last build, against the "low" that is there.
+        let set = consistent_set(&builds(&[
+            ("low", "1.0.0-1", Some("")),
+            ("mid", "1.0.0-1", Some("low=1.0.0-1")),
+            ("high", "1.0.0-1", Some("mid=1.0.0-1")),
+        ]));
+        assert_eq!(names(&set), ["high", "low", "mid"]);
+        assert_eq!(set["mid"], "1.0.0-1");
+    }
+
+    #[test]
+    fn a_build_that_does_not_say_what_it_was_built_against_is_in_no_set() {
+        let set = consistent_set(&builds(&[
+            ("low", "1.0.0-1", None),
+            ("mid", "1.0.0-1", Some("low=1.0.0-1")),
+            ("alone", "1.0.0-1", Some("")),
+            // A dependency that has no build at all.
+            ("lost", "1.0.0-1", Some("gone=1.0.0-1")),
+            // Two builds that each claim the other: neither can be first.
+            ("x", "1.0.0-1", Some("y=1.0.0-1")),
+            ("y", "1.0.0-1", Some("x=1.0.0-1")),
+            ("broken", "1.0.0-1", Some("no equals sign")),
+        ]));
+        assert_eq!(names(&set), ["alone"]);
+    }
+
+    #[test]
+    fn the_health_gate_is_the_sync_criteria() {
+        let gate = |json: &str| HealthGate::parse(Some(&ci_json::parse(json).unwrap()));
+        let set: BTreeMap<String, String> = ["a", "b", "desktop"]
+            .iter()
+            .map(|name| (name.to_string(), "1.0.0-1".to_string()))
+            .collect();
+        assert_eq!(HealthGate::default().refusal(10, &set), None);
+        assert_eq!(HealthGate::default().refusal(10, &BTreeMap::new()), None);
+        let named = gate(r#"{"packages": ["desktop"], "package_count": 3}"#).unwrap();
+        assert_eq!(named.refusal(10, &set), None);
+        let mut without = set.clone();
+        without.remove("desktop");
+        assert!(named.refusal(10, &without).unwrap().contains("desktop"));
+        let counted = gate(r#"{"package_count": 4}"#).unwrap();
+        assert!(counted
+            .refusal(10, &set)
+            .unwrap()
+            .contains("needs 4 packages"));
+        // A share of the target's packages, rounded down as the existing
+        // farm does.
+        let share = gate(r#"{"package_percent": 35}"#).unwrap();
+        assert_eq!(share.refusal(10, &set), None);
+        assert!(share
+            .refusal(12, &set)
+            .unwrap()
+            .contains("needs 4 packages"));
+        for bad in [
+            r#"{"package_percent": 101}"#,
+            r#"{"package_count": -1}"#,
+            r#"{"package_count": "many"}"#,
+            "[]",
+        ] {
+            assert!(gate(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

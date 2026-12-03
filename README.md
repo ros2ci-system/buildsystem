@@ -198,6 +198,16 @@ with `ci-admin generate-signing-key` and given to the coordinator as
 `--signing-key`; it never reaches a worker. `--repo-listen` serves the
 repositories read-only.
 
+A repository has three stages, as the ROS repositories do. Each is a
+whole signed repository of its own, at `<name>/building`,
+`<name>/testing` and `<name>/main`:
+
+| Stage | What it lists | Who reads it | What changes it |
+|---|---|---|---|
+| building | Every build, as soon as it is published | Package builds, and nothing else | Every publish |
+| testing | The last consistent set of builds of a target that passed its health gate | Other jobs that install ROS packages, and people who test | The reconciler, when the target has no build queued or running |
+| main | What users install | Users and mirrors | `ci-admin promote` |
+
 Publishing is a step of its own, after a build:
 
 ```
@@ -206,8 +216,35 @@ ci-admin create-repository --name rolling-resolute --format apt --suite resolute
 ci-admin next-revision --repository rolling-resolute --package ament_package --version 0.19.1
 ci-admin submit --pool release --os linux --arch amd64 --job job.json --wait
 ci-admin publish --repository rolling-resolute --job 7 --package ament_package \
-    --version 0.19.1 --revision 1 --name ros-rolling-ament-package
+    --version 0.19.1 --revision 1 --name ros-rolling-ament-package --built-against none
+ci-admin repository rolling-resolute --stage testing
+ci-admin promote                # shows what would change in main, and asks
+ci-admin promotions             # the records of main
+ci-admin promote --to 12        # sets main back to what record 12 left
 ```
+
+- **A stage is a list, not a copy.** The files of a build are stored
+  once, under the repository's own directory. Each stage lists one build
+  for each package and architecture and has its own index, in its own
+  directory, which reaches the files through a link. Moving a build on
+  to the next stage changes a list and writes an index.
+- **Each build has a directory.** `pool/<arch>/<package>/<version>/` for
+  apt, `<arch>/Packages/<package>/<version>/` for RPM, the version with
+  its rebuild counter. Two builds of a package are stored side by side
+  for as long as different stages list them.
+- **When files are removed.** When no stage lists their build and none of
+  the last records of main does (`--main-records-kept`, 3 unless set),
+  and only after every index that named them has been written again.
+- **What a build was built against** is recorded with it: the build of
+  each ROS package it depends on that the building index listed when the
+  build was queued. The reconciler records it; `ci-admin publish` takes
+  it as `--built-against`. A build that does not say is never promoted.
+- **Main.** `ci-admin promote` makes main list what testing lists, on
+  every target of the distribution together. It shows what would be
+  added, updated and removed, and does it only when told to, and only if
+  neither testing nor main changed since it was shown. Each promotion is
+  recorded with who made it and the list it left. `--to` sets main back
+  to an earlier record, which is itself recorded.
 
 - **The rebuild counter.** `next-revision` hands out 1 for the first build
   of a version of a package and one more each time after. The build is
@@ -227,13 +264,18 @@ ci-admin publish --repository rolling-resolute --job 7 --package ament_package \
 - **Nothing is compressed.** There is no compressor in this code. apt
   and dnf both read the plain index files.
 - **The index is written after the change, not as part of it.** A
-  publish puts the files in place and records the build; the repository
-  is then marked, and its index is written from the database: at once by
-  `ci-admin publish`, and once a step by the reconciler, for however many
-  builds it published. Writing an index costs as much as the repository
-  is large. The files a build replaced are removed after the new index
-  is in place. A coordinator that stopped in between writes the index
-  when it starts.
+  publish puts the files in place and records the build; the stage is
+  then marked, and its index is written from the database: at once by
+  `ci-admin publish` and `ci-admin promote`, and once a step by the
+  reconciler, for however many builds it published. Writing an index
+  costs as much as the stage is large. A coordinator that stopped in
+  between writes the index when it starts. A reader of a stage sees the
+  list before a change or the list after it, never a mixture.
+- **A repository from before there were stages** becomes its own building
+  stage when the coordinator is upgraded: its files stay where they are,
+  the index at its root is removed, and the three stages are written at
+  start. Clients and the reconciler's `repository_url` must then name
+  `<name>/building` (or another stage), not `<name>`.
 - **Old index files.** The parts of the index are named by their hash, so
   a client that read the top a moment before a change still finds what
   it names. Superseded parts are kept for an hour, and at most twelve of
@@ -294,10 +336,11 @@ ci-admin rebuild --package rcutils
   of times, with a delay that doubles; after that it stays failed until
   its source or a dependency changes, or someone asks for a rebuild.
 - **A step publishes, then writes the indexes, then queues.** Every
-  build that finished since the last step is published, on every target;
-  then the index of each repository that changed is written, once; then
-  builds are queued. So a build is queued only when the index lists what
-  it depends on. A line in the log says what each step did and how long
+  build that finished since the last step is published into the building
+  stage, on every target; then the building index of each repository
+  that changed is written, once; then builds are queued. So a build is
+  queued only when the building index lists what it depends on, and
+  `repository_url` in a target's settings names the building stage. A line in the log says what each step did and how long
   each part took, and `reconcile-status --json` has the time of the last
   step.
 - **Nothing is kept in memory.** Every step reads where things stand from
@@ -306,8 +349,30 @@ ci-admin rebuild --package rcutils
 - **Tests per target.** A target's settings say whether its builds run
   the packages' tests. Without tests, a package does not wait for what
   only its tests depend on.
-- **Not done:** removing from a repository a package that is no longer
-  released; rebuilding when the job image or the job script changes.
+- **Testing follows when a target comes to rest.** Last in a step, a
+  target with no build queued or running has its testing stage brought
+  up to date. A build waiting for its next retry does not hold this up.
+- **Only a consistent set reaches testing:** the largest set of the
+  target's builds in which every build was built against the builds of
+  its dependencies that are in the set. A package that could not be
+  built against a new build of something it depends on is not in the
+  set, and neither is anything that depends on it; they leave testing
+  until they build. A package whose own new release does not build
+  stays, with the build it had.
+- **The health gate.** A target's settings may give a `health_gate`:
+  `packages` that the set must hold, a `package_count` it must reach,
+  and a `package_percent` of the target's packages it must reach. These
+  are the sync criteria of the existing build farm. A set that does not
+  pass is not promoted, and testing stays as it is.
+- **Holding testing.** `ci-admin hold-testing <target>` stops promotion
+  to a target's testing stage until `ci-admin release-testing <target>`.
+  `reconcile-status` shows for each target why testing is as it is.
+- **Targets move on their own.** Each target's testing stage is promoted
+  when that target is ready, so one architecture can be ahead of another.
+- **Not done:** removing from the building stage a package that is no
+  longer released (it leaves testing at the next promotion, and main at
+  the next promotion after that); rebuilding when the job image or the
+  job script changes.
 
 ## Testing
 
@@ -414,6 +479,36 @@ stores in about 16 kB. Nothing removes old jobs yet.
 
 The dropped calls are those that found the coordinator's connection
 queue full; they were closed and made again, and none was lost.
+
+The stages were tested with the same distribution on 2026-12-02, while a
+client read the testing and main stages of every target without pause
+(86,100 reads of the top of an index) and checked each new list against
+what every build in it was built against. `ci-scale run --fail-file`
+names packages whose builds are to fail.
+
+| Step | What testing did | What main did |
+|---|---|---|
+| Full build of 10,000 | Empty until each target had nothing left to build, then all 2,000 packages in one step | Empty |
+| `ci-admin promote` | | Took the 10,000 builds; first record |
+| New version of the lowest package, 9,605 rebuilds | Unchanged throughout the rebuild, then 1,921 packages a target in one step | Unchanged; its 9,605 older builds stayed stored |
+| New version of a package 874 others depend on, one of which cannot be built against it | The package that failed and the 72 that depend on it left testing; 802 moved to their new builds. On the target with a health gate that names the failed package, nothing changed | Unchanged |
+| The failed package builds | All 2,000 again, on every target | Unchanged |
+| `ci-admin promote` | | 9,605 builds updated; second record |
+| New version of a package, which does not build | Unchanged: the build before it stays | Unchanged |
+| It builds | It and the 39 that depend on it move | Unchanged |
+| `ci-admin promote --to` the first record | Unchanged | Lists exactly what it listed after the first promotion |
+
+The client never saw a package beside a build of a dependency it was
+not built against, and never found a file missing that a current list
+named. At each quiet moment every file each stage listed was there, and
+the files on disk were exactly those the database knew: 34,000 for the
+10,000 builds at first, 66,657 while main kept the older builds. The
+machine was short of memory that day, so no times are given.
+
+A repository from the commit before stages, with 1,000 builds, was
+upgraded in place: the same 3,400 files, the same package lists in the
+building stage, testing filled by the reconciler's first step, and the
+old files removed once nothing listed them.
 
 ### What has been tested where
 

@@ -1920,14 +1920,18 @@ fn a_build_is_published_into_a_signed_repository() {
     };
     assert_eq!(create(&repository), 201);
     assert_eq!(create(&repository), 409, "the name is taken");
-    // An empty repository is already signed and served.
-    let (status, release) = fetch("/test-apt/dists/resolute/InRelease");
-    assert_eq!(status, 200);
-    assert!(String::from_utf8_lossy(&release).contains("-----BEGIN PGP SIGNATURE-----"));
-    assert_eq!(
-        fetch("/test-apt/key.asc").1,
-        key.public_key_armored().into_bytes()
-    );
+    // An empty repository is already signed and served, in each of its
+    // three stages.
+    for stage in ["building", "testing", "main"] {
+        let (status, release) = fetch(&format!("/test-apt/{stage}/dists/resolute/InRelease"));
+        assert_eq!(status, 200, "{stage}");
+        assert!(String::from_utf8_lossy(&release).contains("-----BEGIN PGP SIGNATURE-----"));
+        assert_eq!(
+            fetch(&format!("/test-apt/{stage}/key.asc")).1,
+            key.public_key_armored().into_bytes()
+        );
+    }
+    assert_eq!(fetch("/test-apt/dists/resolute/InRelease").0, 404);
 
     // The rebuild counter goes up by one each time it is asked for.
     let next_revision = || {
@@ -2018,7 +2022,8 @@ fn a_build_is_published_into_a_signed_repository() {
     assert_eq!(status, 400, "{reply:?}");
     let (status, reply) = publish(1, "ros-rolling-my-tool");
     assert_eq!(status, 400, "the package carries revision 2: {reply:?}");
-    assert_eq!(fetch("/test-apt/pool/amd64/my_tool/my-tool.deb").0, 404);
+    let stored = "pool/amd64/my_tool/1.2.3-2resolute/my-tool.deb";
+    assert_eq!(fetch(&format!("/test-apt/building/{stored}")).0, 404);
 
     let (status, reply) = publish(2, "ros-rolling-my-tool");
     assert_eq!(status, 200, "{reply:?}");
@@ -2030,18 +2035,18 @@ fn a_build_is_published_into_a_signed_repository() {
 
     // The index names the file by the path and hash the coordinator
     // gives it, and the top of the index names that index by its hash.
-    let (_, packages) = fetch("/test-apt/dists/resolute/main/binary-amd64/Packages");
+    let (_, packages) = fetch("/test-apt/building/dists/resolute/main/binary-amd64/Packages");
     let packages = String::from_utf8(packages).unwrap();
     assert_eq!(
         packages,
         format!(
             "Package: ros-rolling-my-tool\nVersion: 1.2.3-2resolute\nArchitecture: amd64\n\
-             Filename: pool/amd64/my_tool/my-tool.deb\nSize: {}\nSHA256: {}\n",
+             Filename: {stored}\nSize: {}\nSHA256: {}\n",
             package.len(),
             hex_encode(&sha256(package))
         )
     );
-    let (_, release) = fetch("/test-apt/dists/resolute/Release");
+    let (_, release) = fetch("/test-apt/building/dists/resolute/Release");
     let index_hash = hex_encode(&sha256(packages.as_bytes()));
     assert!(String::from_utf8(release).unwrap().contains(&format!(
         " {index_hash} {} main/binary-amd64/Packages\n",
@@ -2049,12 +2054,52 @@ fn a_build_is_published_into_a_signed_repository() {
     )));
     assert_eq!(
         fetch(&format!(
-            "/test-apt/dists/resolute/main/binary-amd64/by-hash/SHA256/{index_hash}"
+            "/test-apt/building/dists/resolute/main/binary-amd64/by-hash/SHA256/{index_hash}"
         ))
         .1,
         packages.as_bytes()
     );
-    assert_eq!(fetch("/test-apt/pool/amd64/my_tool/my-tool.deb").1, package);
+    assert_eq!(fetch(&format!("/test-apt/building/{stored}")).1, package);
+    // The build is in building and in no other stage. It did not say
+    // what it was built against.
+    for stage in ["testing", "main"] {
+        let path = format!("/test-apt/{stage}/dists/resolute/main/binary-amd64/Packages");
+        assert_eq!(fetch(&path), (200, Vec::new()), "{stage}");
+    }
+    let (_, building) = c.admin(
+        "GET",
+        "/admin/v1/repositories/test-apt/stages/building",
+        None,
+    );
+    let listed = building.get("builds").unwrap().as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].get("built_against").unwrap().is_null());
+    assert_eq!(
+        c.admin(
+            "GET",
+            "/admin/v1/repositories/test-apt/stages/nowhere",
+            None
+        )
+        .0,
+        404
+    );
+
+    // Another job cannot take the place of a build that is published.
+    let other = c.submit("release", "linux", "amd64");
+    let other_job = c.claim(&session).unwrap();
+    assert_eq!(c.finish(&session, other_job, "success", Vec::new()).0, 200);
+    let (status, reply) = c.admin(
+        "POST",
+        "/admin/v1/repositories/test-apt/publish",
+        Some(Value::object([
+            ("job_id", Value::Int(other)),
+            ("package", Value::from("my_tool")),
+            ("version", Value::from("1.2.3")),
+            ("revision", Value::Int(2)),
+            ("names", Value::strings(["ros-rolling-my-tool"])),
+        ])),
+    );
+    assert_eq!(status, 409, "{reply:?}");
 
     let (_, status) = c.admin("GET", "/admin/v1/repositories/test-apt", None);
     let builds = status.get("builds").unwrap().as_array().unwrap();
@@ -2258,17 +2303,19 @@ fn an_index_left_behind_is_written_at_start() {
         ])),
     );
     assert_eq!(status, 201, "{reply:?}");
-    // A coordinator that stopped after publishing a build and before
-    // writing the index leaves the repository marked, and its index
+    // A coordinator that stopped after changing a stage's list and
+    // before writing its index leaves the stage marked, and its index
     // behind. The top of the index is removed here to see it come back.
-    let top = c.data_dir.join("repos/test-apt/dists/resolute/InRelease");
+    let top = c
+        .data_dir
+        .join("repos/test-apt/testing/dists/resolute/InRelease");
     assert!(top.exists());
     c.stop();
     fs::remove_file(&top).unwrap();
     let config = ci_postgres::Config::parse(&c.database_url).unwrap();
     let mut database = ci_postgres::Connection::connect(&config).unwrap();
     database
-        .batch("UPDATE repositories SET index_stale = true")
+        .batch("UPDATE repository_stages SET index_stale = true WHERE stage = 'testing'")
         .unwrap();
     drop(database);
     c.restart();
@@ -2365,12 +2412,17 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         place("check"),
         place("archive"),
     );
-    let (status, reply) = c.admin(
-        "PUT",
-        "/admin/v1/reconciler",
-        Some(ci_json::parse(&config).unwrap()),
-    );
-    assert_eq!(status, 200, "{reply:?}");
+    // The settings, with or without a health gate for the one target.
+    let configure = |gate: &str| {
+        let config = config.replace(r#""names":"#, &format!(r#"{gate}"names":"#));
+        let (status, reply) = c.admin(
+            "PUT",
+            "/admin/v1/reconciler",
+            Some(ci_json::parse(&config).unwrap()),
+        );
+        assert_eq!(status, 200, "{reply:?}");
+    };
+    configure("");
 
     // The test is the worker. It takes whatever job comes next and
     // returns its id, attempt and parameters.
@@ -2474,7 +2526,7 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
             let (_, index) = c.call(
                 &repo_url,
                 "GET",
-                "/test-apt/dists/resolute/main/binary-amd64/Packages",
+                "/test-apt/building/dists/resolute/main/binary-amd64/Packages",
                 None,
                 None,
             );
@@ -2529,10 +2581,78 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         }
     };
 
+    // What a stage lists, as a client reads it from the index: each
+    // package with its rebuild counter.
+    let stage = |stage: &str| -> Vec<String> {
+        let (status, index) = c.call(
+            &repo_url,
+            "GET",
+            &format!("/test-apt/{stage}/dists/resolute/main/binary-amd64/Packages"),
+            None,
+            None,
+        );
+        assert_eq!(status, 200);
+        let index = String::from_utf8(index).unwrap();
+        let mut listed = Vec::new();
+        for line in index.lines() {
+            if let Some(name) = line.strip_prefix("Package: ros-rolling-") {
+                listed.push(name.to_string());
+            } else if let Some(version) = line.strip_prefix("Version: 1.0.0-") {
+                let counter = version.strip_suffix("resolute").unwrap();
+                listed.last_mut().unwrap().push_str(&format!(" {counter}"));
+            }
+        }
+        listed.sort();
+        listed
+    };
+    let wait_for_stage = |name: &str, wanted: &[&str]| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while stage(name) != wanted {
+            assert!(Instant::now() < deadline, "{name} lists {:?}", stage(name));
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let testing_status = || {
+        let (_, status) = c.admin("GET", "/admin/v1/reconciler", None);
+        let target = &status.get("targets").unwrap().as_array().unwrap()[0];
+        str_of(target.get("testing").unwrap(), "status").to_string()
+    };
+    let wait_for_testing_status = |start: &str| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !testing_status().starts_with(start) {
+            assert!(Instant::now() < deadline, "testing: {}", testing_status());
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+    // Whether the package file of a build is still stored and served.
+    let served = |package: &str, counter: i64| {
+        let path = format!("/test-apt/testing/pool/amd64/{package}/1.0.0-{counter}resolute/p.deb");
+        c.call(&repo_url, "GET", &path, None, None).0 == 200
+    };
+
+    // Files are removed just after the index that no longer names them
+    // is in place.
+    let wait_until_gone = |package: &str, counter: i64| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while served(package, counter) {
+            assert!(
+                Instant::now() < deadline,
+                "{package} {counter} is still served"
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+
     // "low" first, and "high" only once "low" is published.
     assert_eq!(build("low", "success"), 1);
+    // Nothing reaches testing while a build of the target is queued.
+    wait_for_testing_status("waiting for 1 builds that are queued or running");
+    assert!(stage("testing").is_empty());
     assert_eq!(build("high", "success"), 1);
     wait_for(&["high up_to_date 1", "low up_to_date 1"]);
+    // With nothing left to build, testing gets both. Main gets nothing.
+    wait_for_stage("testing", &["high 1", "low 1"]);
+    assert!(stage("main").is_empty());
     // Nothing more is queued once everything is up to date.
     thread::sleep(Duration::from_secs(3));
     let (_, reply) = c.worker("/worker/v1/claim", &session, Value::object::<&str>([]));
@@ -2549,11 +2669,21 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     };
     rebuild_low();
     assert_eq!(build("low", "success"), 2);
+    // Building has the new "low" beside a "high" that was built against
+    // the old one. Testing still has the pair that belongs together.
+    wait_for_stage("building", &["high 1", "low 2"]);
+    assert_eq!(stage("testing"), ["high 1", "low 1"]);
     assert_eq!(build("high", "success"), 2);
     wait_for(&["high up_to_date 2", "low up_to_date 2"]);
+    // Then both move at once, and the builds nothing lists are removed.
+    wait_for_stage("testing", &["high 2", "low 2"]);
+    assert!(served("low", 2) && served("high", 2));
+    wait_until_gone("low", 1);
+    wait_until_gone("high", 1);
 
     // A build that fails, with no retries allowed, stays failed, and
-    // what depends on it waits. What was published stays published.
+    // what depends on it waits. What was published stays published, and
+    // stays in testing.
     rebuild_low();
     assert_eq!(build("low", "build_failure"), 3);
     wait_for(&["high blocked 2", "low failed 3"]);
@@ -2567,5 +2697,149 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         .map(|b| b.get("revision").unwrap().as_i64().unwrap())
         .collect();
     assert_eq!(published, [2, 2]);
+    wait_for_testing_status("lists all 2 packages");
+    assert_eq!(stage("testing"), ["high 2", "low 2"]);
+
+    // "low" is built again and "high" cannot be built against it. What
+    // is published of "high" does not belong beside the new "low", so
+    // the consistent set is "low" alone. A health gate that needs "high"
+    // keeps testing as it is.
+    configure(r#""health_gate": {"packages": ["high"]}, "#);
+    rebuild_low();
+    assert_eq!(build("low", "success"), 4);
+    assert_eq!(build("high", "build_failure"), 3);
+    wait_for(&["high failed 3", "low up_to_date 4"]);
+    wait_for_testing_status("not promoted: the health gate needs high");
+    assert_eq!(stage("building"), ["high 2", "low 4"]);
+    assert_eq!(stage("testing"), ["high 2", "low 2"]);
+    // What testing lists is still stored, though building moved on.
+    assert!(served("low", 2));
+
+    // A held stage is not promoted either, gate or no gate.
+    let hold = |held: bool| {
+        let (status, reply) = c.admin(
+            "POST",
+            "/admin/v1/reconciler/targets/ubuntu/hold",
+            Some(Value::object([
+                ("held", Value::Bool(held)),
+                ("reason", Value::from("looking at something")),
+            ])),
+        );
+        assert_eq!(status, 200, "{reply:?}");
+    };
+    hold(true);
+    configure("");
+    wait_for_testing_status("held by ");
+    assert!(testing_status().ends_with(": looking at something"));
+    assert_eq!(stage("testing"), ["high 2", "low 2"]);
+    // Without the gate and the hold, "high" leaves testing.
+    hold(false);
+    wait_for_stage("testing", &["low 4"]);
+    wait_for_testing_status("lists 1 of 2 packages; not high");
+    // The "low" that testing listed is removed now. The "high" that
+    // building still lists is not.
+    wait_until_gone("low", 2);
+    assert!(served("high", 2));
+
+    // Main is changed only when asked. Asking without a mark shows what
+    // would change and changes nothing.
+    let promote = |body: Value| c.admin("POST", "/admin/v1/promotions", Some(body));
+    let (status, shown) = promote(Value::object::<&str>([]));
+    assert_eq!(status, 200, "{shown:?}");
+    assert_eq!(shown.get("promoted").unwrap().as_bool(), Some(false));
+    let target = &shown.get("targets").unwrap().as_array().unwrap()[0];
+    assert_eq!(str_of(target, "target"), "ubuntu");
+    let added = target.get("added").unwrap().as_array().unwrap();
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].as_str(), Some("low 1.0.0-4"));
+    assert!(stage("main").is_empty());
+    let mark = |shown: &Value| Value::from(str_of(shown, "mark"));
+    let (status, reply) = promote(Value::object([("mark", Value::from("0".repeat(64)))]));
+    assert_eq!(status, 409, "{reply:?}");
+    let (status, reply) = promote(Value::object([("mark", mark(&shown))]));
+    assert_eq!(status, 200, "{reply:?}");
+    let first_record = reply.get("record").unwrap().as_i64().unwrap();
+    assert_eq!(stage("main"), ["low 4"]);
+    // The same again has nothing to do, and says so.
+    let (_, shown) = promote(Value::object::<&str>([]));
+    assert_eq!(shown.get("changes").unwrap().as_i64(), Some(0));
+    assert_eq!(promote(Value::object([("mark", mark(&shown))])).0, 409);
+
+    // Both are built again, testing follows, and main is promoted again.
+    rebuild_low();
+    assert_eq!(build("low", "success"), 5);
+    assert_eq!(build("high", "success"), 4);
+    wait_for_stage("testing", &["high 4", "low 5"]);
+    assert_eq!(stage("main"), ["low 4"]);
+    let (_, shown) = promote(Value::object::<&str>([]));
+    // A mark goes stale when testing changes after it was shown.
+    rebuild_low();
+    assert_eq!(build("low", "success"), 6);
+    assert_eq!(build("high", "success"), 5);
+    wait_for_stage("testing", &["high 5", "low 6"]);
+    let (status, reply) = promote(Value::object([("mark", mark(&shown))]));
+    assert_eq!(status, 409, "{reply:?}");
+    assert_eq!(stage("main"), ["low 4"]);
+    let (_, shown) = promote(Value::object::<&str>([]));
+    let (status, reply) = promote(Value::object([("mark", mark(&shown))]));
+    assert_eq!(status, 200, "{reply:?}");
+    let second_record = reply.get("record").unwrap().as_i64().unwrap();
+    assert_eq!(stage("main"), ["high 5", "low 6"]);
+    // Nothing lists the "low" of the first record any more, and it is
+    // kept, so that main can be set back. What was never in main and is
+    // in no stage is gone.
+    assert!(served("low", 4));
+    assert!(!served("low", 5) && !served("high", 4));
+
+    // Main is set back to the first record, which is recorded too.
+    let back = |extra: Option<Value>| {
+        let mut body = vec![("to", Value::Int(first_record))];
+        body.extend(extra.map(|mark| ("mark", mark)));
+        promote(Value::object(body))
+    };
+    let (status, shown) = back(None);
+    assert_eq!(status, 200, "{shown:?}");
+    let target = &shown.get("targets").unwrap().as_array().unwrap()[0];
+    assert_eq!(
+        target.get("updated").unwrap().as_array().unwrap()[0].as_str(),
+        Some("low 1.0.0-6 -> 1.0.0-4")
+    );
+    assert_eq!(
+        target.get("removed").unwrap().as_array().unwrap()[0].as_str(),
+        Some("high 1.0.0-5")
+    );
+    let (status, reply) = back(Some(mark(&shown)));
+    assert_eq!(status, 200, "{reply:?}");
+    assert_eq!(stage("main"), ["low 4"]);
+    assert_eq!(stage("testing"), ["high 5", "low 6"]);
+    let (_, records) = c.admin("GET", "/admin/v1/promotions/stages/main", None);
+    let records = records.get("promotions").unwrap().as_array().unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(str_of(&records[0], "kind"), "set_back");
+    assert_eq!(
+        records[0].get("set_back_to").unwrap().as_i64(),
+        Some(first_record)
+    );
+    assert_eq!(
+        records[1].get("record").unwrap().as_i64(),
+        Some(second_record)
+    );
+    assert!(!str_of(&records[2], "admin").is_empty());
+    let (_, record) = c.admin(
+        "GET",
+        &format!("/admin/v1/promotions/{second_record}"),
+        None,
+    );
+    let listed = record.get("builds").unwrap().as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed
+        .iter()
+        .all(|build| build.get("stored").unwrap().as_bool() == Some(true)));
+    assert_eq!(back(Some(Value::from("0".repeat(64)))).0, 409);
+    assert_eq!(
+        promote(Value::object([("to", Value::Int(999_999))])).0,
+        404,
+        "no such record"
+    );
     let _ = fs::remove_file(&key_path);
 }
