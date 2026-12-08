@@ -11,6 +11,8 @@
 const REFRESH_SECONDS = 15;
 // The page of a job that is running looks more often, to follow its log.
 const RUNNING_JOB_REFRESH_SECONDS = 5;
+// The pages that show whether something is wrong are also read more often.
+const HEALTH_REFRESH_SECONDS = 5;
 const STALE_SECONDS = 120;
 const SHOWN_PACKAGES = 300;
 const FIRST_LOG_SEGMENTS = 8;
@@ -231,7 +233,9 @@ async function home() {
       tile('jobs.html?state=running', 'Running', plural(o.jobs.running, 'job', 'jobs'),
         `${count(o.jobs.finished_last_day)} finished in the last day`),
       tile('workers.html', 'Workers', `${count(o.workers.online)} online`,
-        o.workers.silent ? `${count(o.workers.silent)} silent` : 'none silent', o.workers.silent > 0)),
+        o.workers.silent ? `${count(o.workers.silent)} silent` : 'none silent', o.workers.silent > 0),
+      tile('system.html', 'System', o.problems ? plural(o.problems, 'problem', 'problems') : 'No problems',
+        o.problems ? 'see what is wrong' : 'coordinator, database and workers', o.problems > 0)),
   ];
   for (const distribution of o.distributions) {
     parts.push(el('section', { class: 'panel' },
@@ -496,37 +500,216 @@ async function job() {
   return parts;
 }
 
+/** A number of bytes in words, in units of 1000. */
+function bytes(n) {
+  if (n === null || n === undefined) return '';
+  const units = ['bytes', 'kB', 'MB', 'GB', 'TB'];
+  let value = Number(n);
+  let unit = 0;
+  while (value >= 1000 && unit + 1 < units.length) { value /= 1000; unit += 1; }
+  return `${unit === 0 || value >= 10 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+}
+
+/** How full a disk is, in percent, rounded down so that 100 means full. */
+function fullPercent(disk) {
+  return disk.total_bytes > 0 ? 100 - Math.floor((disk.free_bytes * 100) / disk.total_bytes) : 0;
+}
+
 async function workers() {
   const fetched = await fetchJson('data/workers.json');
   if (!fetched) return [el('h1', { text: 'Workers' }), el('p', { class: 'note', text: 'Nothing is published yet.' })];
   const list = fetched.value.workers;
   const written = Date.parse(fetched.value.written_at);
-  const rows = list.map((worker) => el('tr', {},
-    el('td', { text: worker.name }),
-    el('td', { class: 'n', text: String(worker.worker_id) }),
-    el('td', { text: worker.pool }),
-    el('td', { text: `${worker.os}/${worker.arch}` }),
-    el('td', {}, statePill(worker.state)),
-    el('td', {}, jobLink(worker.job_id)),
-    el('td', { class: worker.state === 'silent' ? 'bad' : '', text: `${span((written - Date.parse(worker.last_seen_at)) / 1000)} before` }),
-    el('td', {}, when(worker.registered_at))));
+  const rows = list.map((worker) => {
+    const health = worker.health || {};
+    const disks = (health.disks || []).slice().sort((a, b) => fullPercent(b) - fullPercent(a));
+    const busy = health.load1 !== null && health.load1 !== undefined
+      ? `${health.load1.toFixed(2)}${health.cpus ? ` on ${health.cpus}` : ''}`
+      : (health.cpu_percent !== null && health.cpu_percent !== undefined ? `${Math.round(health.cpu_percent)}%` : '');
+    const problems = worker.problems || [];
+    return el('tr', {},
+      el('td', { text: worker.name }),
+      el('td', { class: 'n', text: String(worker.worker_id) }),
+      el('td', { text: worker.pool }),
+      el('td', { text: `${worker.os}/${worker.arch}` }),
+      el('td', {}, statePill(worker.state)),
+      el('td', {}, jobLink(worker.job_id)),
+      el('td', { class: 'n', text: busy }),
+      el('td', { class: 'n', text: health.memory_total_bytes ? `${bytes(health.memory_available_bytes)} of ${bytes(health.memory_total_bytes)}` : '' }),
+      el('td', { class: 'wrap' }, disks.map((disk) => el('div', {},
+        el('span', { class: 'mono', text: disk.path }), ` ${fullPercent(disk)}% full, ${bytes(disk.free_bytes)} left`))),
+      el('td', { class: worker.state === 'silent' ? 'bad' : '', text: `${span((written - Date.parse(worker.last_seen_at)) / 1000)} before` }),
+      el('td', { class: problems.length ? 'bad wrap' : 'wrap', text: problems.join('; ') }));
+  });
+  const silentAfter = fetched.value.silent_after_seconds || 30;
   return [
     el('div', { class: 'head' }, el('h1', { text: 'Workers' }),
       el('span', { class: 'quiet', text: plural(list.length, 'worker', 'workers') })),
     el('section', { class: 'panel' },
-      rows.length ? table(['Name', el('th', { scope: 'col', class: 'n', text: 'Number' }), 'Pool', 'Platform', 'State', 'Job', 'Last call', 'Registered'], rows)
+      rows.length ? table(['Name', el('th', { scope: 'col', class: 'n', text: 'Number' }), 'Pool', 'Platform', 'State', 'Job',
+        el('th', { scope: 'col', class: 'n', text: 'Load' }), el('th', { scope: 'col', class: 'n', text: 'Memory available' }),
+        'Disks', 'Last call', 'Problems'], rows)
         : el('p', { class: 'note', text: 'No worker has called in the last hour.' }),
-      el('p', { class: 'note', text: 'A worker is shown as silent when it has not called for a minute, and is dropped from the list after an hour. A worker gets a new number each time its program starts.' })),
+      el('p', { class: 'note', text: `A worker is shown as silent when it has not called for ${silentAfter} seconds, and is dropped from the list after an hour. A worker that starts again takes the place of its earlier entry. Load is the load average over a minute beside the number of processors, or the share of the processors in use where the system has no load average.` })),
   ];
+}
+
+// ---------------------------------------------------------------------
+// The System page
+// ---------------------------------------------------------------------
+
+const SVG = 'http://www.w3.org/2000/svg';
+
+function svg(tag, attributes) {
+  const node = document.createElementNS(SVG, tag);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+  return node;
+}
+
+function clock(seconds) {
+  return new Date(seconds * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+/** One measure over the day: a line from zero, the newest value in words,
+ * and the value under the pointer. `points` are [time, value] pairs. */
+function chart(title, points, format, interval) {
+  const W = 300;
+  const H = 72;
+  const known = points.filter((point) => point[1] !== null && point[1] !== undefined);
+  const figure = el('figure', { class: 'panel chart' });
+  const latest = known.length ? known[known.length - 1] : null;
+  figure.append(el('figcaption', {},
+    el('span', { class: 'label', text: title }),
+    el('span', { class: 'value', text: latest ? format(latest[1]) : 'no samples' })));
+  if (known.length < 2) return figure;
+  const first = known[0][0];
+  const last = Math.max(latest[0], first + 1);
+  const top = Math.max(...known.map((point) => point[1])) || 1;
+  const x = (time) => ((time - first) / (last - first)) * W;
+  const y = (value) => H - 1 - (value / top) * (H - 6);
+  // A gap in the samples, when the coordinator was stopped, is a gap in the line.
+  let path = '';
+  let before = null;
+  for (const [time, value] of known) {
+    path += `${before !== null && time - before <= interval * 3 ? 'L' : 'M'}${x(time).toFixed(1)} ${y(value).toFixed(1)}`;
+    before = time;
+  }
+  const plot = svg('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', role: 'img',
+    'aria-label': `${title}: now ${format(latest[1])}, at most ${format(top)} since ${clock(first)}` });
+  plot.append(svg('line', { class: 'base', x1: 0, x2: W, y1: H - 1, y2: H - 1 }));
+  plot.append(svg('path', { class: 'line', d: path }));
+  const cross = svg('line', { class: 'cross', y1: 0, y2: H, x1: 0, x2: 0, visibility: 'hidden' });
+  plot.append(cross);
+  const told = el('span', { class: 'told quiet', text: `0 to ${format(top)}` });
+  const rest = told.textContent;
+  const point = (event) => {
+    const box = plot.getBoundingClientRect();
+    const time = first + ((event.clientX - box.left) / box.width) * (last - first);
+    let near = known[0];
+    for (const candidate of known) if (Math.abs(candidate[0] - time) < Math.abs(near[0] - time)) near = candidate;
+    cross.setAttribute('x1', x(near[0]));
+    cross.setAttribute('x2', x(near[0]));
+    cross.setAttribute('visibility', 'visible');
+    told.textContent = `${clock(near[0])}: ${format(near[1])}`;
+  };
+  plot.addEventListener('pointermove', point);
+  plot.addEventListener('pointerdown', point);
+  plot.addEventListener('pointerleave', () => { cross.setAttribute('visibility', 'hidden'); told.textContent = rest; });
+  figure.append(plot, el('div', { class: 'axis quiet' },
+    el('span', { text: clock(first) }), told, el('span', { text: clock(latest[0]) })));
+  return figure;
+}
+
+const systemView = { numbers: false };
+
+async function system() {
+  const fetched = await fetchJson('data/health.json');
+  if (!fetched) return [el('h1', { text: 'System' }), el('p', { class: 'note', text: 'Nothing is published yet.' })];
+  const { problems, current, history } = fetched.value;
+  const parts = [el('h1', { text: 'System' })];
+  parts.push(el('section', { class: 'panel', 'aria-label': 'Problems' },
+    el('div', { class: 'head' }, el('h2', { text: 'Problems' }),
+      problems.length ? pill(plural(problems.length, 'problem', 'problems'), 'bad') : pill('None', 'ok')),
+    problems.length
+      ? el('ul', { class: 'problems' }, problems.map((problem) => el('li', {},
+        problem.text, problem.worker_id ? [' ', el('a', { href: 'workers.html', text: 'Workers' })] : null)))
+      : el('p', { class: 'note', text: 'Nothing is wrong with the coordinator, the database, the queue or the workers, as far as they are measured.' })));
+  if (!current) {
+    parts.push(el('p', { class: 'note', text: 'The coordinator has not sampled itself yet.' }));
+    return parts;
+  }
+  const machine = current.coordinator.machine || {};
+  const disk = (machine.disks || [])[0];
+  const fact = (label, value) => [el('dt', { text: label }), el('dd', { text: value })];
+  parts.push(el('section', { class: 'tiles', 'aria-label': 'Now' },
+    el('div', { class: 'panel' }, el('h2', { text: 'Coordinator' }), el('dl', {},
+      fact('Running for', span(current.coordinator.uptime_seconds)),
+      fact('Memory it holds', bytes(current.coordinator.memory_rss_bytes) || 'not known'),
+      fact('Last reconciler step', `${count(current.coordinator.reconcile_ms)} ms`))),
+    el('div', { class: 'panel' }, el('h2', { text: 'Its machine' }), el('dl', {},
+      fact('Load', machine.load1 !== null && machine.load1 !== undefined ? `${machine.load1.toFixed(2)} on ${machine.cpus} processors` : 'not known'),
+      fact('Memory available', machine.memory_total_bytes ? `${bytes(machine.memory_available_bytes)} of ${bytes(machine.memory_total_bytes)}` : 'not known'),
+      fact('Disk of the data directory', disk ? `${fullPercent(disk)}% full, ${bytes(disk.free_bytes)} left` : 'not known'))),
+    el('div', { class: 'panel' }, el('h2', { text: 'Database' }), el('dl', {},
+      fact('Size', bytes(current.database.size_bytes)),
+      fact('Connections', `${count(current.database.connections)} of ${count(current.database.max_connections)}`),
+      fact('Answer time', `${current.database.round_trip_ms.toFixed(1)} ms`))),
+    el('div', { class: 'panel' }, el('h2', { text: 'Work' }), el('dl', {},
+      fact('Jobs', `${count(current.jobs.queued)} queued, ${count(current.jobs.running)} running`),
+      fact('Workers', `${count(current.workers.online)} online, ${count(current.workers.silent)} silent`),
+      fact('Jobs waiting to be published', count(current.publisher.jobs_waiting))))));
+  parts.push(el('p', { class: 'note' }, 'Sampled ', when(new Date(current.at * 1000).toISOString()),
+    `, and every ${span(history.interval_seconds)}. The problems above are worked out each time the state is published.`));
+
+  const column = (name) => history.columns.indexOf(name);
+  const series = (name) => history.rows.map((row) => [row[0], row[column(name)]]);
+  const whole = (n) => count(Math.round(n));
+  const charts = [
+    ['Jobs queued', 'jobs_queued', whole],
+    ['Jobs running', 'jobs_running', whole],
+    ['Workers online', 'workers_online', whole],
+    ['Workers silent', 'workers_silent', whole],
+    ['Load of the coordinator’s machine', 'load1', (n) => n.toFixed(2)],
+    ['Memory available on it', 'memory_available_bytes', bytes],
+    ['Disk left for the data directory', 'disk_free_bytes', bytes],
+    ['Memory the coordinator holds', 'memory_rss_bytes', bytes],
+    ['Size of the database', 'database_size_bytes', bytes],
+    ['Database connections', 'database_connections', whole],
+    ['Database answer time', 'database_round_trip_ms', (n) => `${n.toFixed(1)} ms`],
+    ['Jobs waiting to be published', 'jobs_waiting_to_publish', whole],
+  ];
+  parts.push(el('h2', { text: 'The last day' }),
+    el('section', { class: 'charts', 'aria-label': 'The last day' },
+      charts.map(([title, name, format]) => chart(title, series(name), format, history.interval_seconds))));
+
+  // The same numbers as a table: one row for each hour, newest first.
+  const hourly = [];
+  let hour = null;
+  for (let i = history.rows.length - 1; i >= 0; i -= 1) {
+    const at = Math.floor(history.rows[i][0] / 3600);
+    if (at !== hour) { hourly.push(history.rows[i]); hour = at; }
+  }
+  const details = el('details', { class: 'panel', open: systemView.numbers },
+    el('summary', { text: 'The numbers, one row for each hour' }),
+    table(['Time', ...charts.map(([title]) => el('th', { scope: 'col', class: 'n', text: title }))],
+      hourly.map((row) => el('tr', {},
+        el('td', {}, when(new Date(row[0] * 1000).toISOString())),
+        charts.map(([, name, format]) => {
+          const value = row[column(name)];
+          return el('td', { class: 'n', text: value === null || value === undefined ? '' : format(value) });
+        })))));
+  details.addEventListener('toggle', () => { systemView.numbers = details.open; });
+  parts.push(details);
+  return parts;
 }
 
 // ---------------------------------------------------------------------
 // Drawing and refreshing
 // ---------------------------------------------------------------------
 
-const pages = { index: home, distribution, jobs, job, workers };
+const pages = { index: home, distribution, jobs, job, workers, system };
 let drawing = false;
-let refreshSeconds = REFRESH_SECONDS;
+let refreshSeconds = ['system', 'workers'].includes(document.body.dataset.page) ? HEALTH_REFRESH_SECONDS : REFRESH_SECONDS;
 let timer = null;
 
 async function refresh() {

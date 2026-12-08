@@ -22,6 +22,7 @@ const USAGE: &str = "\
 Usage:
   ci-worker work --coordinator <url> --token-file <file> --work-dir <dir>
                 [--ca-file <file>] [--runtime <endpoint>] [--job-network <name>]
+                [--watch-disk <dir>]...
   ci-worker run-job --job <file> --work-dir <dir> [--runtime <endpoint>]
                    [--job-network <name>]
 
@@ -34,6 +35,11 @@ work: registers with a coordinator, then claims and runs jobs until killed.
   --ca-file <file>      Certificate authorities to trust for https://, in
                         PEM. Required for an https:// coordinator.
   --work-dir <dir>      Scratch space for running jobs. Created if missing.
+  --watch-disk <dir>    Also tell the coordinator how full the disk that
+                        holds this directory is, as is always done for
+                        the work directory. Give the place the container
+                        runtime keeps its images, if that is another
+                        disk. May be given more than once.
 
 run-job: runs one job from a file, with no coordinator, and leaves log.txt,
 outcome.json and the job's outputs (under out/) in the work directory.
@@ -107,6 +113,7 @@ fn work_command(args: &[String]) -> Result<(), String> {
     let mut work_dir: Option<PathBuf> = None;
     let mut runtime: Option<String> = None;
     let mut network: Option<String> = None;
+    let mut watched = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let mut value = || {
@@ -115,6 +122,7 @@ fn work_command(args: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("{arg} needs a value"))
         };
         match arg.as_str() {
+            "--watch-disk" => watched.push(PathBuf::from(value()?)),
             "--coordinator" => coordinator = Some(value()?),
             "--token-file" => token_file = Some(PathBuf::from(value()?)),
             "--ca-file" => ca_file = Some(PathBuf::from(value()?)),
@@ -159,6 +167,8 @@ fn work_command(args: &[String]) -> Result<(), String> {
         enrolment_token,
         runtime: runtime_client(runtime, network)?,
         work_dir: work_dir.ok_or("--work-dir is required")?,
+        watched,
+        health: std::sync::OnceLock::new(),
     }
     .run()
 }

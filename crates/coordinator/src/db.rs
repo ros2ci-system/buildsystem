@@ -310,6 +310,18 @@ const MIGRATIONS: &[&str] = &[
         destination text NOT NULL
     );
     ALTER TABLE stored_files ADD COLUMN private boolean NOT NULL DEFAULT false;",
+    // 11: health. A worker says how its machine is doing, and says who
+    // it is when it registers, so that the registration it had before a
+    // restart can be told from a worker that has gone missing. The
+    // coordinator keeps about a day of samples of the whole system.
+    "ALTER TABLE workers ADD COLUMN identity text NOT NULL DEFAULT '';
+    ALTER TABLE workers ADD COLUMN replaced boolean NOT NULL DEFAULT false;
+    ALTER TABLE workers ADD COLUMN health text;
+    ALTER TABLE workers ADD COLUMN health_at timestamptz;
+    CREATE TABLE health_samples (
+        at timestamptz PRIMARY KEY,
+        sample text NOT NULL
+    );",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -417,6 +429,31 @@ pub struct WorkerStatus {
     pub job_id: Option<i64>,
     /// How long ago it last called, in seconds.
     pub silent_seconds: i64,
+    /// The same worker has registered again since: this registration is
+    /// over.
+    pub replaced: bool,
+    /// What it last said about its machine, as JSON, and how long ago.
+    pub health: Option<String>,
+    pub health_seconds: Option<i64>,
+}
+
+/// Jobs that wait for one kind of worker.
+#[derive(Debug, Clone)]
+pub struct Waiting {
+    pub pool: String,
+    pub os: String,
+    pub arch: String,
+    pub jobs: i64,
+    /// How long the oldest of them has waited, in seconds.
+    pub oldest_seconds: i64,
+}
+
+/// What PostgreSQL says about itself.
+#[derive(Debug, Clone, Copy)]
+pub struct DatabaseHealth {
+    pub size_bytes: i64,
+    pub connections: i64,
+    pub max_connections: i64,
 }
 
 /// A job as a list of jobs shows it.
@@ -2015,18 +2052,35 @@ impl Db {
         session_hash: &str,
         os: &str,
         arch: &str,
+        identity: &str,
     ) -> Result<Option<Worker>, Error> {
         self.with(|c| {
+            // A worker that names itself replaces the registration it
+            // had under the same token before it started again. A job
+            // that registration was running is lost with it: its lease
+            // ends now, so that it is tried again without waiting for
+            // the lease to run out.
             let rows = c.query(
-                "INSERT INTO workers (token_id, session_hash, pool, os, arch)
-                 SELECT id, $2, pool, $3, $4 FROM worker_tokens
-                 WHERE token_hash = $1 AND NOT revoked
-                 RETURNING id, pool, os, arch, draining",
+                "WITH new AS (
+                     INSERT INTO workers (token_id, session_hash, pool, os, arch, identity)
+                     SELECT id, $2, pool, $3, $4, $5 FROM worker_tokens
+                     WHERE token_hash = $1 AND NOT revoked
+                     RETURNING id, token_id, pool, os, arch, draining),
+                 old AS (
+                     UPDATE workers w SET replaced = true FROM new
+                     WHERE $5 <> '' AND w.identity = $5 AND w.token_id = new.token_id
+                       AND w.id <> new.id AND NOT w.replaced
+                     RETURNING w.id),
+                 lost AS (
+                     UPDATE jobs j SET lease_expires_at = now() FROM old
+                     WHERE j.state = 'running' AND j.worker_id = old.id)
+                 SELECT id, pool, os, arch, draining FROM new",
                 &[
                     token_hash.into(),
                     session_hash.into(),
                     os.into(),
                     arch.into(),
+                    identity.into(),
                 ],
             )?;
             rows.first().map(worker_from_row).transpose()
@@ -2046,6 +2100,86 @@ impl Db {
                 &[session_hash.into()],
             )?;
             rows.first().map(worker_from_row).transpose()
+        })
+    }
+
+    /// Keeps what a worker said about its machine.
+    pub fn set_worker_health(&self, id: i64, health: &str) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE workers SET health = $2, health_at = now() WHERE id = $1",
+                &[id.into(), health.into()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The queued jobs, counted by the kind of worker they wait for.
+    pub fn waiting_jobs(&self) -> Result<Vec<Waiting>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT pool, os, arch, count(*),
+                        extract(epoch FROM now() - min(created_at))::bigint
+                 FROM jobs WHERE state = 'queued'
+                 GROUP BY pool, os, arch ORDER BY pool, os, arch",
+                &[],
+            )?
+            .iter()
+            .map(|row| {
+                Ok(Waiting {
+                    pool: row.text(0)?.to_string(),
+                    os: row.text(1)?.to_string(),
+                    arch: row.text(2)?.to_string(),
+                    jobs: row.int(3)?,
+                    oldest_seconds: row.int(4)?,
+                })
+            })
+            .collect()
+        })
+    }
+
+    pub fn database_health(&self) -> Result<DatabaseHealth, Error> {
+        self.with(|c| {
+            let rows = c.query(
+                "SELECT pg_database_size(current_database()),
+                        (SELECT count(*) FROM pg_stat_activity
+                         WHERE datname = current_database()),
+                        current_setting('max_connections')::bigint",
+                &[],
+            )?;
+            let row = rows.first().ok_or_else(no_row)?;
+            Ok(DatabaseHealth {
+                size_bytes: row.int(0)?,
+                connections: row.int(1)?,
+                max_connections: row.int(2)?,
+            })
+        })
+    }
+
+    /// Keeps a sample of the system, and forgets those older than the
+    /// day the site shows.
+    pub fn add_health_sample(&self, sample: &str) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO health_samples (at, sample) VALUES (now(), $1)
+                 ON CONFLICT (at) DO NOTHING",
+                &[sample.into()],
+            )?;
+            c.execute(
+                "DELETE FROM health_samples WHERE at < now() - interval '25 hours'",
+                &[],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The samples kept, oldest first.
+    pub fn health_samples(&self) -> Result<Vec<String>, Error> {
+        self.with(|c| {
+            c.query("SELECT sample FROM health_samples ORDER BY at", &[])?
+                .iter()
+                .map(|row| Ok(row.text(0)?.to_string()))
+                .collect()
         })
     }
 
@@ -2072,7 +2206,9 @@ impl Db {
                             w.draining,
                             (SELECT max(j.id) FROM jobs j
                              WHERE j.state = 'running' AND j.worker_id = w.id),
-                            extract(epoch FROM now() - w.last_seen_at)::bigint
+                            extract(epoch FROM now() - w.last_seen_at)::bigint,
+                            w.replaced, w.health,
+                            extract(epoch FROM now() - w.health_at)::bigint
                      FROM workers w JOIN worker_tokens t ON t.id = w.token_id
                      WHERE NOT t.revoked
                      ORDER BY w.id DESC"
@@ -2093,6 +2229,9 @@ impl Db {
                     draining: row.bool(8)?,
                     job_id: row.opt_int(9)?,
                     silent_seconds: row.int(10)?,
+                    replaced: row.bool(11)?,
+                    health: row.get(12).map(str::to_string),
+                    health_seconds: row.opt_int(13)?,
                 })
             })
             .collect()

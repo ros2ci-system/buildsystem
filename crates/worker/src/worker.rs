@@ -9,6 +9,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,10 @@ use crate::run::{self, Control};
 /// The most log sent in one Report. The rest follows in the next.
 const MAX_LOG_CHUNK: usize = 1024 * 1024;
 
+/// How often this machine's health is sampled. Where it takes a
+/// PowerShell command to do it, that is done less often.
+const HEALTH_INTERVAL: Duration = Duration::from_secs(if cfg!(windows) { 30 } else { 10 });
+
 /// The longest a reply from the coordinator may be.
 const MAX_REPLY: usize = 64 * 1024 * 1024;
 
@@ -43,6 +48,10 @@ pub struct Worker {
     pub enrolment_token: String,
     pub runtime: Client,
     pub work_dir: PathBuf,
+    /// Other places whose disks are watched, besides the work directory.
+    pub watched: Vec<PathBuf>,
+    /// Samples this machine's health once the worker runs.
+    pub health: OnceLock<ci_health::Monitor>,
 }
 
 struct Session {
@@ -69,10 +78,16 @@ impl Worker {
             .map_err(|e| format!("cannot create {}: {e}", self.work_dir.display()))?;
         let identity = self.identity()?;
         self.clean_up_after_a_crash(&identity);
-        let mut session = self.register()?;
+        let mut paths = vec![self.work_dir.clone()];
+        paths.extend(self.watched.iter().cloned());
+        let _ = self
+            .health
+            .set(ci_health::Monitor::start(paths, HEALTH_INTERVAL));
+        let mut session = self.register(&identity)?;
         let mut failures = 0u32;
         loop {
-            match self.post(PATH_CLAIM, &session.token, &Value::object::<&str>([])) {
+            let body = Value::Object(self.health_member().into_iter().collect());
+            match self.post(PATH_CLAIM, &session.token, &body) {
                 Ok((200, reply)) => {
                     failures = 0;
                     match parse_claim(&reply) {
@@ -92,7 +107,7 @@ impl Worker {
                     // The coordinator no longer knows this session, for
                     // example because its database was replaced.
                     eprintln!("the coordinator no longer knows this worker; registering again");
-                    session = self.register()?;
+                    session = self.register(&identity)?;
                 }
                 Ok((status, reply)) => {
                     eprintln!(
@@ -153,7 +168,14 @@ impl Worker {
         }
     }
 
-    fn register(&self) -> Result<Session, String> {
+    /// This machine's health, if there is a sample that was not sent
+    /// yet, as a member of the body of a call.
+    fn health_member(&self) -> Option<(String, Value)> {
+        let sample = self.health.get()?.take()?;
+        Some(("health".to_string(), sample.to_json()))
+    }
+
+    fn register(&self, identity: &str) -> Result<Session, String> {
         let mut failures = 0u32;
         loop {
             // What the worker can run is decided by its container
@@ -177,6 +199,9 @@ impl Worker {
                 ("protocol_version", Value::Int(PROTOCOL_VERSION)),
                 ("os", Value::from(field("Os")?)),
                 ("arch", Value::from(field("Arch")?)),
+                // A worker that starts again says who it was, so that the
+                // coordinator does not go on waiting for the one before.
+                ("identity", Value::from(identity)),
             ]);
             match self.post(PATH_REGISTER, &self.enrolment_token, &body) {
                 Ok((200, reply)) => {
@@ -549,12 +574,14 @@ impl Reporter<'_> {
     fn report(&mut self) -> bool {
         self.last = Some(Instant::now());
         let chunk = read_from(&self.log_path, self.offset, MAX_LOG_CHUNK).unwrap_or_default();
-        let body = Value::object([
-            ("job_id", Value::Int(self.job_id)),
-            ("attempt", Value::Int(self.attempt)),
-            ("log_offset", Value::Int(self.offset as i64)),
-            ("log_base64", Value::from(base64_encode(&chunk))),
-        ]);
+        let mut members = vec![
+            ("job_id".to_string(), Value::Int(self.job_id)),
+            ("attempt".to_string(), Value::Int(self.attempt)),
+            ("log_offset".to_string(), Value::Int(self.offset as i64)),
+            ("log_base64".to_string(), Value::from(base64_encode(&chunk))),
+        ];
+        members.extend(self.worker.health_member());
+        let body = Value::Object(members);
         match self.worker.post(PATH_REPORT, self.token, &body) {
             Ok((200, reply)) => {
                 // The coordinator says how much it holds. That is where

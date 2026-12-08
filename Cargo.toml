@@ -8,6 +8,7 @@ members = [
     "crates/http",
     "crates/net",
     "crates/s3",
+    "crates/health",
     "crates/container",
     "crates/postgres",
     "crates/protocol",

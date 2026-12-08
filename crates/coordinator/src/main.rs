@@ -67,6 +67,16 @@ option, so that the password does not show in the process list.
                              Default 10.
   --site-dir <dir>           The files of the site, stored beside what is
                              published each time the coordinator starts.
+  --health-interval-seconds <n>
+                             How often the coordinator samples itself and
+                             the database. A day of samples is kept.
+                             Default 60.
+  --otlp-url <url>           Also send each sample, and what the workers say
+                             of their machines, to a metrics backend as OTLP
+                             over HTTP in JSON. Give the address without
+                             /v1/metrics, as http://collector:4318. If the
+                             CI_OTLP_AUTHORIZATION environment variable is
+                             set, it is sent as the Authorization header.
   --lease-seconds <n>        How long a job stays claimed without a Report.
                              Default 60.
   --report-interval-seconds <n>
@@ -98,6 +108,8 @@ struct Options {
     publish_region: String,
     publish_interval: u64,
     site_dir: Option<PathBuf>,
+    health_interval: u64,
+    otlp_url: Option<String>,
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
@@ -115,6 +127,8 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut publish_region = "us-east-1".to_string();
     let mut publish_interval = 10;
     let mut site_dir = None;
+    let mut health_interval = 60;
+    let mut otlp_url = None;
     // lease, report interval, claim interval, max failures, backoff
     let mut numbers = [60i64, 10, 3, 3, 30];
     let mut iter = args.iter();
@@ -145,6 +159,8 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--publish-region" => publish_region = value()?,
             "--publish-interval-seconds" => publish_interval = number(value()?)? as u64,
             "--site-dir" => site_dir = Some(PathBuf::from(value()?)),
+            "--health-interval-seconds" => health_interval = number(value()?)? as u64,
+            "--otlp-url" => otlp_url = Some(value()?),
             "--lease-seconds" => numbers[0] = number(value()?)?,
             "--report-interval-seconds" => numbers[1] = number(value()?)?,
             "--claim-interval-seconds" => numbers[2] = number(value()?)?,
@@ -177,6 +193,8 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         publish_region,
         publish_interval,
         site_dir,
+        health_interval,
+        otlp_url,
         settings_numbers: numbers,
     })
 }
@@ -252,8 +270,25 @@ fn run(args: &[String]) -> Result<(), String> {
         None => None,
     };
 
+    let otlp = match &options.otlp_url {
+        Some(url) => Some(
+            api::health::Otlp::new(
+                forges.clone(),
+                url,
+                std::env::var("CI_OTLP_AUTHORIZATION").ok(),
+            )
+            .map_err(|e| format!("--otlp-url: {e}"))?,
+        ),
+        None => None,
+    };
+
     let [lease, report, claim, max_failures, backoff] = options.settings_numbers;
     let coordinator = Arc::new(Coordinator {
+        health: api::health::Health::new(
+            options.data_dir.clone(),
+            Duration::from_secs(options.health_interval),
+            otlp,
+        ),
         publisher,
         signing_key,
         publishing: std::sync::Mutex::new(()),
@@ -371,6 +406,29 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                     Err(_) => {}
                 }
+            }
+        });
+    }
+    {
+        let coordinator = Arc::clone(&coordinator);
+        let interval = coordinator.health.interval;
+        if let Some(url) = &options.otlp_url {
+            eprintln!("exporting metrics to {url} as OTLP");
+        }
+        thread::spawn(move || {
+            let mut last_error = String::new();
+            loop {
+                let started = std::time::Instant::now();
+                match coordinator.health_step() {
+                    Ok(()) => last_error.clear(),
+                    // The same trouble at every step is said once.
+                    Err(message) if message != last_error => {
+                        eprintln!("health: {message}");
+                        last_error = message;
+                    }
+                    Err(_) => {}
+                }
+                thread::sleep(interval.saturating_sub(started.elapsed()));
             }
         });
     }

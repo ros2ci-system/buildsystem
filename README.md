@@ -26,6 +26,7 @@ is connected to the ROS build farm or to any official ROS infrastructure.**
 | `crates/http` | HTTP/1.1 client and server over any byte stream |
 | `crates/net` | URLs, TCP connections and TLS (the only crate that uses rustls) |
 | `crates/s3` | Writes objects to storage that speaks the S3 API, with AWS Signature Version 4 |
+| `crates/health` | Samples the disks, memory and load of the machine a program runs on |
 | `crates/container` | Client for the Docker and Podman HTTP API, over a Unix socket or a Windows named pipe |
 | `crates/postgres` | PostgreSQL client: wire protocol, SCRAM-SHA-256 login, parameterised queries |
 | `crates/protocol` | What the coordinator and its workers say to each other |
@@ -406,7 +407,8 @@ ci-coordinator ... --publish-url https://store.example/bucket/folder \
   | `data/overview.json` | Queue, workers, and each distribution's targets | When it changes |
   | `data/distributions/<name>.json` | Every package on every target: state, versions in building, testing and main, why | When it changes |
   | `data/jobs.json` | Every running job, the next 100 queued and the last 200 finished | When it changes |
-  | `data/workers.json` | Workers that called in the last hour | When it changes |
+  | `data/workers.json` | Workers that called in the last hour, with what each says of its machine and what is wrong with it | When it changes |
+  | `data/health.json` | What is wrong, the newest sample of the coordinator and PostgreSQL, and a day of samples | When it changes |
   | `data/jobs/<id>.json` | One job: state, times, worker, parameters, artifacts, how much log | When the job changes, once it has started |
   | `logs/<id>/<attempt>/<n>.txt` | The log in pieces of 128 KiB | As the log grows; a full piece once |
 
@@ -420,20 +422,22 @@ ci-coordinator ... --publish-url https://store.example/bucket/folder \
   loses none of it. Given a `--publish-url` it has not published to
   before, the coordinator publishes every job again.
 - **The pages** are `index.html`, `distribution.html?name=<name>`,
-  `jobs.html`, `job.html?id=<id>` and `workers.html`. They are plain files
+  `jobs.html`, `job.html?id=<id>`, `workers.html` and `system.html`. They are plain files
   with relative addresses, so they work from any folder of any static
   host. `--site-dir` stores them beside the data each time the coordinator
-  starts. A page fetches what it shows again every 15 seconds, and the
-  page of a running job every 5, which is how console output follows the
-  job. What is read is shown as text, never as markup.
+  starts. A page fetches what it shows again every 15 seconds; the page
+  of a running job, the Workers page and the System page every 5, which is
+  how console output follows the job. What is read is shown as text, never
+  as markup.
 - **What is public.** Everything above, to anyone who can read the store:
   job parameters that are single short values, the start of each command,
-  worker token names, and logs. A job's whole description is not
+  worker token names, the paths of the disks a worker watches, and logs.
+  A job's whole description is not
   published. The log of a job that reads a private stored file is not
   published either; the job's page says so.
 - **Not done:** who asked for a job; artifacts and test results (the page
-  lists artifact names and sizes only); the health of machines; starting
-  or controlling anything from the site; removing what was published for
+  lists artifact names and sizes only); starting or controlling anything
+  from the site; removing what was published for
   jobs that no longer exist.
 
 For development, a store in a container is enough. With Garage:
@@ -452,6 +456,70 @@ Each `garage` command there is run as `podman exec garage /garage ...`, and
 `s3_region = "garage"` and a `[s3_web]` section. With
 `--publish-url http://127.0.0.1:3900/site --publish-region garage`, the site
 is at `http://site.web.garage.localhost:3902/`.
+
+### Health
+
+The Workers and System pages show how the machines, the coordinator and
+PostgreSQL are doing, and what is wrong.
+
+- **Workers** sample their machine every 10 seconds and send the newest
+  sample with the calls they already make: the load average, the memory
+  available, and how full the disk of the work directory is. Give
+  `--watch-disk <dir>` for each further disk to watch, such as the one the
+  container runtime keeps its images on. On Linux the numbers come from
+  `/proc` and from `df`; where there is no `df`, as on Windows, from one
+  PowerShell command, every 30 seconds. What cannot be had is left out.
+- **The coordinator** samples itself, its machine and PostgreSQL every
+  `--health-interval-seconds` (default 60): the memory it holds, the disk
+  of the data directory, the size of the database, its connections and
+  how long it takes to answer, the queue and the workers. A day of samples
+  is kept in the database, so the history outlives a restart.
+- **Problems** are worked out each time the state is published, in plain
+  words:
+
+  | Problem | When |
+  |---|---|
+  | A disk is nearly full | 95% or more of it is used, on a worker or on the coordinator |
+  | Memory is short | Less than 5% of it is available |
+  | A worker is silent | It has not called for three of the calls it should have made: 30 seconds with the default intervals |
+  | Jobs wait and no worker can take them | They have waited a minute for a pool and platform with no worker online |
+  | PostgreSQL is short of connections | 90% or more are in use |
+
+- **A worker that starts again** says who it is, from the `worker-id` file
+  in its work directory. Its earlier registration is dropped from the
+  list at once, and the job that registration was running goes back to the
+  queue at once. A worker that was drained and has stopped is not listed
+  as silent.
+- **Export.** With `--otlp-url http://collector:4318` the coordinator also
+  posts every sample, and what each worker last said, to
+  `<url>/v1/metrics` as OTLP over HTTP in JSON, for a metrics backend that
+  keeps long history, answers queries and raises alerts. The metrics are
+  gauges named `ros2ci.*`; a worker's carry its number, pool and token
+  name. `CI_OTLP_AUTHORIZATION`, if set, is sent as the `Authorization`
+  header. A backend that fails is reported once in the coordinator's log
+  and delays nothing else.
+- **Not done:** a history for each worker (the site has the system's;
+  the metrics backend has every worker's); processor use on Linux beyond
+  the load average; memory and load on macOS; alerts sent anywhere by the
+  coordinator itself.
+
+Health was tested on 2026-12-08 on one machine, with a real worker, the
+site read in Firefox from the local store, and an OpenTelemetry Collector
+as the metrics backend:
+
+| What happened | In the store | On the open System page |
+|---|---|---|
+| The disk a worker watches was filled, three times | After 12 to 16 s | After 15 to 20 s |
+| The disk was cleared, three times | After 16 s | After 19 to 20 s |
+| The worker was killed | After 29 s | After 33 s |
+
+The collector took every export, and served the same numbers on as
+Prometheus metrics. A worker that was killed while it ran a job and
+started again took the place of its entry, and the job went back to the
+queue. A job submitted for a pool with no worker was listed as a problem
+after a minute. The scale test was not run again with health on: a
+worker's sample adds one small write to the database every 10 seconds
+for each worker.
 
 ## Testing
 
@@ -621,6 +689,9 @@ compared with each other.
 | PostgreSQL 17 | Tested |
 | Garage 2.1.0 as the store that is published to | Tested |
 | The site in Firefox, from that store | Looked at by hand; no automatic tests |
+| OpenTelemetry Collector 0.115.1 as the metrics backend | Tested |
+| Health sampling on Linux | Tested |
+| Health sampling on Windows, through PowerShell | Not run on Windows; only the reading of its output is tested |
 
 On Windows there is no test Dockerfile yet. The tests run on the host:
 

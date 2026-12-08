@@ -27,6 +27,7 @@ use ci_protocol::{
 use crate::db::{self, Artifact, Db, Requeue, Worker};
 
 mod archive;
+pub mod health;
 pub mod publish;
 mod reconciler;
 mod repositories;
@@ -71,6 +72,8 @@ pub struct Coordinator {
     pub forges: ci_net::Connector,
     /// Where the state is published for the site to read, if anywhere.
     pub publisher: Option<publish::Publisher>,
+    /// How the coordinator, PostgreSQL and the workers are doing.
+    pub health: health::Health,
 }
 
 /// An error reply: a status and a message for the caller.
@@ -167,6 +170,10 @@ impl Coordinator {
             ("POST", ["worker", "v1", "register"]) => self.register(request),
             ("POST", ["worker", "v1", "claim"]) => {
                 let worker = self.authenticate(request)?;
+                // An old worker sends nothing with a Claim.
+                if let Ok(body) = read_json(request) {
+                    self.note_worker_health(worker.id, &body);
+                }
                 self.claim(&worker)
             }
             ("POST", ["worker", "v1", "report"]) => {
@@ -265,6 +272,11 @@ impl Coordinator {
         }
         let os = str_field(&body, "os")?;
         let arch = str_field(&body, "arch")?;
+        // An old worker does not say who it is.
+        let identity = body.get("identity").and_then(Value::as_str).unwrap_or("");
+        if identity.len() > 128 || identity.chars().any(|c| !c.is_ascii_graphic()) {
+            return Err(reject(400, "\"identity\" must be a short plain name"));
+        }
         if !is_label(os) || !is_label(arch) {
             return Err(reject(
                 400,
@@ -274,7 +286,13 @@ impl Coordinator {
         let session = random_token(32);
         let worker = self
             .db
-            .register_worker(&token_hash(&enrolment), &token_hash(&session), os, arch)?
+            .register_worker(
+                &token_hash(&enrolment),
+                &token_hash(&session),
+                os,
+                arch,
+                identity,
+            )?
             .ok_or_else(|| reject(401, "unknown enrolment token"))?;
         eprintln!(
             "worker {} registered: pool {}, {}/{}",
@@ -342,6 +360,7 @@ impl Coordinator {
 
     fn report(&self, worker: &Worker, request: &mut Request<'_>) -> Result<Response, Reject> {
         let body = read_json(request)?;
+        self.note_worker_health(worker.id, &body);
         let job_id = int_field(&body, "job_id")?;
         let attempt = int_field(&body, "attempt")?;
         let offset = int_field(&body, "log_offset")?;

@@ -43,6 +43,7 @@ name = "ci_coordinator"
 version = "0.1.0"
 dependencies = [
  "ci_crypto",
+ "ci_health",
  "ci_http",
  "ci_json",
  "ci_net",
@@ -67,6 +68,13 @@ dependencies = [
  "ci_http",
  "ci_json",
  "ci_postgres",
+]
+
+[[package]]
+name = "ci_health"
+version = "0.1.0"
+dependencies = [
+ "ci_json",
 ]
 
 [[package]]
@@ -137,6 +145,7 @@ version = "0.1.0"
 dependencies = [
  "ci_container",
  "ci_crypto",
+ "ci_health",
  "ci_http",
  "ci_json",
  "ci_net",

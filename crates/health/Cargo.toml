@@ -1,0 +1,13 @@
+[package]
+name = "ci_health"
+description = "Samples the disk, memory and load of the machine a program runs on"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ci_json = { path = "../json" }
+
+[lints]
+workspace = true

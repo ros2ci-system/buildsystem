@@ -9,8 +9,9 @@
 //!
 //! - `data/heartbeat.json`: written at the end of every step, so that a
 //!   reader can tell a quiet system from a stopped one.
-//! - `data/overview.json`, `data/jobs.json`, `data/workers.json` and
-//!   `data/distributions/<name>.json`: written when they change.
+//! - `data/overview.json`, `data/jobs.json`, `data/workers.json`,
+//!   `data/health.json` and `data/distributions/<name>.json`: written
+//!   when they change.
 //! - `data/jobs/<id>.json`: one record for each job that has started.
 //! - `logs/<id>/<attempt>/<n>.txt`: the job's log in pieces of
 //!   [`LOG_SEGMENT`] bytes. A full piece never changes; the last one is
@@ -48,11 +49,6 @@ const UPLOADS: usize = 8;
 const LISTED_RUNNING: i64 = 500;
 const LISTED_QUEUED: i64 = 100;
 const LISTED_FINISHED: i64 = 200;
-
-/// A worker that has not called for this long is shown as silent, and
-/// one that has not called for [`WORKER_FORGOTTEN`] is not shown.
-const WORKER_SILENT: i64 = 60;
-const WORKER_FORGOTTEN: i64 = 3600;
 
 /// How long readers and caches may keep a copy of something.
 const CACHE_CHANGING: &str = "max-age=5";
@@ -300,6 +296,9 @@ impl Coordinator {
             }
         }
         done.waiting = self.db.unpublished_job_count().map_err(err)?;
+        self.health
+            .publish_waiting
+            .store(done.waiting, std::sync::atomic::Ordering::Relaxed);
 
         let counts = self.db.job_counts().map_err(err)?;
         let lists = [
@@ -326,45 +325,50 @@ impl Coordinator {
         let mut silent = 0;
         let mut draining = 0;
         let mut workers = Vec::new();
-        for worker in self.db.workers().map_err(err)? {
-            if worker.job_id.is_none() && worker.silent_seconds >= WORKER_FORGOTTEN {
-                continue;
-            }
-            // A worker that was told to stop and has no job has stopped;
-            // it is not missing.
-            if worker.draining && worker.job_id.is_none() && worker.silent_seconds >= WORKER_SILENT
-            {
-                continue;
-            }
-            let state = if worker.silent_seconds >= WORKER_SILENT {
-                silent += 1;
-                "silent"
-            } else {
-                online += 1;
-                if worker.draining {
+        let all = self.db.workers().map_err(err)?;
+        let shown = self.shown_workers(&all);
+        for one in &shown {
+            match one.state {
+                "silent" => silent += 1,
+                "draining" => {
+                    online += 1;
                     draining += 1;
-                    "draining"
-                } else if worker.job_id.is_some() {
-                    "running"
-                } else {
-                    "idle"
                 }
-            };
+                _ => online += 1,
+            }
+            let worker = one.worker;
             workers.push(Value::object([
                 ("worker_id", Value::Int(worker.id)),
-                ("name", Value::from(worker.token_name)),
-                ("pool", Value::from(worker.pool)),
-                ("os", Value::from(worker.os)),
-                ("arch", Value::from(worker.arch)),
-                ("state", Value::from(state)),
+                ("name", Value::from(worker.token_name.as_str())),
+                ("pool", Value::from(worker.pool.as_str())),
+                ("os", Value::from(worker.os.as_str())),
+                ("arch", Value::from(worker.arch.as_str())),
+                ("state", Value::from(one.state)),
                 ("job_id", worker.job_id.map_or(Value::Null, Value::Int)),
-                ("registered_at", Value::from(worker.registered_at)),
-                ("last_seen_at", Value::from(worker.last_seen_at)),
+                ("registered_at", Value::from(worker.registered_at.as_str())),
+                ("last_seen_at", Value::from(worker.last_seen_at.as_str())),
+                ("health", one.health.clone().unwrap_or(Value::Null)),
+                ("problems", Value::strings(&one.problems)),
             ]));
         }
         publisher.document(
             "data/workers.json",
-            Value::object([("workers", Value::Array(workers))]),
+            Value::object([
+                (
+                    "silent_after_seconds",
+                    Value::Int(self.worker_silent_seconds()),
+                ),
+                ("workers", Value::Array(workers)),
+            ]),
+            &mut done,
+        )?;
+
+        let waiting = self.db.waiting_jobs().map_err(err)?;
+        let problems = self.problems(&shown, &waiting);
+        let problem_count = problems.len() as i64;
+        publisher.document(
+            "data/health.json",
+            self.health_document(problems),
             &mut done,
         )?;
 
@@ -393,6 +397,7 @@ impl Coordinator {
                         ("draining", Value::Int(draining)),
                     ]),
                 ),
+                ("problems", Value::Int(problem_count)),
                 ("distributions", Value::Array(distributions)),
             ]),
             &mut done,

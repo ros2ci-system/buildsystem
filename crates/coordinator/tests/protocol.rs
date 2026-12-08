@@ -99,6 +99,7 @@ impl Coordinator {
             .env("CI_DATABASE_URL", &self.database_url)
             .env("CI_PUBLISH_ACCESS_KEY", "test-key")
             .env("CI_PUBLISH_SECRET_KEY", "test-secret")
+            .env("CI_OTLP_AUTHORIZATION", "Bearer test-metrics")
             .arg("--data-dir")
             .arg(&self.data_dir)
             .arg("--worker-listen")
@@ -3353,4 +3354,363 @@ fn the_files_of_the_site_are_stored_at_start() {
     assert_eq!(store.body("index.html").unwrap(), b"<!doctype html>");
     drop(c);
     let _ = fs::remove_dir_all(&directory);
+}
+
+/// Stands in for a metrics backend: keeps the bodies posted to
+/// `/v1/metrics` with the right content type and Authorization.
+fn serve_metrics() -> (String, Arc<Mutex<Vec<Value>>>) {
+    use ci_http::server::Response;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let received: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let kept = Arc::clone(&received);
+    thread::spawn(move || {
+        ci_http::server::serve(listener, 2, Ok, move |request| {
+            let right = request.method == "POST"
+                && request.path == "/v1/metrics"
+                && request.header("content-type") == Some("application/json")
+                && request.header("authorization") == Some("Bearer test-metrics");
+            let Ok(Some(body)) = request.body_bytes(16 << 20) else {
+                return Response::text(400, "no body");
+            };
+            if !right {
+                return Response::text(400, "not an OTLP export");
+            }
+            match ci_json::parse_bytes(&body) {
+                Ok(value) => kept.lock().unwrap().push(value),
+                Err(_) => return Response::text(400, "not JSON"),
+            }
+            Response::text(200, "{}")
+        })
+    });
+    (url, received)
+}
+
+/// The data points of a metric in an OTLP request, if it has any.
+fn metric_points(request: &Value, name: &str) -> Vec<Value> {
+    let list = |value: &Value, member: &str| -> Vec<Value> {
+        value
+            .get(member)
+            .and_then(Value::as_array)
+            .unwrap_or(&[])
+            .to_vec()
+    };
+    let mut points = Vec::new();
+    for resource in list(request, "resourceMetrics") {
+        for scope in list(&resource, "scopeMetrics") {
+            for metric in list(&scope, "metrics") {
+                if metric.get("name").and_then(Value::as_str) == Some(name) {
+                    points.extend(list(metric.get("gauge").unwrap(), "dataPoints"));
+                }
+            }
+        }
+    }
+    points
+}
+
+#[test]
+fn health_is_kept_published_and_exported() {
+    let store = Store::start();
+    let (metrics_url, metrics) = serve_metrics();
+    let Some(mut c) = Coordinator::start(&[
+        "--publish-url",
+        &store.url,
+        PUBLISH_OFTEN[0],
+        PUBLISH_OFTEN[1],
+        "--health-interval-seconds",
+        "1",
+        "--otlp-url",
+        &metrics_url,
+        // A worker is silent after three seconds.
+        "--lease-seconds",
+        "4",
+        "--report-interval-seconds",
+        "1",
+        "--claim-interval-seconds",
+        "1",
+    ]) else {
+        return;
+    };
+    let (status, reply) = c.admin(
+        "POST",
+        "/admin/v1/worker-tokens",
+        Some(Value::object([
+            ("name", Value::from("builder")),
+            ("pool", Value::from("release")),
+        ])),
+    );
+    assert_eq!(status, 201, "{reply:?}");
+    let enrolment = reply.get("token").unwrap().as_str().unwrap().to_string();
+    let register = |identity: &str| -> (u16, Value) {
+        c.worker(
+            "/worker/v1/register",
+            &enrolment,
+            Value::object([
+                ("protocol_version", Value::Int(1)),
+                ("os", Value::from("linux")),
+                ("arch", Value::from("amd64")),
+                ("identity", Value::from(identity)),
+            ]),
+        )
+    };
+    let (status, reply) = register("not a plain name");
+    assert_eq!(status, 400, "{reply:?}");
+    let (status, reply) = register("worker-one");
+    assert_eq!(status, 200, "{reply:?}");
+    let first_id = reply.get("worker_id").unwrap().as_i64().unwrap();
+    let session = str_of(&reply, "session_token").to_string();
+
+    let health = |free: i64| {
+        Value::object([(
+            "health",
+            Value::object([
+                ("cpus", Value::Int(8)),
+                ("load1", Value::Float(1.25)),
+                ("memory_total_bytes", Value::Int(16_000_000_000)),
+                ("memory_available_bytes", Value::Int(8_000_000_000)),
+                ("surprise", Value::from("<b>not kept</b>")),
+                (
+                    "disks",
+                    Value::Array(vec![Value::object([
+                        ("path", Value::from("/work")),
+                        ("total_bytes", Value::Int(100_000_000_000)),
+                        ("free_bytes", Value::Int(free)),
+                    ])]),
+                ),
+            ]),
+        )])
+    };
+    let workers = |store: &Store| -> Option<Vec<Value>> {
+        Some(
+            store
+                .json("data/workers.json")?
+                .get("workers")?
+                .as_array()?
+                .to_vec(),
+        )
+    };
+    let problems = |store: &Store| -> Option<Vec<String>> {
+        Some(
+            store
+                .json("data/health.json")?
+                .get("problems")?
+                .as_array()?
+                .iter()
+                .map(|p| str_of(p, "text").to_string())
+                .collect(),
+        )
+    };
+    let problem_count = |store: &Store| -> Option<i64> {
+        store.json("data/overview.json")?.get("problems")?.as_i64()
+    };
+
+    // A worker whose disk is nearly full says so with a Claim.
+    let (status, _) = c.worker("/worker/v1/claim", &session, health(2_000_000_000));
+    assert_eq!(status, 200);
+    let listed = store.wait_for("the worker with a full disk", |store| {
+        workers(store).filter(|w| {
+            w.len() == 1 && !w[0].get("problems").unwrap().as_array().unwrap().is_empty()
+        })
+    });
+    assert_eq!(
+        listed[0].get("health").unwrap().to_json(),
+        r#"{"cpus":8,"load1":1.25,"cpu_percent":null,"memory_total_bytes":16000000000,"memory_available_bytes":8000000000,"disks":[{"path":"/work","total_bytes":100000000000,"free_bytes":2000000000}]}"#
+    );
+    assert_eq!(
+        listed[0].get("problems").unwrap().to_json(),
+        r#"["the disk that holds /work is 98% full, with 2.0 GB left"]"#
+    );
+    let expected = format!(
+        "Worker {first_id} (builder, pool release): the disk that holds /work is 98% full, \
+         with 2.0 GB left"
+    );
+    store.wait_for("the full disk as a problem", |store| {
+        (problems(store)? == [expected.clone()] && problem_count(store)? == 1).then_some(())
+    });
+
+    // The disk is cleared: the problem goes. This time the worker says
+    // so with a Report.
+    let job_id = c.submit("release", "linux", "amd64");
+    let job = c.claim(&session).unwrap();
+    assert_eq!(job.0, job_id);
+    let mut report = health(60_000_000_000);
+    if let Value::Object(members) = &mut report {
+        members.push(("job_id".to_string(), Value::Int(job.0)));
+        members.push(("attempt".to_string(), Value::Int(job.1)));
+        members.push(("log_offset".to_string(), Value::Int(0)));
+    }
+    let (status, reply) = c.worker("/worker/v1/report", &session, report);
+    assert_eq!(status, 200, "{reply:?}");
+    store.wait_for("no problem once the disk is cleared", |store| {
+        (problems(store)?.is_empty() && problem_count(store)? == 0).then_some(())
+    });
+    c.finish(&session, job, "success", vec![]);
+
+    // The system's own sample: PostgreSQL, the queue and the workers.
+    let document = store.wait_for("a sample of the system", |store| {
+        store
+            .json("data/health.json")
+            .filter(|d| !d.get("current").unwrap().is_null())
+    });
+    let current = document.get("current").unwrap();
+    let database = current.get("database").unwrap();
+    assert!(database.get("size_bytes").unwrap().as_i64().unwrap() > 1_000_000);
+    assert!(database.get("connections").unwrap().as_i64().unwrap() >= 1);
+    assert!(database.get("max_connections").unwrap().as_i64().unwrap() >= 1);
+    let machine = current.get("coordinator").unwrap().get("machine").unwrap();
+    assert_eq!(machine.get("disks").unwrap().as_array().unwrap().len(), 1);
+    let history = document.get("history").unwrap();
+    let columns = history.get("columns").unwrap().as_array().unwrap().len();
+    assert_eq!(columns, 13);
+    for row in history.get("rows").unwrap().as_array().unwrap() {
+        assert_eq!(row.as_array().unwrap().len(), columns);
+    }
+
+    // The same numbers reach the metrics backend.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let received = metrics.lock().unwrap().clone();
+        let found = received.iter().rev().find_map(|request| {
+            let free = metric_points(request, "ros2ci.machine.disk.free");
+            let ours = free.iter().find(|point| {
+                point
+                    .to_json()
+                    .contains(r#"{"key":"machine","value":{"stringValue":"worker"}}"#)
+            })?;
+            Some((request.clone(), ours.clone()))
+        });
+        if let Some((request, ours)) = found {
+            assert_eq!(str_of(&ours, "asInt"), "60000000000");
+            let attributes = ours.get("attributes").unwrap().to_json();
+            for expected in [
+                format!(r#"{{"key":"worker","value":{{"stringValue":"{first_id}"}}}}"#),
+                r#"{"key":"pool","value":{"stringValue":"release"}}"#.to_string(),
+                r#"{"key":"name","value":{"stringValue":"builder"}}"#.to_string(),
+                r#"{"key":"path","value":{"stringValue":"/work"}}"#.to_string(),
+            ] {
+                assert!(attributes.contains(&expected), "{attributes}");
+            }
+            assert_eq!(metric_points(&request, "ros2ci.jobs.queued").len(), 1);
+            assert_eq!(metric_points(&request, "ros2ci.database.size").len(), 1);
+            assert_eq!(metric_points(&request, "ros2ci.workers").len(), 2);
+            assert!(
+                request.to_json().contains(
+                    r#"{"key":"service.name","value":{"stringValue":"ros2ci-coordinator"}}"#
+                ),
+                "the export names the service"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the metrics backend never received the worker's disk; it has {} exports",
+            received.len()
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    // The worker stops calling: after three seconds it is silent, and
+    // that is a problem.
+    let expected = format!("Worker {first_id} (builder, pool release): has not called for");
+    store.wait_for("the silent worker as a problem", |store| {
+        let listed = workers(store)?;
+        let found = problems(store)?;
+        (listed.len() == 1
+            && str_of(&listed[0], "state") == "silent"
+            && found.len() == 1
+            && found[0].starts_with(&expected))
+        .then_some(())
+    });
+
+    // The same worker starts again and registers: it takes the place of
+    // its earlier entry, and nothing is wrong any more.
+    let (status, reply) = register("worker-one");
+    assert_eq!(status, 200, "{reply:?}");
+    let second_id = reply.get("worker_id").unwrap().as_i64().unwrap();
+    assert_ne!(second_id, first_id);
+    store.wait_for("the worker that started again, alone", |store| {
+        let listed = workers(store)?;
+        (listed.len() == 1
+            && listed[0].get("worker_id").unwrap().as_i64() == Some(second_id)
+            && str_of(&listed[0], "state") == "idle"
+            && problems(store)?.is_empty())
+        .then_some(())
+    });
+    // Another worker under the same token is not that worker.
+    let (status, reply) = register("worker-two");
+    assert_eq!(status, 200, "{reply:?}");
+    store.wait_for("two workers", |store| {
+        workers(store).filter(|w| w.len() == 2).map(|_| ())
+    });
+
+    // The history outlives a restart.
+    let rows = |store: &Store| -> Option<Vec<i64>> {
+        Some(
+            store
+                .json("data/health.json")?
+                .get("history")?
+                .get("rows")?
+                .as_array()?
+                .iter()
+                .filter_map(|row| row.as_array()?.first()?.as_i64())
+                .collect(),
+        )
+    };
+    let before = store.wait_for("some history", |store| rows(store).filter(|r| r.len() >= 3));
+    c.restart();
+    store.wait_for("the history after a restart", |store| {
+        let after = rows(store)?;
+        (after.len() > before.len() && after.starts_with(&before)).then_some(())
+    });
+}
+
+#[test]
+fn a_worker_that_starts_again_gives_up_the_job_it_had() {
+    let Some(c) = Coordinator::start(&[]) else {
+        return;
+    };
+    let (status, reply) = c.admin(
+        "POST",
+        "/admin/v1/worker-tokens",
+        Some(Value::object([
+            ("name", Value::from("builder")),
+            ("pool", Value::from("release")),
+        ])),
+    );
+    assert_eq!(status, 201, "{reply:?}");
+    let enrolment = reply.get("token").unwrap().as_str().unwrap().to_string();
+    let register = |identity: &str| -> String {
+        let (status, reply) = c.worker(
+            "/worker/v1/register",
+            &enrolment,
+            Value::object([
+                ("protocol_version", Value::Int(1)),
+                ("os", Value::from("linux")),
+                ("arch", Value::from("amd64")),
+                ("identity", Value::from(identity)),
+            ]),
+        );
+        assert_eq!(status, 200, "{reply:?}");
+        str_of(&reply, "session_token").to_string()
+    };
+    let one = register("machine-one");
+    let two = register("machine-two");
+    let first = c.submit("release", "linux", "amd64");
+    let second = c.submit("release", "linux", "amd64");
+    assert_eq!(c.claim(&one).unwrap(), (first, 1));
+    assert_eq!(c.claim(&two).unwrap(), (second, 1));
+
+    // The first machine's worker starts again. The lease is a minute,
+    // but its job goes back to the queue at once; the other worker's
+    // job is not touched.
+    let again = register("machine-one");
+    let status = c.wait_for_state(first, "queued");
+    assert_eq!(status.get("attempt").unwrap().as_i64(), Some(1));
+    assert_eq!(str_of(&c.status(second), "state"), "running");
+    // What the earlier registration still says about the job is refused.
+    let (action, _) = c.report(&one, (first, 1), 0, b"too late");
+    assert_eq!(action, "abandon");
+    let (action, _) = c.report(&two, (second, 1), 0, b"still here");
+    assert_eq!(action, "continue");
+    drop(again);
 }
