@@ -18,6 +18,7 @@ ci_net = { path = "../net" }
 ci_openpgp = { path = "../openpgp" }
 ci_postgres = { path = "../postgres" }
 ci_protocol = { path = "../protocol" }
+ci_s3 = { path = "../s3" }
 
 [lints]
 workspace = true

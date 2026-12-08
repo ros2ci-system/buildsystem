@@ -53,6 +53,20 @@ option, so that the password does not show in the process list.
   --main-records-kept <n>    How many of the last promotions of main keep
                              their packages stored, so that main can be
                              set back to them. Default 3.
+  --publish-url <url>        Publish the state outward, for the site to read:
+                             the address of storage that speaks the S3 API,
+                             followed by the bucket and, if wanted, a folder
+                             in it, as https://store.example/bucket/folder.
+                             The keys are read from the CI_PUBLISH_ACCESS_KEY
+                             and CI_PUBLISH_SECRET_KEY environment variables.
+                             Nothing is published unless this is given.
+  --publish-region <name>    The region the store expects in signatures.
+                             Default us-east-1.
+  --publish-interval-seconds <n>
+                             How often what has changed is published.
+                             Default 10.
+  --site-dir <dir>           The files of the site, stored beside what is
+                             published each time the coordinator starts.
   --lease-seconds <n>        How long a job stays claimed without a Report.
                              Default 60.
   --report-interval-seconds <n>
@@ -80,6 +94,10 @@ struct Options {
     reconcile_interval: u64,
     database_connections: usize,
     main_records_kept: i64,
+    publish_url: Option<String>,
+    publish_region: String,
+    publish_interval: u64,
+    site_dir: Option<PathBuf>,
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
@@ -93,6 +111,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut reconcile_interval = 5;
     let mut database_connections = 8;
     let mut main_records_kept = 3;
+    let mut publish_url = None;
+    let mut publish_region = "us-east-1".to_string();
+    let mut publish_interval = 10;
+    let mut site_dir = None;
     // lease, report interval, claim interval, max failures, backoff
     let mut numbers = [60i64, 10, 3, 3, 30];
     let mut iter = args.iter();
@@ -119,6 +141,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--reconcile-interval-seconds" => reconcile_interval = number(value()?)? as u64,
             "--database-connections" => database_connections = number(value()?)? as usize,
             "--main-records-kept" => main_records_kept = number(value()?)?,
+            "--publish-url" => publish_url = Some(value()?),
+            "--publish-region" => publish_region = value()?,
+            "--publish-interval-seconds" => publish_interval = number(value()?)? as u64,
+            "--site-dir" => site_dir = Some(PathBuf::from(value()?)),
             "--lease-seconds" => numbers[0] = number(value()?)?,
             "--report-interval-seconds" => numbers[1] = number(value()?)?,
             "--claim-interval-seconds" => numbers[2] = number(value()?)?,
@@ -129,6 +155,9 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     }
     if tls_cert.is_some() != tls_key.is_some() {
         return Err("--tls-cert and --tls-key must be given together".to_string());
+    }
+    if site_dir.is_some() && publish_url.is_none() {
+        return Err("--site-dir needs --publish-url".to_string());
     }
     if numbers[1] * 2 > numbers[0] {
         return Err("--lease-seconds must be at least twice --report-interval-seconds".to_string());
@@ -144,6 +173,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         reconcile_interval,
         database_connections,
         main_records_kept,
+        publish_url,
+        publish_region,
+        publish_interval,
+        site_dir,
         settings_numbers: numbers,
     })
 }
@@ -194,13 +227,39 @@ fn run(args: &[String]) -> Result<(), String> {
         None => None,
     };
 
+    let forges = ci_net::Connector::with_public_roots(None).map_err(|e| e.to_string())?;
+    let publisher = match &options.publish_url {
+        Some(url) => {
+            let variable = |name: &str| {
+                std::env::var(name)
+                    .map_err(|_| format!("--publish-url needs the {name} environment variable"))
+            };
+            let client = ci_s3::Client::new(
+                forges.clone(),
+                url,
+                &options.publish_region,
+                ci_s3::Credentials {
+                    access_key: variable("CI_PUBLISH_ACCESS_KEY")?,
+                    secret_key: variable("CI_PUBLISH_SECRET_KEY")?,
+                },
+            )
+            .map_err(|e| format!("--publish-url: {e}"))?;
+            Some(api::publish::Publisher::new(
+                client,
+                Duration::from_secs(options.publish_interval),
+            ))
+        }
+        None => None,
+    };
+
     let [lease, report, claim, max_failures, backoff] = options.settings_numbers;
     let coordinator = Arc::new(Coordinator {
+        publisher,
         signing_key,
         publishing: std::sync::Mutex::new(()),
         reconciling: std::sync::Mutex::new(()),
         reconcile_millis: std::sync::atomic::AtomicU64::new(0),
-        forges: ci_net::Connector::with_public_roots(None).map_err(|e| e.to_string())?,
+        forges,
         db: db::Db::open(database, options.database_connections)?,
         settings: Settings {
             data_dir: options.data_dir.clone(),
@@ -232,6 +291,26 @@ fn run(args: &[String]) -> Result<(), String> {
     // A stop between publishing a build and writing the index left the
     // index behind what the repository holds.
     coordinator.write_stale_indexes()?;
+
+    if let Some(url) = &options.publish_url {
+        // Somewhere new holds nothing yet, so every job is published again.
+        if coordinator
+            .db
+            .publish_destination(url)
+            .map_err(|e| e.to_string())?
+        {
+            eprintln!("publishing to {url}, which is new: every job will be published");
+        } else {
+            eprintln!("publishing to {url}");
+        }
+        if let Some(directory) = &options.site_dir {
+            let files = coordinator.publish_site(directory)?;
+            eprintln!(
+                "stored the {files} files of the site from {}",
+                directory.display()
+            );
+        }
+    }
 
     // Time spent down must not count against workers that could not
     // reach the coordinator.
@@ -292,6 +371,43 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                     Err(_) => {}
                 }
+            }
+        });
+    }
+    if coordinator.publisher.is_some() {
+        let coordinator = Arc::clone(&coordinator);
+        let interval = Duration::from_secs(options.publish_interval);
+        thread::spawn(move || {
+            let mut last_error = String::new();
+            loop {
+                let started = std::time::Instant::now();
+                match coordinator.publish_step() {
+                    Ok(done) => {
+                        if !last_error.is_empty() {
+                            eprintln!("publisher: publishing again");
+                            last_error.clear();
+                        }
+                        // Only a step that did a lot is worth a line.
+                        let took = started.elapsed();
+                        if done.jobs >= 100 || took >= interval {
+                            eprintln!(
+                                "publisher: {} jobs, {} objects, {} bytes in {} ms; {} jobs wait",
+                                done.jobs,
+                                done.objects,
+                                done.bytes,
+                                took.as_millis(),
+                                done.waiting
+                            );
+                        }
+                    }
+                    // The same trouble at every step is said once.
+                    Err(message) if message != last_error => {
+                        eprintln!("publisher: {message}");
+                        last_error = message;
+                    }
+                    Err(_) => {}
+                }
+                thread::sleep(interval.saturating_sub(started.elapsed()));
             }
         });
     }

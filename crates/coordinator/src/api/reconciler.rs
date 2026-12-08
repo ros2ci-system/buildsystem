@@ -1585,6 +1585,172 @@ impl Coordinator {
         ])))
     }
 
+    /// What the site shows of the distribution the reconciler follows:
+    /// its name, a summary for the overview, and the whole document with
+    /// every package on every target. `None` when the reconciler has no
+    /// settings.
+    ///
+    /// In the whole document a package is a name and one entry for each
+    /// target, in the order of `targets`. An entry is `null` when the
+    /// target does not have the package, and otherwise a list: state,
+    /// version, rebuild counter, job, message, then what the building,
+    /// testing and main stages list. A stage's value is `null` when it
+    /// does not list the package and `1` when it lists the same build
+    /// as the stage before it.
+    pub(super) fn distribution_documents(&self) -> Result<Option<(String, Value, Value)>, String> {
+        let err = |e: ci_postgres::Error| e.to_string();
+        let Some(config) = self.reconciler_config()? else {
+            return Ok(None);
+        };
+        let intake = match self.db.latest_intake().map_err(err)? {
+            Some(intake) => {
+                let detail = ci_json::parse(&intake.detail).unwrap_or(Value::Null);
+                Value::object([
+                    ("commit", Value::from(intake.commit)),
+                    ("state", Value::from(intake.state)),
+                    ("check_job", Value::Int(intake.check_job)),
+                    ("started_at", Value::from(intake.created_at)),
+                    ("message", Value::from(word(&detail, "message"))),
+                ])
+            }
+            None => Value::Null,
+        };
+        let built_from = self
+            .db
+            .last_done_intake()
+            .map_err(err)?
+            .map_or(Value::Null, |intake| Value::from(intake.commit));
+        let main = self
+            .db
+            .promotions(Stage::Main, 20)
+            .map_err(err)?
+            .into_iter()
+            .find(|record| record.rosdistro == config.rosdistro)
+            .map_or(Value::Null, |record| {
+                Value::object([
+                    ("record", Value::Int(record.id)),
+                    ("kind", Value::from(record.kind)),
+                    ("by", Value::from(record.admin)),
+                    ("at", Value::from(record.created_at)),
+                    ("builds", Value::Int(record.builds)),
+                ])
+            });
+
+        let stages = self.db.target_stages().map_err(err)?;
+        // What each stage lists, for each repository and architecture.
+        type Listed = BTreeMap<(String, String), [Option<String>; 3]>;
+        let mut listed: BTreeMap<&str, Listed> = BTreeMap::new();
+        let mut targets = Vec::new();
+        let mut summaries = Vec::new();
+        let mut packages: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for (index, target) in config.targets.iter().enumerate() {
+            if !listed.contains_key(target.repository.as_str()) {
+                let mut of_repository = Listed::new();
+                for (stage, arch, package, build) in
+                    self.db.stage_versions(&target.repository).map_err(err)?
+                {
+                    let place = match stage.as_str() {
+                        "building" => 0,
+                        "testing" => 1,
+                        "main" => 2,
+                        _ => continue,
+                    };
+                    of_repository.entry((arch, package)).or_default()[place] = Some(build);
+                }
+                listed.insert(target.repository.as_str(), of_repository);
+            }
+            let of_repository = &listed[target.repository.as_str()];
+            let stage = stages.get(&target.name).cloned().unwrap_or_default();
+            let rows = self.db.package_builds(&target.name).map_err(err)?;
+            let mut counts: BTreeMap<&str, i64> = BTreeMap::new();
+            for row in &rows {
+                *counts.entry(row.status.as_str()).or_default() += 1;
+                let builds = of_repository
+                    .get(&(target.place.arch.clone(), row.package.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                let mut entry = vec![
+                    Value::from(row.status.as_str()),
+                    Value::from(row.version.as_str()),
+                    Value::Int(row.revision),
+                    row.job_id.map_or(Value::Null, Value::Int),
+                    Value::from(row.message.as_str()),
+                ];
+                let mut before: Option<&String> = None;
+                for build in &builds {
+                    entry.push(match build {
+                        None => Value::Null,
+                        Some(build) if before == Some(build) => Value::Int(1),
+                        Some(build) => Value::from(build.as_str()),
+                    });
+                    if build.is_some() {
+                        before = build.as_ref();
+                    }
+                }
+                let entries = packages.entry(row.package.clone()).or_default();
+                entries.resize(index, Value::Null);
+                entries.push(Value::Array(entry));
+            }
+            let about = || {
+                vec![
+                    ("name", Value::from(target.name.as_str())),
+                    ("repository", Value::from(target.repository.as_str())),
+                    ("os", Value::from(target.place.os.as_str())),
+                    ("arch", Value::from(target.place.arch.as_str())),
+                    ("packages", Value::Int(rows.len() as i64)),
+                    (
+                        "counts",
+                        Value::object(counts.iter().map(|(status, n)| (*status, Value::Int(*n)))),
+                    ),
+                    (
+                        "testing",
+                        Value::object([
+                            ("status", Value::from(stage.status.as_str())),
+                            ("held", Value::Bool(stage.held)),
+                            ("held_by", Value::from(stage.held_by.as_str())),
+                            ("hold_reason", Value::from(stage.hold_reason.as_str())),
+                            (
+                                "promoted_at",
+                                stage
+                                    .promoted_at
+                                    .as_deref()
+                                    .map_or(Value::Null, Value::from),
+                            ),
+                        ]),
+                    ),
+                ]
+            };
+            targets.push(Value::object(about()));
+            summaries.push(Value::object(about()));
+        }
+        let count = config.targets.len();
+        let packages = packages
+            .into_iter()
+            .map(|(name, mut entries)| {
+                entries.resize(count, Value::Null);
+                Value::Array(vec![Value::from(name), Value::Array(entries)])
+            })
+            .collect();
+        let head = |targets: Vec<Value>| {
+            vec![
+                ("name", Value::from(config.rosdistro.as_str())),
+                ("enabled", Value::Bool(config.enabled)),
+                ("built_from_commit", built_from.clone()),
+                ("intake", intake.clone()),
+                ("main", main.clone()),
+                ("targets", Value::Array(targets)),
+            ]
+        };
+        let summary = Value::object(head(summaries));
+        let mut whole = head(targets);
+        whole.push(("packages", Value::Array(packages)));
+        Ok(Some((
+            config.rosdistro.clone(),
+            summary,
+            Value::object(whole),
+        )))
+    }
+
     /// Makes the published build of a package count as out of date, so
     /// that it is built again, and with it everything that depends on it.
     pub(super) fn rebuild_package(

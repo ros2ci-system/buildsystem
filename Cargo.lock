@@ -49,6 +49,7 @@ dependencies = [
  "ci_openpgp",
  "ci_postgres",
  "ci_protocol",
+ "ci_s3",
 ]
 
 [[package]]
@@ -105,6 +106,15 @@ version = "0.1.0"
 dependencies = [
  "ci_crypto",
  "ci_json",
+]
+
+[[package]]
+name = "ci_s3"
+version = "0.1.0"
+dependencies = [
+ "ci_crypto",
+ "ci_http",
+ "ci_net",
 ]
 
 [[package]]

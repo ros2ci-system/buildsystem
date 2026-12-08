@@ -9,12 +9,13 @@
 //! may create databases. Each test gets its own database and its own
 //! coordinator process, and drops the database afterwards.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -96,6 +97,8 @@ impl Coordinator {
     fn spawn(&self) -> Child {
         Command::new(env!("CARGO_BIN_EXE_ci-coordinator"))
             .env("CI_DATABASE_URL", &self.database_url)
+            .env("CI_PUBLISH_ACCESS_KEY", "test-key")
+            .env("CI_PUBLISH_SECRET_KEY", "test-secret")
             .arg("--data-dir")
             .arg(&self.data_dir)
             .arg("--worker-listen")
@@ -2364,6 +2367,7 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         ci_openpgp::SigningKey::generate("Test <test@example.invalid>", 1_795_000_000).unwrap();
     fs::write(&key_path, key.to_file_text()).unwrap();
     let repo_url = format!("http://127.0.0.1:{}", free_port());
+    let store = Store::start();
     let Some(c) = Coordinator::start(&[
         "--signing-key",
         key_path.to_str().unwrap(),
@@ -2371,6 +2375,10 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         "1",
         "--repo-listen",
         repo_url.strip_prefix("http://").unwrap(),
+        "--publish-url",
+        &store.url,
+        "--publish-interval-seconds",
+        "1",
     ]) else {
         return;
     };
@@ -2841,5 +2849,508 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         404,
         "no such record"
     );
+
+    // What the site reads says the same: each package with its state
+    // and what each stage lists, and main's last record.
+    let entry = |document: &Value, package: &str| -> Option<Vec<Value>> {
+        let packages = document.get("packages")?.as_array()?;
+        let found = packages
+            .iter()
+            .find(|p| p.as_array().unwrap()[0].as_str() == Some(package))?;
+        Some(found.as_array()?[1].as_array()?[0].as_array()?.to_vec())
+    };
+    let document = store.wait_for("the distribution as main was set back", |store| {
+        store.json("data/distributions/rolling.json").filter(|d| {
+            d.get("main")
+                .is_some_and(|main| str_of(main, "kind") == "set_back")
+        })
+    });
+    let low = entry(&document, "low").unwrap();
+    assert_eq!(low[0].as_str(), Some("up_to_date"));
+    assert_eq!((low[1].as_str(), low[2].as_i64()), (Some("1.0.0"), Some(6)));
+    assert_eq!(low[5].as_str(), Some("1.0.0-6"), "building");
+    assert_eq!(low[6].as_i64(), Some(1), "testing lists what building does");
+    assert_eq!(low[7].as_str(), Some("1.0.0-4"), "main was set back");
+    let high = entry(&document, "high").unwrap();
+    assert_eq!(high[5].as_str(), Some("1.0.0-5"));
+    assert_eq!(high[6].as_i64(), Some(1));
+    assert!(high[7].is_null(), "main does not list it");
+    let target = &document.get("targets").unwrap().as_array().unwrap()[0];
+    assert_eq!(
+        target
+            .get("counts")
+            .unwrap()
+            .get("up_to_date")
+            .unwrap()
+            .as_i64(),
+        Some(2)
+    );
+    assert!(str_of(target.get("testing").unwrap(), "status").starts_with("lists all 2"));
+    let main = document.get("main").unwrap();
+    assert_eq!(str_of(main, "kind"), "set_back");
+    let overview = store.json("data/overview.json").unwrap();
+    let summary = &overview.get("distributions").unwrap().as_array().unwrap()[0];
+    assert_eq!(str_of(summary, "name"), "rolling");
+    assert!(summary.get("packages").is_none(), "the overview is short");
     let _ = fs::remove_file(&key_path);
+}
+
+/// Storage that speaks enough of the S3 API for the coordinator to
+/// publish into: it keeps what is put, and checks that each request is
+/// signed with the test key and that its body is what the request says.
+struct Store {
+    /// The address with the bucket and folder, as `--publish-url` takes it.
+    url: String,
+    objects: Arc<Mutex<BTreeMap<String, Stored>>>,
+    /// While set, every request is refused.
+    failing: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct Stored {
+    body: Vec<u8>,
+    content_type: String,
+    cache_control: String,
+    /// How many times the object was put.
+    puts: usize,
+}
+
+impl Store {
+    fn start() -> Store {
+        use ci_http::server::Response;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/bucket/site",
+            listener.local_addr().unwrap().port()
+        );
+        let objects: Arc<Mutex<BTreeMap<String, Stored>>> = Arc::default();
+        let failing = Arc::new(AtomicBool::new(false));
+        let (kept, refuse) = (Arc::clone(&objects), Arc::clone(&failing));
+        thread::spawn(move || {
+            ci_http::server::serve(listener, 8, Ok, move |request| {
+                if refuse.load(Ordering::SeqCst) {
+                    return Response::text(503, "the store is failing");
+                }
+                let Some(key) = request.path.strip_prefix("/bucket/site/") else {
+                    return Response::text(404, "no such bucket");
+                };
+                let key = key.to_string();
+                let signed = request.header("authorization").is_some_and(|value| {
+                    value.starts_with("AWS4-HMAC-SHA256 Credential=test-key/")
+                });
+                let stated = request
+                    .header("x-amz-content-sha256")
+                    .unwrap_or("")
+                    .to_string();
+                let header = |name: &str| request.header(name).unwrap_or("").to_string();
+                let (content_type, cache_control) =
+                    (header("content-type"), header("cache-control"));
+                let Ok(Some(body)) = request.body_bytes(64 << 20) else {
+                    return Response::text(400, "no body");
+                };
+                if request.method != "PUT" || !signed || stated != hex_encode(&sha256(&body)) {
+                    return Response::text(403, "not a signed put of this body");
+                }
+                let mut kept = kept.lock().unwrap();
+                let puts = kept.get(&key).map_or(0, |stored| stored.puts) + 1;
+                kept.insert(
+                    key,
+                    Stored {
+                        body,
+                        content_type,
+                        cache_control,
+                        puts,
+                    },
+                );
+                Response::empty(200)
+            })
+        });
+        Store {
+            url,
+            objects,
+            failing,
+        }
+    }
+
+    fn stored(&self, key: &str) -> Option<Stored> {
+        self.objects.lock().unwrap().get(key).cloned()
+    }
+
+    fn body(&self, key: &str) -> Option<Vec<u8>> {
+        self.stored(key).map(|stored| stored.body)
+    }
+
+    fn json(&self, key: &str) -> Option<Value> {
+        self.body(key).map(|body| {
+            ci_json::parse_bytes(&body).unwrap_or_else(|e| panic!("{key} is not JSON: {e}"))
+        })
+    }
+
+    fn keys(&self) -> Vec<String> {
+        self.objects.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// Waits until `look` finds what it looks for, and returns it.
+    fn wait_for<T>(&self, what: &str, look: impl Fn(&Store) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(found) = look(self) {
+                return found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never published: {what}; the store holds {:?}",
+                self.keys()
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Waits for a job's record to say what `test` wants.
+    fn job(&self, job_id: i64, what: &str, test: impl Fn(&Value) -> bool) -> Value {
+        self.wait_for(what, |store| {
+            store
+                .json(&format!("data/jobs/{job_id}.json"))
+                .filter(|record| test(record))
+        })
+    }
+}
+
+const PUBLISH_OFTEN: [&str; 2] = ["--publish-interval-seconds", "1"];
+
+#[test]
+fn a_job_is_published_with_its_log_as_it_runs() {
+    let store = Store::start();
+    let Some(c) = Coordinator::start(&[
+        "--publish-url",
+        &store.url,
+        PUBLISH_OFTEN[0],
+        PUBLISH_OFTEN[1],
+    ]) else {
+        return;
+    };
+    let session = c.register("release", "linux", "amd64");
+    let job_id = c.submit("release", "linux", "amd64");
+    let waiting = c.submit("release", "linux", "amd64");
+    let job = c.claim(&session).unwrap();
+    assert_eq!(job, (job_id, 1));
+
+    // A log of more than one piece, with the last piece not full.
+    let piece = 128 * 1024;
+    let log: Vec<u8> = (0..200_000)
+        .map(|i| b"0123456789abcdef\n"[i % 17])
+        .collect();
+    let log_bytes = |record: &Value| record.get("log").unwrap().get("bytes").unwrap().as_i64();
+    c.report(&session, job, 0, &log[..150_000]);
+    let record = store.job(job_id, "the job while it runs", |r| {
+        log_bytes(r) == Some(150_000)
+    });
+    assert_eq!(str_of(&record, "state"), "running");
+    assert_eq!(str_of(&record, "worker"), "test worker");
+    assert_eq!(str_of(&record, "pool"), "release");
+    assert!(!str_of(&record, "written_at").is_empty());
+    assert_eq!(
+        record.get("summary").unwrap().to_json(),
+        r#"{"kind":"run","command":["run"],"parameters":{},"private":false}"#
+    );
+    assert_eq!(
+        record.get("log").unwrap().to_json(),
+        r#"{"attempt":1,"bytes":150000,"segment_bytes":131072,"withheld":false}"#
+    );
+    let first = store.stored(&format!("logs/{job_id}/1/0.txt")).unwrap();
+    assert_eq!(first.body, &log[..piece]);
+    assert_eq!(first.content_type, "text/plain; charset=utf-8");
+    assert!(
+        first.cache_control.contains("immutable"),
+        "a full piece never changes"
+    );
+    let last = store.stored(&format!("logs/{job_id}/1/1.txt")).unwrap();
+    assert_eq!(last.body, &log[piece..150_000]);
+    assert_eq!(last.cache_control, "max-age=5");
+
+    // More log: the piece that was not full is written again, the full
+    // one is not.
+    c.report(&session, job, 150_000, &log[150_000..]);
+    store.job(job_id, "the job with all its log", |r| {
+        log_bytes(r) == Some(200_000)
+    });
+    assert_eq!(
+        store.body(&format!("logs/{job_id}/1/1.txt")).unwrap(),
+        &log[piece..]
+    );
+    assert_eq!(
+        store
+            .stored(&format!("logs/{job_id}/1/0.txt"))
+            .unwrap()
+            .puts,
+        1
+    );
+
+    // A job that has only been queued has no page; the list names it.
+    assert!(store.body(&format!("data/jobs/{waiting}.json")).is_none());
+    let jobs = store.wait_for("the list of jobs", |store| {
+        store.json("data/jobs.json").filter(|jobs| {
+            jobs.get("running_count").unwrap().as_i64() == Some(1)
+                && jobs.get("queued_count").unwrap().as_i64() == Some(1)
+        })
+    });
+    let listed = |state: &str| -> Vec<i64> {
+        jobs.get(state)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| job.get("job_id").unwrap().as_i64().unwrap())
+            .collect()
+    };
+    assert_eq!(listed("running"), [job_id]);
+    assert_eq!(listed("queued"), [waiting]);
+    assert_eq!(listed("finished"), [0i64; 0]);
+    let workers = store.wait_for("the worker with its job", |store| {
+        store.json("data/workers.json").filter(|workers| {
+            workers.get("workers").unwrap().as_array().unwrap()[0]
+                .get("job_id")
+                .unwrap()
+                .as_i64()
+                == Some(job_id)
+        })
+    });
+    let worker = &workers.get("workers").unwrap().as_array().unwrap()[0];
+    assert_eq!(str_of(worker, "state"), "running");
+    assert_eq!(str_of(worker, "name"), "test worker");
+    let overview = store.wait_for("the overview", |store| {
+        store.json("data/overview.json").filter(|overview| {
+            overview
+                .get("jobs")
+                .unwrap()
+                .get("running")
+                .unwrap()
+                .as_i64()
+                == Some(1)
+        })
+    });
+    assert_eq!(
+        overview.get("workers").unwrap().to_json(),
+        r#"{"online":1,"silent":0,"draining":0}"#
+    );
+
+    // The end of the job.
+    let (status, reply) = c.finish(&session, job, "success", vec![]);
+    assert_eq!(status, 200, "{reply:?}");
+    let record = store.job(job_id, "the finished job", |r| {
+        str_of(r, "state") == "finished"
+    });
+    assert_eq!(str_of(&record, "outcome"), "success");
+    assert_eq!(record.get("exit_code").unwrap().as_i64(), Some(0));
+    assert_eq!(log_bytes(&record), Some(200_000));
+    let stored = store.stored(&format!("data/jobs/{job_id}.json")).unwrap();
+    assert_eq!(stored.content_type, "application/json");
+    assert_eq!(stored.cache_control, "max-age=300");
+
+    // The heartbeat is written whether or not anything changes.
+    let beat = |store: &Store| store.json("data/heartbeat.json");
+    let before = beat(&store).unwrap();
+    assert_eq!(before.get("interval_seconds").unwrap().as_i64(), Some(1));
+    store.wait_for("another heartbeat", |store| {
+        beat(store).filter(|now| str_of(now, "written_at") != str_of(&before, "written_at"))
+    });
+    // Documents that did not change were not written again meanwhile.
+    let puts = store.stored("data/overview.json").unwrap().puts;
+    thread::sleep(Duration::from_millis(2500));
+    assert_eq!(store.stored("data/overview.json").unwrap().puts, puts);
+}
+
+#[test]
+fn publishing_catches_up_after_the_store_fails_and_after_a_restart() {
+    let store = Store::start();
+    let Some(mut c) = Coordinator::start(&[
+        "--publish-url",
+        &store.url,
+        PUBLISH_OFTEN[0],
+        PUBLISH_OFTEN[1],
+    ]) else {
+        return;
+    };
+    let session = c.register("release", "linux", "amd64");
+    store.failing.store(true, Ordering::SeqCst);
+    let job_id = c.submit("release", "linux", "amd64");
+    let job = c.claim(&session).unwrap();
+    c.report(&session, job, 0, b"hello\n");
+    assert_eq!(c.finish(&session, job, "success", vec![]).0, 200);
+    thread::sleep(Duration::from_millis(2500));
+    assert!(store.body(&format!("data/jobs/{job_id}.json")).is_none());
+
+    // What is to be published is in the database, so a restart loses
+    // none of it.
+    c.restart();
+    thread::sleep(Duration::from_millis(1500));
+    store.failing.store(false, Ordering::SeqCst);
+    let record = store.job(job_id, "the job after the store came back", |r| {
+        str_of(r, "state") == "finished"
+    });
+    assert_eq!(
+        record.get("log").unwrap().get("bytes").unwrap().as_i64(),
+        Some(6)
+    );
+    assert_eq!(
+        store.body(&format!("logs/{job_id}/1/0.txt")).unwrap(),
+        b"hello\n"
+    );
+
+    // Somewhere new holds nothing, so everything is published there.
+    let second = Store::start();
+    let index = c.options.iter().position(|o| *o == store.url).unwrap();
+    c.options[index] = second.url.clone();
+    c.restart();
+    second.job(job_id, "the job in the new place", |r| {
+        str_of(r, "state") == "finished"
+    });
+    assert_eq!(
+        second.body(&format!("logs/{job_id}/1/0.txt")).unwrap(),
+        b"hello\n"
+    );
+}
+
+#[test]
+fn the_log_of_a_job_that_reads_a_private_file_is_not_published() {
+    let store = Store::start();
+    let Some(c) = Coordinator::start(&[
+        "--publish-url",
+        &store.url,
+        PUBLISH_OFTEN[0],
+        PUBLISH_OFTEN[1],
+    ]) else {
+        return;
+    };
+    let put = |name: &str| {
+        c.call(
+            &c.admin_url,
+            "PUT",
+            &format!("/admin/v1/files/{name}"),
+            None,
+            Some(b"contents"),
+        )
+        .0
+    };
+    assert_eq!(put("licence.dat?private=true"), 200);
+    assert_eq!(put("tool.tar"), 200);
+    let (_, listing) = c.admin("GET", "/admin/v1/files", None);
+    let private: Vec<(&str, bool)> = listing
+        .get("files")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                str_of(f, "name"),
+                f.get("private").unwrap().as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(private, [("licence.dat", true), ("tool.tar", false)]);
+
+    let session = c.register("release", "linux", "amd64");
+    let run = |file: &str| -> Value {
+        let mut request = job_request("release", "linux", "amd64");
+        let Value::Object(members) = &mut request else {
+            unreachable!()
+        };
+        let Value::Object(description) = &mut members.iter_mut().last().unwrap().1 else {
+            unreachable!()
+        };
+        description.push((
+            "inputs".to_string(),
+            Value::Array(vec![Value::object([
+                ("name", Value::from("input")),
+                ("url", Value::from(format!("stored:{file}"))),
+            ])]),
+        ));
+        let (status, reply) = c.admin("POST", "/admin/v1/jobs", Some(request));
+        assert_eq!(status, 201, "{reply:?}");
+        let job_id = reply.get("job_id").unwrap().as_i64().unwrap();
+        let job = c.claim(&session).unwrap();
+        assert_eq!(job.0, job_id);
+        c.report(&session, job, 0, b"the licence key is 1234\n");
+        assert_eq!(c.finish(&session, job, "success", vec![]).0, 200);
+        store.job(job_id, "a finished job", |r| {
+            str_of(r, "state") == "finished"
+        })
+    };
+    let secret = run("licence.dat");
+    assert_eq!(
+        secret.get("log").unwrap().to_json(),
+        r#"{"attempt":1,"bytes":0,"segment_bytes":131072,"withheld":true}"#
+    );
+    let open = run("tool.tar");
+    assert_eq!(
+        open.get("log").unwrap().get("withheld").unwrap().as_bool(),
+        Some(false)
+    );
+    let secret_id = secret.get("job_id").unwrap().as_i64().unwrap();
+    let open_id = open.get("job_id").unwrap().as_i64().unwrap();
+    assert!(store.body(&format!("logs/{open_id}/1/0.txt")).is_some());
+    assert!(
+        !store
+            .keys()
+            .iter()
+            .any(|key| key.starts_with(&format!("logs/{secret_id}/"))),
+        "{:?}",
+        store.keys()
+    );
+    // Nothing that was published holds what the job printed.
+    for key in store.keys() {
+        if key.starts_with(&format!("logs/{open_id}/")) {
+            continue;
+        }
+        let body = store.body(&key).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&body).contains("1234"),
+            "{key} holds the log"
+        );
+    }
+}
+
+#[test]
+fn the_files_of_the_site_are_stored_at_start() {
+    let directory = std::env::temp_dir().join(format!("ros2ci-test-site-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(directory.join("pictures")).unwrap();
+    fs::write(directory.join("index.html"), "<!doctype html>").unwrap();
+    fs::write(directory.join("site.js"), "'use strict';").unwrap();
+    fs::write(directory.join("pictures/mark.svg"), "<svg/>").unwrap();
+    fs::write(directory.join(".hidden"), "not for publishing").unwrap();
+    let store = Store::start();
+    let Some(c) = Coordinator::start(&[
+        "--publish-url",
+        &store.url,
+        "--site-dir",
+        directory.to_str().unwrap(),
+    ]) else {
+        return;
+    };
+    let types: Vec<(String, String)> = store
+        .keys()
+        .into_iter()
+        .filter(|key| !key.starts_with("data/"))
+        .map(|key| {
+            let stored = store.stored(&key).unwrap();
+            (key, stored.content_type)
+        })
+        .collect();
+    let expected = [
+        ("index.html", "text/html; charset=utf-8"),
+        ("pictures/mark.svg", "image/svg+xml"),
+        ("site.js", "text/javascript; charset=utf-8"),
+    ];
+    assert_eq!(
+        types
+            .iter()
+            .map(|(key, kind)| (key.as_str(), kind.as_str()))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(store.body("index.html").unwrap(), b"<!doctype html>");
+    drop(c);
+    let _ = fs::remove_dir_all(&directory);
 }

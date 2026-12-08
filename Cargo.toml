@@ -7,6 +7,7 @@ members = [
     "crates/tar",
     "crates/http",
     "crates/net",
+    "crates/s3",
     "crates/container",
     "crates/postgres",
     "crates/protocol",

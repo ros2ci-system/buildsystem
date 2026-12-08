@@ -25,6 +25,7 @@ is connected to the ROS build farm or to any official ROS infrastructure.**
 | `crates/tar` | tar archive reader and writer |
 | `crates/http` | HTTP/1.1 client and server over any byte stream |
 | `crates/net` | URLs, TCP connections and TLS (the only crate that uses rustls) |
+| `crates/s3` | Writes objects to storage that speaks the S3 API, with AWS Signature Version 4 |
 | `crates/container` | Client for the Docker and Podman HTTP API, over a Unix socket or a Windows named pipe |
 | `crates/postgres` | PostgreSQL client: wire protocol, SCRAM-SHA-256 login, parameterised queries |
 | `crates/protocol` | What the coordinator and its workers say to each other |
@@ -32,6 +33,7 @@ is connected to the ROS build farm or to any official ROS infrastructure.**
 | `crates/worker` | The worker, `ci-worker` |
 | `crates/admin` | The administrator's tool, `ci-admin` |
 | `crates/e2e` | End-to-end tests of all of the above together |
+| `site/` | The site: static pages that show what the coordinator publishes |
 | `crates/scale` | The scale test's tool, `ci-scale`: a made-up ROS distribution and stand-in workers whose jobs finish at once |
 
 ## Running it
@@ -173,6 +175,11 @@ Only the worker running a job that names a stored file can download it, and
 only while it runs that job. That is what keeps a private file, such as a
 license, to the jobs it was given to. A job reads whatever is stored when it
 runs, so replacing a file takes effect at once.
+
+A build can print what it reads. `ci-admin store-file <name> <file> --private`
+marks a file as private, and the log of a job that reads a private file is
+never published to the site (see below). `ci-admin list-files` shows which
+files are private.
 
 ### The contract between the worker and a job
 
@@ -374,6 +381,78 @@ ci-admin rebuild --package rcutils
   the next promotion after that); rebuilding when the job image or the
   job script changes.
 
+### The site
+
+People watch the system on a site that the coordinator does not serve. The
+coordinator writes what a visitor may see to object storage, and the pages
+in `site/` read it from there, so no visitor's request, and no scraper's,
+reaches the coordinator.
+
+```
+CI_PUBLISH_ACCESS_KEY=... CI_PUBLISH_SECRET_KEY=... \
+ci-coordinator ... --publish-url https://store.example/bucket/folder \
+    --publish-region auto --site-dir site
+```
+
+- **The store** is anything that speaks the S3 API: the coordinator only
+  puts objects, with the bucket named in the path. The bucket, the key that
+  may write to it, and serving it to the public are set up in the store.
+  Nothing is published unless `--publish-url` is given.
+- **What is written,** below the bucket or folder:
+
+  | Object | What it holds | Written |
+  |---|---|---|
+  | `data/heartbeat.json` | The time, and how many jobs wait to be published | Every step |
+  | `data/overview.json` | Queue, workers, and each distribution's targets | When it changes |
+  | `data/distributions/<name>.json` | Every package on every target: state, versions in building, testing and main, why | When it changes |
+  | `data/jobs.json` | Every running job, the next 100 queued and the last 200 finished | When it changes |
+  | `data/workers.json` | Workers that called in the last hour | When it changes |
+  | `data/jobs/<id>.json` | One job: state, times, worker, parameters, artifacts, how much log | When the job changes, once it has started |
+  | `logs/<id>/<attempt>/<n>.txt` | The log in pieces of 128 KiB | As the log grows; a full piece once |
+
+- **A step** is taken every `--publish-interval-seconds` (default 10).
+  Every document says when it was written. The heartbeat is written at the
+  end of every step, so a reader can tell a quiet system from a stopped
+  one; the site warns when the heartbeat is more than two minutes old.
+- **Nothing is missed.** The database counts every change to a job, and a
+  job stays unpublished until the change it was read at is stored. A
+  store that fails, or a coordinator that stops, delays publishing and
+  loses none of it. Given a `--publish-url` it has not published to
+  before, the coordinator publishes every job again.
+- **The pages** are `index.html`, `distribution.html?name=<name>`,
+  `jobs.html`, `job.html?id=<id>` and `workers.html`. They are plain files
+  with relative addresses, so they work from any folder of any static
+  host. `--site-dir` stores them beside the data each time the coordinator
+  starts. A page fetches what it shows again every 15 seconds, and the
+  page of a running job every 5, which is how console output follows the
+  job. What is read is shown as text, never as markup.
+- **What is public.** Everything above, to anyone who can read the store:
+  job parameters that are single short values, the start of each command,
+  worker token names, and logs. A job's whole description is not
+  published. The log of a job that reads a private stored file is not
+  published either; the job's page says so.
+- **Not done:** who asked for a job; artifacts and test results (the page
+  lists artifact names and sizes only); the health of machines; starting
+  or controlling anything from the site; removing what was published for
+  jobs that no longer exist.
+
+For development, a store in a container is enough. With Garage:
+
+```
+podman run -d --name garage -p 127.0.0.1:3900:3900 -p 127.0.0.1:3902:3902 \
+    -v ./garage.toml:/etc/garage.toml docker.io/dxflrs/garage:v2.1.0 /garage server
+garage layout assign -z dc1 -c 1G <node id> && garage layout apply --version 1
+garage bucket create site && garage key create site-key
+garage bucket allow --read --write site --key site-key
+garage bucket website --allow site
+```
+
+Each `garage` command there is run as `podman exec garage /garage ...`, and
+`garage.toml` is the single-node configuration from Garage's quick start with
+`s3_region = "garage"` and a `[s3_web]` section. With
+`--publish-url http://127.0.0.1:3900/site --publish-region garage`, the site
+is at `http://site.web.garage.localhost:3902/`.
+
 ## Testing
 
 The tests are defined by `ci/Dockerfile.test` and run the same way anywhere
@@ -510,6 +589,28 @@ upgraded in place: the same 3,400 files, the same package lists in the
 building stage, testing filled by the reconciler's first step, and the
 old files removed once nothing listed them.
 
+Publishing was tested with the same distribution on 2026-12-07, into a
+Garage store on the same machine: the build from nothing and a mass rebuild
+of 1,921 packages, once without publishing and once with it. The machine was
+short of memory and swapping in both runs, so only the two runs can be
+compared with each other.
+
+| | Without publishing | With publishing |
+|---|---|---|
+| Build from nothing, 10,000 builds | 437 s | 432 s |
+| Mass rebuild, 9,605 builds | 436 s | 447 s |
+| Time in reconciler steps: publishing builds, indexes, queueing | 127 s, 31 s, 251 s | 130 s, 31 s, 253 s |
+
+- The publisher stored 39,229 objects (70 MB) for 20,298 jobs, in 41 s of
+  work spread over the two phases. Its longest step took 2 s, and no step
+  left more than 150 jobs waiting for the next.
+- Afterwards no job was unpublished. Of 1,500 jobs picked at random, every
+  one had its record and its whole log in the store.
+- The distribution document for 2,000 packages on 5 targets is 625 kB.
+- Not measured: a store that is far away. Each object is one request on
+  its own connection, eight at a time, so a slow store makes the site fall
+  behind; it does not slow the reconciler.
+
 ### What has been tested where
 
 | Runtime | Status |
@@ -518,6 +619,8 @@ old files removed once nothing listed them.
 | Docker on Linux | Run by the GitHub workflow |
 | Docker on Windows 11, Windows containers with process isolation | Tested |
 | PostgreSQL 17 | Tested |
+| Garage 2.1.0 as the store that is published to | Tested |
+| The site in Firefox, from that store | Looked at by hand; no automatic tests |
 
 On Windows there is no test Dockerfile yet. The tests run on the host:
 

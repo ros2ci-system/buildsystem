@@ -280,6 +280,36 @@ const MIGRATIONS: &[&str] = &[
         status text NOT NULL DEFAULT '',
         promoted_at timestamptz
     );",
+    // 10: publishing outward. Every change to a job is counted, so that
+    // the publisher can tell which jobs it has yet to publish and can
+    // never miss one; a trigger does the counting, so that no statement
+    // that changes a job can forget to. What the publisher itself writes
+    // to a job is not counted. A job also keeps a short summary
+    // of its description, because the description itself is too large to
+    // read for every job in a list. A stored file can be marked private:
+    // the log of a job that reads one is not published.
+    "ALTER TABLE jobs ADD COLUMN summary text NOT NULL DEFAULT '';
+    ALTER TABLE jobs ADD COLUMN change bigint NOT NULL DEFAULT 1;
+    ALTER TABLE jobs ADD COLUMN published_change bigint NOT NULL DEFAULT 0;
+    ALTER TABLE jobs ADD COLUMN published_attempt bigint NOT NULL DEFAULT 0;
+    ALTER TABLE jobs ADD COLUMN published_log_bytes bigint NOT NULL DEFAULT 0;
+    CREATE FUNCTION jobs_count_change() RETURNS trigger LANGUAGE plpgsql AS $f$
+    BEGIN
+        IF NEW.published_change = OLD.published_change AND NEW.summary = OLD.summary THEN
+            NEW.change := OLD.change + 1;
+        END IF;
+        RETURN NEW;
+    END $f$;
+    CREATE TRIGGER jobs_count_change BEFORE UPDATE ON jobs
+        FOR EACH ROW EXECUTE FUNCTION jobs_count_change();
+    CREATE INDEX jobs_unpublished ON jobs (id)
+        WHERE change > published_change AND (state <> 'queued' OR attempt > 0);
+    CREATE INDEX jobs_finished ON jobs (finished_at DESC) WHERE state = 'finished';
+    CREATE TABLE publisher (
+        id bigint PRIMARY KEY CHECK (id = 1),
+        destination text NOT NULL
+    );
+    ALTER TABLE stored_files ADD COLUMN private boolean NOT NULL DEFAULT false;",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -385,6 +415,64 @@ pub struct WorkerStatus {
     pub draining: bool,
     /// The job it is running, if any.
     pub job_id: Option<i64>,
+    /// How long ago it last called, in seconds.
+    pub silent_seconds: i64,
+}
+
+/// A job as a list of jobs shows it.
+#[derive(Debug, Clone)]
+pub struct ListedJob {
+    pub id: i64,
+    pub pool: String,
+    pub os: String,
+    pub arch: String,
+    pub state: String,
+    pub outcome: Option<String>,
+    pub attempt: i64,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    /// The name of the token of the worker that runs it or ran it last.
+    pub worker: Option<String>,
+    /// The short summary of its description, as JSON; empty when the
+    /// job was queued before summaries were kept and has not run since.
+    pub summary: String,
+}
+
+/// A job the publisher has yet to publish, or to publish again.
+#[derive(Debug, Clone)]
+pub struct UnpublishedJob {
+    pub status: JobStatus,
+    pub worker: Option<String>,
+    pub summary: String,
+    /// The description, when the job has no summary yet.
+    pub description: String,
+    /// The count of changes this row was read at.
+    pub change: i64,
+    /// The attempt whose log was published last, and how much of it.
+    pub published_attempt: i64,
+    pub published_log_bytes: i64,
+}
+
+/// What the publisher did with a job.
+#[derive(Debug, Clone)]
+pub struct PublishedJob {
+    pub id: i64,
+    pub change: i64,
+    pub attempt: i64,
+    pub log_bytes: i64,
+    /// A summary to keep, when the job had none.
+    pub summary: Option<String>,
+}
+
+/// How many jobs there are of each kind a visitor asks about.
+#[derive(Debug, Clone, Default)]
+pub struct JobCounts {
+    pub queued: i64,
+    pub running: i64,
+    pub finished_last_day: i64,
+    /// When the oldest queued job was queued.
+    pub oldest_queued_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -717,15 +805,34 @@ impl Db {
     }
 
     /// Records a stored file, replacing any earlier one of that name.
-    pub fn put_stored_file(&self, file: &Artifact) -> Result<(), Error> {
+    pub fn put_stored_file(&self, file: &Artifact, private: bool) -> Result<(), Error> {
         self.with(|c| {
             c.execute(
-                "INSERT INTO stored_files (name, size, sha256) VALUES ($1, $2, $3)
+                "INSERT INTO stored_files (name, size, sha256, private) VALUES ($1, $2, $3, $4)
                  ON CONFLICT (name) DO UPDATE
-                 SET size = excluded.size, sha256 = excluded.sha256, updated_at = now()",
-                &[(&file.path).into(), file.size.into(), (&file.sha256).into()],
+                 SET size = excluded.size, sha256 = excluded.sha256, private = excluded.private,
+                     updated_at = now()",
+                &[
+                    (&file.path).into(),
+                    file.size.into(),
+                    (&file.sha256).into(),
+                    private.into(),
+                ],
             )
             .map(|_| ())
+        })
+    }
+
+    /// The names of the stored files that are marked private.
+    pub fn private_stored_files(&self) -> Result<Vec<String>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT name FROM stored_files WHERE private ORDER BY name",
+                &[],
+            )?
+            .iter()
+            .map(|row| Ok(row.text(0)?.to_string()))
+            .collect()
         })
     }
 
@@ -1964,7 +2071,8 @@ impl Db {
                             to_char(w.last_seen_at AT TIME ZONE 'UTC', {TIMESTAMP}),
                             w.draining,
                             (SELECT max(j.id) FROM jobs j
-                             WHERE j.state = 'running' AND j.worker_id = w.id)
+                             WHERE j.state = 'running' AND j.worker_id = w.id),
+                            extract(epoch FROM now() - w.last_seen_at)::bigint
                      FROM workers w JOIN worker_tokens t ON t.id = w.token_id
                      WHERE NOT t.revoked
                      ORDER BY w.id DESC"
@@ -1984,6 +2092,7 @@ impl Db {
                     last_seen_at: row.text(7)?.to_string(),
                     draining: row.bool(8)?,
                     job_id: row.opt_int(9)?,
+                    silent_seconds: row.int(10)?,
                 })
             })
             .collect()
@@ -1996,11 +2105,19 @@ impl Db {
         os: &str,
         arch: &str,
         description: &str,
+        summary: &str,
     ) -> Result<i64, Error> {
         self.with(|c| {
             c.query(
-                "INSERT INTO jobs (pool, os, arch, description) VALUES ($1, $2, $3, $4) RETURNING id",
-                &[pool.into(), os.into(), arch.into(), description.into()],
+                "INSERT INTO jobs (pool, os, arch, description, summary)
+                 VALUES ($1, $2, $3, $4, $5) RETURNING id",
+                &[
+                    pool.into(),
+                    os.into(),
+                    arch.into(),
+                    description.into(),
+                    summary.into(),
+                ],
             )?
             .first()
             .ok_or_else(no_row)?
@@ -2167,6 +2284,275 @@ impl Db {
                 finished_at: row.get(15).map(str::to_string),
                 artifacts,
             }))
+        })
+    }
+
+    /// Makes every job count as not published when what is published
+    /// goes somewhere new. Returns whether it did.
+    pub fn publish_destination(&self, destination: &str) -> Result<bool, Error> {
+        self.with(|c| {
+            c.transaction(|c| {
+                let same = c
+                    .query("SELECT destination FROM publisher WHERE id = 1", &[])?
+                    .first()
+                    .map(|row| row.text(0).map(|d| d == destination))
+                    .transpose()?;
+                if same == Some(true) {
+                    return Ok(false);
+                }
+                c.execute(
+                    "INSERT INTO publisher (id, destination) VALUES (1, $1)
+                     ON CONFLICT (id) DO UPDATE SET destination = EXCLUDED.destination",
+                    &[destination.into()],
+                )?;
+                c.execute(
+                    "UPDATE jobs SET published_change = 0, published_attempt = 0,
+                                     published_log_bytes = 0
+                     WHERE published_change <> 0",
+                    &[],
+                )?;
+                Ok(true)
+            })
+        })
+    }
+
+    /// The oldest jobs whose latest change is not published. A job that
+    /// has only ever been queued has no page of its own, so it is not
+    /// among them.
+    pub fn unpublished_jobs(&self, limit: i64) -> Result<Vec<UnpublishedJob>, Error> {
+        self.with(|c| {
+            let rows = c.query(
+                &format!(
+                    "SELECT j.id, j.pool, j.os, j.arch, j.state, j.outcome, j.exit_code, j.message,
+                            j.image_id, j.attempt, j.infrastructure_failures, j.cancel_requested,
+                            j.log_bytes,
+                            to_char(j.created_at AT TIME ZONE 'UTC', {TIMESTAMP}),
+                            to_char(j.started_at AT TIME ZONE 'UTC', {TIMESTAMP}),
+                            to_char(j.finished_at AT TIME ZONE 'UTC', {TIMESTAMP}),
+                            t.name, j.summary,
+                            CASE WHEN j.summary = '' THEN j.description ELSE '' END,
+                            j.change, j.published_attempt, j.published_log_bytes
+                     FROM jobs j
+                     LEFT JOIN workers w ON w.id = j.worker_id
+                     LEFT JOIN worker_tokens t ON t.id = w.token_id
+                     WHERE j.change > j.published_change AND (j.state <> 'queued' OR j.attempt > 0)
+                     ORDER BY j.id LIMIT $1"
+                ),
+                &[limit.into()],
+            )?;
+            let mut jobs = Vec::new();
+            for row in rows.iter() {
+                jobs.push(UnpublishedJob {
+                    status: JobStatus {
+                        id: row.int(0)?,
+                        pool: row.text(1)?.to_string(),
+                        os: row.text(2)?.to_string(),
+                        arch: row.text(3)?.to_string(),
+                        state: row.text(4)?.to_string(),
+                        outcome: row.get(5).map(str::to_string),
+                        exit_code: row.opt_int(6)?,
+                        message: row.text(7)?.to_string(),
+                        image_id: row.text(8)?.to_string(),
+                        attempt: row.int(9)?,
+                        infrastructure_failures: row.int(10)?,
+                        cancel_requested: row.bool(11)?,
+                        log_bytes: row.int(12)?,
+                        created_at: row.text(13)?.to_string(),
+                        started_at: row.get(14).map(str::to_string),
+                        finished_at: row.get(15).map(str::to_string),
+                        artifacts: Vec::new(),
+                    },
+                    worker: row.get(16).map(str::to_string),
+                    summary: row.text(17)?.to_string(),
+                    description: row.text(18)?.to_string(),
+                    change: row.int(19)?,
+                    published_attempt: row.int(20)?,
+                    published_log_bytes: row.int(21)?,
+                });
+            }
+            if jobs.is_empty() {
+                return Ok(jobs);
+            }
+            let ids = jobs
+                .iter()
+                .map(|job| job.status.id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let artifacts = c.query(
+                "SELECT a.job_id, a.path, a.size, a.sha256
+                 FROM artifacts a JOIN jobs j ON j.id = a.job_id AND j.attempt = a.attempt
+                 WHERE j.id = ANY (string_to_array($1, ',')::bigint[])
+                 ORDER BY a.job_id, a.path",
+                &[ids.as_str().into()],
+            )?;
+            let mut by_job: BTreeMap<i64, Vec<Artifact>> = BTreeMap::new();
+            for row in artifacts.iter() {
+                by_job.entry(row.int(0)?).or_default().push(Artifact {
+                    path: row.text(1)?.to_string(),
+                    size: row.int(2)?,
+                    sha256: row.text(3)?.to_string(),
+                });
+            }
+            for job in &mut jobs {
+                job.status.artifacts = by_job.remove(&job.status.id).unwrap_or_default();
+            }
+            Ok(jobs)
+        })
+    }
+
+    /// How many jobs wait to be published.
+    pub fn unpublished_job_count(&self) -> Result<i64, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT count(*) FROM jobs
+                 WHERE change > published_change AND (state <> 'queued' OR attempt > 0)",
+                &[],
+            )?
+            .first()
+            .ok_or_else(no_row)?
+            .int(0)
+        })
+    }
+
+    /// Records what the publisher published. A job that changed again
+    /// while it was being published stays unpublished, because its
+    /// count of changes has moved past the one recorded here.
+    pub fn jobs_published(&self, jobs: &[PublishedJob]) -> Result<(), Error> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let column = |value: fn(&PublishedJob) -> i64| {
+            jobs.iter()
+                .map(|job| value(job).to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let ids = column(|job| job.id);
+        let changes = column(|job| job.change);
+        let attempts = column(|job| job.attempt);
+        let bytes = column(|job| job.log_bytes);
+        self.with(|c| {
+            c.transaction(|c| {
+                c.execute(
+                    "UPDATE jobs j
+                     SET published_change = v.change, published_attempt = v.attempt,
+                         published_log_bytes = v.bytes
+                     FROM (SELECT unnest(string_to_array($1, ',')::bigint[]) AS id,
+                                  unnest(string_to_array($2, ',')::bigint[]) AS change,
+                                  unnest(string_to_array($3, ',')::bigint[]) AS attempt,
+                                  unnest(string_to_array($4, ',')::bigint[]) AS bytes) v
+                     WHERE j.id = v.id AND j.published_change < v.change",
+                    &[
+                        ids.as_str().into(),
+                        changes.as_str().into(),
+                        attempts.as_str().into(),
+                        bytes.as_str().into(),
+                    ],
+                )?;
+                for job in jobs {
+                    if let Some(summary) = &job.summary {
+                        c.execute(
+                            "UPDATE jobs SET summary = $2 WHERE id = $1 AND summary = ''",
+                            &[job.id.into(), summary.as_str().into()],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+        })
+    }
+
+    /// Jobs in one state for a list: `running` newest first, `queued`
+    /// in the order they will be handed out within their pool, and
+    /// `finished` latest first.
+    pub fn listed_jobs(&self, state: &str, limit: i64) -> Result<Vec<ListedJob>, Error> {
+        let order = match state {
+            "queued" => "j.id",
+            "finished" => "j.finished_at DESC",
+            _ => "j.id DESC",
+        };
+        self.with(|c| {
+            c.query(
+                &format!(
+                    "SELECT j.id, j.pool, j.os, j.arch, j.state, j.outcome, j.attempt,
+                            to_char(j.created_at AT TIME ZONE 'UTC', {TIMESTAMP}),
+                            to_char(j.started_at AT TIME ZONE 'UTC', {TIMESTAMP}),
+                            to_char(j.finished_at AT TIME ZONE 'UTC', {TIMESTAMP}),
+                            t.name, j.summary
+                     FROM jobs j
+                     LEFT JOIN workers w ON w.id = j.worker_id
+                     LEFT JOIN worker_tokens t ON t.id = w.token_id
+                     WHERE j.state = $1 ORDER BY {order} LIMIT $2"
+                ),
+                &[state.into(), limit.into()],
+            )?
+            .iter()
+            .map(|row| {
+                Ok(ListedJob {
+                    id: row.int(0)?,
+                    pool: row.text(1)?.to_string(),
+                    os: row.text(2)?.to_string(),
+                    arch: row.text(3)?.to_string(),
+                    state: row.text(4)?.to_string(),
+                    outcome: row.get(5).map(str::to_string),
+                    attempt: row.int(6)?,
+                    created_at: row.text(7)?.to_string(),
+                    started_at: row.get(8).map(str::to_string),
+                    finished_at: row.get(9).map(str::to_string),
+                    worker: row.get(10).map(str::to_string),
+                    summary: row.text(11)?.to_string(),
+                })
+            })
+            .collect()
+        })
+    }
+
+    pub fn job_counts(&self) -> Result<JobCounts, Error> {
+        self.with(|c| {
+            let rows = c.query(
+                &format!(
+                    "SELECT (SELECT count(*) FROM jobs WHERE state = 'queued'),
+                        (SELECT count(*) FROM jobs WHERE state = 'running'),
+                        (SELECT count(*) FROM jobs
+                         WHERE state = 'finished' AND finished_at > now() - interval '1 day'),
+                        (SELECT to_char(min(created_at) AT TIME ZONE 'UTC', {TIMESTAMP})
+                         FROM jobs WHERE state = 'queued')"
+                ),
+                &[],
+            )?;
+            let row = rows.first().ok_or_else(no_row)?;
+            Ok(JobCounts {
+                queued: row.int(0)?,
+                running: row.int(1)?,
+                finished_last_day: row.int(2)?,
+                oldest_queued_at: row.get(3).map(str::to_string),
+            })
+        })
+    }
+
+    /// The version and rebuild counter of every build each stage of a
+    /// repository lists: stage, architecture, package, then the two
+    /// joined by a dash.
+    pub fn stage_versions(
+        &self,
+        repository: &str,
+    ) -> Result<Vec<(String, String, String, String)>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT stage, arch, package, version || '-' || revision
+                 FROM repository_stage_builds WHERE repository = $1",
+                &[repository.into()],
+            )?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.text(0)?.to_string(),
+                    row.text(1)?.to_string(),
+                    row.text(2)?.to_string(),
+                    row.text(3)?.to_string(),
+                ))
+            })
+            .collect()
         })
     }
 

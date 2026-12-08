@@ -39,10 +39,12 @@ Commands:
       service its own, so that the coordinator's log says who did what.
   revoke-admin-token <token-id>
       Revokes an admin token.
-  store-file <name> <file>
+  store-file <name> <file> [--private]
       Stores a file on the coordinator under a name, replacing any earlier
       one. A job reads it by naming it as stored:<name>, and only the
-      worker running such a job can download it.
+      worker running such a job can download it. With --private, the log
+      of a job that reads the file is never published: use it for
+      anything a build could print that must not be public.
   store-context <name> <directory>
       Packs a directory into a build context and stores it under a name.
       The same directory contents always make the same context, so an
@@ -208,13 +210,14 @@ impl Admin {
     }
 
     /// Stores a file on the coordinator under a name.
-    fn store(&self, name: &str, path: &std::path::Path) -> Result<Value, String> {
+    fn store(&self, name: &str, path: &std::path::Path, private: bool) -> Result<Value, String> {
         let mut file =
             fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let size = file.metadata().map_err(|e| e.to_string())?.len();
         let url = self.base.with_target(&format!(
-            "/admin/v1/files/{}",
-            ci_http::percent_encode(name)
+            "/admin/v1/files/{}{}",
+            ci_http::percent_encode(name),
+            if private { "?private=true" } else { "" }
         ));
         let host = url.host_header();
         let request = Request::new("PUT", &url.target, &host)
@@ -447,20 +450,28 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
             Ok(ExitCode::SUCCESS)
         }
         "store-file" | "store-context" => {
-            let (options, positional) = parse_args(args, &[])?;
-            only_options(&options, &[])?;
+            let (options, positional) = parse_args(args, &["private"])?;
+            only_options(
+                &options,
+                if command == "store-file" {
+                    &["private"]
+                } else {
+                    &[]
+                },
+            )?;
+            let private = options.iter().any(|(name, _)| name == "private");
             let [name, path] = positional.as_slice() else {
                 return Err(format!("{command} takes a name and a path"));
             };
             let reply = if command == "store-file" {
-                admin.store(name, std::path::Path::new(path))?
+                admin.store(name, std::path::Path::new(path), private)?
             } else {
                 // Packed to a temporary file beside nothing of value, and
                 // removed whether or not the upload works.
                 let packed = std::env::temp_dir()
                     .join(format!("ci-admin-context-{}.tar", std::process::id()));
                 let result = pack_context(std::path::Path::new(path), &packed)
-                    .and_then(|()| admin.store(name, &packed));
+                    .and_then(|()| admin.store(name, &packed, false));
                 let _ = fs::remove_file(&packed);
                 result?
             };
@@ -529,10 +540,15 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
             let reply = admin.json("GET", "/admin/v1/files", None)?;
             for file in reply.get("files").and_then(Value::as_array).unwrap_or(&[]) {
                 println!(
-                    "{} {:>12} {}",
+                    "{} {:>12} {}{}",
                     file.get("sha256").and_then(Value::as_str).unwrap_or("?"),
                     file.get("size").and_then(Value::as_i64).unwrap_or(0),
-                    file.get("name").and_then(Value::as_str).unwrap_or("?")
+                    file.get("name").and_then(Value::as_str).unwrap_or("?"),
+                    if file.get("private").and_then(Value::as_bool) == Some(true) {
+                        " (private)"
+                    } else {
+                        ""
+                    }
                 );
             }
             Ok(ExitCode::SUCCESS)

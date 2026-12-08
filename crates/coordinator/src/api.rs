@@ -27,6 +27,7 @@ use ci_protocol::{
 use crate::db::{self, Artifact, Db, Requeue, Worker};
 
 mod archive;
+pub mod publish;
 mod reconciler;
 mod repositories;
 
@@ -68,6 +69,8 @@ pub struct Coordinator {
     pub reconcile_millis: std::sync::atomic::AtomicU64,
     /// For asking forges which commit a branch is at.
     pub forges: ci_net::Connector,
+    /// Where the state is published for the site to read, if anywhere.
+    pub publisher: Option<publish::Publisher>,
 }
 
 /// An error reply: a status and a message for the caller.
@@ -744,6 +747,7 @@ impl Coordinator {
 
     fn list_stored_files(&self) -> Result<Response, Reject> {
         let files = self.db.stored_files()?;
+        let private = self.db.private_stored_files()?;
         Ok(json_ok(Value::object([(
             "files",
             Value::Array(
@@ -751,6 +755,7 @@ impl Coordinator {
                     .into_iter()
                     .map(|f| {
                         Value::object([
+                            ("private", Value::Bool(private.contains(&f.path))),
                             ("name", Value::from(f.path)),
                             ("size", Value::Int(f.size)),
                             ("sha256", Value::from(f.sha256)),
@@ -762,7 +767,9 @@ impl Coordinator {
     }
 
     /// Stores a file under a name, replacing any earlier one. Jobs that
-    /// name it read whatever is stored when they run.
+    /// name it read whatever is stored when they run. With the query
+    /// `private=true` the file is marked private, and the log of a job
+    /// that reads it is never published.
     fn put_stored_file(
         &self,
         admin: &str,
@@ -806,12 +813,15 @@ impl Coordinator {
             size: size as i64,
             sha256: hex_encode(&digest),
         };
-        self.db.put_stored_file(&stored)?;
+        let private = request.query.split('&').any(|part| part == "private=true");
+        self.db.put_stored_file(&stored, private)?;
         eprintln!(
-            "admin {admin:?}: stored file {name} ({size} bytes, sha256 {})",
-            stored.sha256
+            "admin {admin:?}: stored file {name} ({size} bytes, sha256 {}){}",
+            stored.sha256,
+            if private { ", private" } else { "" }
         );
         Ok(json_ok(Value::object([
+            ("private", Value::Bool(private)),
             ("name", Value::from(name)),
             ("size", Value::Int(stored.size)),
             ("sha256", Value::from(stored.sha256)),
@@ -877,7 +887,8 @@ impl Coordinator {
                 ));
             }
         }
-        Ok(self.db.submit_job(pool, os, arch, &description)?)
+        let summary = publish::job_summary(&parsed, &self.db.private_stored_files()?).to_json();
+        Ok(self.db.submit_job(pool, os, arch, &description, &summary)?)
     }
 
     fn job_status(&self, job_id: i64) -> Result<Response, Reject> {
