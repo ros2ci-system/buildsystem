@@ -8,7 +8,7 @@
 #
 # Some tests need a service and are skipped unless told where it is:
 #
-#   CI_CONTAINER_RUNTIME  a container runtime's socket, for the agent tests
+#   CI_CONTAINER_RUNTIME  a container runtime's socket, for the worker tests
 #   CI_POSTGRES_URL       a PostgreSQL server, for the database client tests
 #
 # For example, with Docker:

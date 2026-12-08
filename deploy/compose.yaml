@@ -72,8 +72,8 @@ services:
     build:
       context: ..
       dockerfile: deploy/Containerfile
-      target: agent
-    image: ros2ci-agent
+      target: worker
+    image: ros2ci-worker
     restart: unless-stopped
     init: true
     depends_on:

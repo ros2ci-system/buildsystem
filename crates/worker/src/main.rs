@@ -1,7 +1,7 @@
 // Copyright 2026 The ros2ci authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The worker agent.
+//! The worker.
 //!
 //! For now it has one command, `run-job`, which runs a single job from a
 //! job description file. Talking to the coordinator comes later; it will
@@ -20,9 +20,9 @@ use ci_protocol::{JobDescription, Outcome};
 
 const USAGE: &str = "\
 Usage:
-  ci-agent work --coordinator <url> --token-file <file> --work-dir <dir>
+  ci-worker work --coordinator <url> --token-file <file> --work-dir <dir>
                 [--ca-file <file>] [--runtime <endpoint>] [--job-network <name>]
-  ci-agent run-job --job <file> --work-dir <dir> [--runtime <endpoint>]
+  ci-worker run-job --job <file> --work-dir <dir> [--runtime <endpoint>]
                    [--job-network <name>]
 
 work: registers with a coordinator, then claims and runs jobs until killed.
@@ -64,14 +64,14 @@ fn main() -> ExitCode {
         Some("work") => match work_command(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
-                eprintln!("ci-agent: {message}");
+                eprintln!("ci-worker: {message}");
                 ExitCode::FAILURE
             }
         },
         Some("run-job") => match run_job_command(&args[1..]) {
             Ok(code) => code,
             Err(message) => {
-                eprintln!("ci-agent: {message}");
+                eprintln!("ci-worker: {message}");
                 ExitCode::from(64)
             }
         },

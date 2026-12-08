@@ -3,7 +3,7 @@
 
 //! Runs one job in a container.
 //!
-//! The contract between the agent and a job, which is the same for every
+//! The contract between the worker and a job, which is the same for every
 //! kind of job:
 //!
 //! - **Job directory.** `/job` on Linux and `C:\job` on Windows. Its path
@@ -17,7 +17,7 @@
 //!   package mirror being down. Anything else is a build failure.
 //!
 //! Files go in and out through the container runtime's API. Nothing is
-//! mounted from the host, so the agent can itself run in a container.
+//! mounted from the host, so the worker can itself run in a container.
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
@@ -41,14 +41,14 @@ use ci_protocol::{
 /// code under test; try again". It is `EX_TEMPFAIL` from `sysexits.h`.
 pub const EXIT_INFRASTRUCTURE: i64 = 75;
 
-/// The label that marks a container as belonging to one agent, so that
-/// the agent can find and remove its containers after a crash.
-pub const OWNER_LABEL: &str = "ros2ci.agent";
+/// The label that marks a container as belonging to one worker, so that
+/// the worker can find and remove its containers after a crash.
+pub const OWNER_LABEL: &str = "ros2ci.worker";
 
 /// How often the container's state is checked while it runs.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// What the caller wants done with a running job. The agent asks at
+/// What the caller wants done with a running job. The worker asks at
 /// short intervals, which is also the caller's chance to do periodic
 /// work of its own, such as sending the log so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +133,7 @@ impl Drop for ContainerGuard<'_> {
     }
 }
 
-/// How the agent fetches the files a job names.
+/// How the worker fetches the files a job names.
 pub struct Fetcher<'a> {
     /// For the coordinator, which stored files come from.
     pub connector: &'a Connector,
@@ -156,7 +156,7 @@ pub struct StoredAccess<'a> {
 /// Runs the job and writes its log to `log.txt` and its outputs to `out/`
 /// in `work_dir`. Problems with the runtime, the image or the inputs come
 /// back as an infrastructure failure, not as an error: the only errors
-/// are ones that stop the agent from recording anything at all.
+/// are ones that stop the worker from recording anything at all.
 pub fn run_job(
     client: &Client,
     fetcher: &Fetcher<'_>,
@@ -492,7 +492,7 @@ fn watch_container(client: &Client, id: &str, kill: &AtomicBool) -> Result<Conta
 /// close the container's log stream.
 const LOG_DRAIN_LIMIT: Duration = Duration::from_secs(30);
 
-/// A step slower than this is worth a line in the agent's own log.
+/// A step slower than this is worth a line in the worker's own log.
 const SLOW_STEP: Duration = Duration::from_secs(5);
 
 /// Finishes the log and copies the outputs out of a stopped container.
@@ -587,7 +587,7 @@ fn ensure_built(
         .image_exists(&tag)
         .map_err(|e| format!("checking for image {tag}: {e}"))?
     {
-        note(log, format!("[agent] the image is already built: {tag}\n"));
+        note(log, format!("[worker] the image is already built: {tag}\n"));
         return Ok(Built::Ready(tag));
     }
 
@@ -609,7 +609,7 @@ fn ensure_built(
     note(
         log,
         format!(
-            "[agent] building the image from {}: {tag}\n",
+            "[worker] building the image from {}: {tag}\n",
             build.build_file
         ),
     );
@@ -678,7 +678,7 @@ fn ensure_built(
                     // for it; it runs on until it ends by itself.
                     note(
                         log,
-                        "[agent] the build could not be interrupted and was left to finish\n"
+                        "[worker] the build could not be interrupted and was left to finish\n"
                             .to_string(),
                     );
                     break;
@@ -690,7 +690,7 @@ fn ensure_built(
         return Ok(ending);
     }
     if let Some(message) = failure {
-        note(log, format!("[agent] the build failed: {message}\n"));
+        note(log, format!("[worker] the build failed: {message}\n"));
         return Ok(Built::Failed(message));
     }
     if !client

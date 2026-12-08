@@ -1,7 +1,7 @@
 // Copyright 2026 The ros2ci authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Stand-in workers: they speak the worker protocol as agents do, and
+//! Stand-in workers: they speak the worker protocol as workers do, and
 //! answer each job at once with what the job would have left behind.
 //! Beside them, a stand-in for the rosdistro's git server.
 
@@ -132,7 +132,7 @@ impl Shared {
     }
 
     /// Makes a call to the worker API. A call that does not get through
-    /// is made again, as an agent would, and counted.
+    /// is made again, as a worker would, and counted.
     fn call(&self, method: &str, path: &str, token: &str, body: &[u8]) -> (u16, Vec<u8>) {
         let url = self.coordinator.with_target(path);
         let host = url.host_header();

@@ -9,7 +9,7 @@ What you need: Docker or Podman, a compose tool (`docker compose`,
 
 | File | What it is |
 |---|---|
-| `Containerfile` | Builds two images, `ros2ci-coordinator` and `ros2ci-agent` |
+| `Containerfile` | Builds two images, `ros2ci-coordinator` and `ros2ci-worker` |
 | `compose.yaml` | The three containers |
 | `make-certs.sh` | Makes a private certificate authority and the coordinator's certificate |
 | `env.example` | The settings, to copy to `.env` |
@@ -123,11 +123,11 @@ docker compose exec -T coordinator \
     ci-admin create-worker-token --name "builder 2" --pool default > token
 ```
 
-Then, on the other machine, either run the agent directly:
+Then, on the other machine, either run the worker directly:
 
 ```
-ci-agent work --coordinator https://ci.example.org:8443 \
-    --token-file token --ca-file ca.pem --work-dir /var/lib/ros2ci-agent
+ci-worker work --coordinator https://ci.example.org:8443 \
+    --token-file token --ca-file ca.pem --work-dir /var/lib/ros2ci-worker
 ```
 
 or in a container, with the runtime's socket mounted in:
@@ -138,12 +138,12 @@ docker run -d --init --name ros2ci-worker --security-opt label=disable \
     -v $PWD/token:/run/ros2ci/worker-token:ro \
     -v $PWD/ca.pem:/run/ros2ci/ca.pem:ro \
     -v ros2ci-worker:/work \
-    ros2ci-agent work --coordinator https://ci.example.org:8443 \
+    ros2ci-worker work --coordinator https://ci.example.org:8443 \
         --token-file /run/ros2ci/worker-token --ca-file /run/ros2ci/ca.pem \
         --work-dir /work --runtime unix:///run/ros2ci/runtime.sock
 ```
 
-On Windows the agent runs directly, not in a container.
+On Windows the worker runs directly, not in a container.
 
 ## Things to know
 

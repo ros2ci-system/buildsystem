@@ -1,7 +1,7 @@
 // Copyright 2026 The ros2ci authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The agent as a worker: it registers with a coordinator, then claims
+//! The worker as a worker: it registers with a coordinator, then claims
 //! jobs, runs them, and reports on them, for as long as it lives.
 //!
 //! The worker makes every connection. The coordinator never reaches in.
@@ -109,10 +109,10 @@ impl Worker {
         }
     }
 
-    /// A random name for this agent, kept in its work directory so that
+    /// A random name for this worker, kept in its work directory so that
     /// it is the same after a restart. Containers are labelled with it.
     fn identity(&self) -> Result<String, String> {
-        let path = self.work_dir.join("agent-id");
+        let path = self.work_dir.join("worker-id");
         if let Ok(text) = fs::read_to_string(&path) {
             let text = text.trim();
             if text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -124,7 +124,7 @@ impl Worker {
         Ok(identity)
     }
 
-    /// Removes what a previous run of this agent left behind if it was
+    /// Removes what a previous run of this worker left behind if it was
     /// killed: its containers, and the directories of its jobs. Those
     /// jobs have been, or will be, handed to a worker again.
     fn clean_up_after_a_crash(&self, identity: &str) {
@@ -157,7 +157,7 @@ impl Worker {
         let mut failures = 0u32;
         loop {
             // What the worker can run is decided by its container
-            // runtime, not by the machine the agent happens to be on.
+            // runtime, not by the machine the worker happens to be on.
             let version = match self.runtime.version() {
                 Ok(version) => version,
                 Err(e) => {
@@ -738,7 +738,7 @@ mod tests {
 
     #[test]
     fn reading_a_file_from_an_offset() {
-        let path = std::env::temp_dir().join(format!("ci_agent_read_from_{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("ci_worker_read_from_{}", std::process::id()));
         fs::write(&path, b"0123456789").unwrap();
         assert_eq!(read_from(&path, 0, 4).unwrap(), b"0123");
         assert_eq!(read_from(&path, 4, 100).unwrap(), b"456789");

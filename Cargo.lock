@@ -30,19 +30,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ci_agent"
-version = "0.1.0"
-dependencies = [
- "ci_container",
- "ci_crypto",
- "ci_http",
- "ci_json",
- "ci_net",
- "ci_protocol",
- "ci_tar",
-]
-
-[[package]]
 name = "ci_container"
 version = "0.1.0"
 dependencies = [
@@ -133,6 +120,19 @@ dependencies = [
 [[package]]
 name = "ci_tar"
 version = "0.1.0"
+
+[[package]]
+name = "ci_worker"
+version = "0.1.0"
+dependencies = [
+ "ci_container",
+ "ci_crypto",
+ "ci_http",
+ "ci_json",
+ "ci_net",
+ "ci_protocol",
+ "ci_tar",
+]
 
 [[package]]
 name = "find-msvc-tools"

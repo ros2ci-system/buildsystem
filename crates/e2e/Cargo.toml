@@ -1,6 +1,6 @@
 [package]
 name = "ci_e2e"
-description = "End-to-end tests: coordinator, agent, admin tool, database and containers together"
+description = "End-to-end tests: coordinator, worker, admin tool, database and containers together"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

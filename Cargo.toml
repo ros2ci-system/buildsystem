@@ -11,7 +11,7 @@ members = [
     "crates/postgres",
     "crates/protocol",
     "crates/coordinator",
-    "crates/agent",
+    "crates/worker",
     "crates/admin",
     "crates/e2e",
     "crates/scale",

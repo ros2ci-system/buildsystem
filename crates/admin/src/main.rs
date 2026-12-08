@@ -32,7 +32,7 @@ Commands:
       called, the job it is running, and whether it is draining.
   drain-worker <worker-id>
       Stops a worker cleanly. It finishes the job it is running, takes no
-      more, and its agent exits with status 0. An agent that is started
+      more, and exits with status 0. A worker that is started
       again registers as a new worker and takes jobs as usual.
   create-admin-token --name <text>
       Issues another admin token and prints it. Give each person or

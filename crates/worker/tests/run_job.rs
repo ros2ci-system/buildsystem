@@ -1,7 +1,7 @@
 // Copyright 2026 The ros2ci authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Runs real jobs through the agent against a real container runtime.
+//! Runs real jobs through the worker against a real container runtime.
 //!
 //! These tests need a runtime, so they only run when the
 //! `CI_CONTAINER_RUNTIME` environment variable names one, for example
@@ -116,7 +116,7 @@ fn image() -> String {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ci_agent_{}_{}", name, std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ci_worker_{}_{}", name, std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -159,7 +159,7 @@ fn run(runtime: &str, name: &str, job: &str) -> Run {
     let job_path = dir.join("job.json");
     fs::write(&job_path, job).unwrap();
     let work_dir = dir.join("work");
-    let status = Command::new(env!("CARGO_BIN_EXE_ci-agent"))
+    let status = Command::new(env!("CARGO_BIN_EXE_ci-worker"))
         .arg("run-job")
         .arg("--job")
         .arg(&job_path)

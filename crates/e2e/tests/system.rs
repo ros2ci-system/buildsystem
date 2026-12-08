@@ -1,7 +1,7 @@
 // Copyright 2026 The ros2ci authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The whole system together: the coordinator, real agents, the admin
+//! The whole system together: the coordinator, real workers, the admin
 //! tool, a PostgreSQL server and real containers.
 //!
 //! These tests need both `CI_POSTGRES_URL` and `CI_CONTAINER_RUNTIME`, and
@@ -76,18 +76,21 @@ fn services() -> Option<Services> {
 
 /// The path of one of the workspace's programs, next to this test.
 fn program(name: &str) -> PathBuf {
-    let mut dir = std::env::current_exe().unwrap();
-    dir.pop(); // the test binary
-    if dir.ends_with("deps") {
-        dir.pop();
-    }
-    let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        path.exists(),
-        "{} is missing; run `cargo build --workspace` first",
-        path.display()
-    );
-    path
+    // Cargo has kept test binaries in different places below the profile
+    // directory over time, so look upwards for the program.
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let test = std::env::current_exe().unwrap();
+    test.ancestors()
+        .skip(1)
+        .take(6)
+        .map(|dir| dir.join(&file))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "{file} is not above {}; run `cargo build --workspace` first",
+                test.display()
+            )
+        })
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -141,7 +144,7 @@ struct System {
     admin_port: u16,
     tls: bool,
     coordinator: Process,
-    agents: Vec<Process>,
+    workers: Vec<Process>,
 }
 
 impl System {
@@ -183,7 +186,7 @@ impl System {
                     .spawn()
                     .unwrap(),
             ),
-            agents: Vec::new(),
+            workers: Vec::new(),
         };
         system.coordinator = system.spawn_coordinator(coordinator_options);
         Some(system)
@@ -246,33 +249,33 @@ impl System {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    /// Starts an agent in a pool and returns its index.
-    fn start_agent(&mut self, pool: &str) -> usize {
-        let index = self.agents.len();
-        let process = self.spawn_agent(pool, index);
-        self.agents.push(process);
+    /// Starts a worker in a pool and returns its index.
+    fn start_worker(&mut self, pool: &str) -> usize {
+        let index = self.workers.len();
+        let process = self.spawn_worker(pool, index);
+        self.workers.push(process);
         index
     }
 
-    /// Starts the agent with this index again, in the same work
-    /// directory, as when a crashed agent is restarted.
-    fn restart_agent(&mut self, pool: &str, index: usize) {
-        self.agents[index].kill();
-        self.agents[index] = self.spawn_agent(pool, index);
+    /// Starts the worker with this index again, in the same work
+    /// directory, as when a crashed worker is restarted.
+    fn restart_worker(&mut self, pool: &str, index: usize) {
+        self.workers[index].kill();
+        self.workers[index] = self.spawn_worker(pool, index);
     }
 
-    fn spawn_agent(&self, pool: &str, index: usize) -> Process {
+    fn spawn_worker(&self, pool: &str, index: usize) -> Process {
         let token = self.admin_ok(&[
             "create-worker-token",
             "--name",
-            "test agent",
+            "test worker",
             "--pool",
             pool,
         ]);
         let token_file = self.dir.join(format!("token-{index}"));
         fs::write(&token_file, token).unwrap();
         let scheme = if self.tls { "https" } else { "http" };
-        let mut command = Command::new(program("ci-agent"));
+        let mut command = Command::new(program("ci-worker"));
         command
             .arg("work")
             .arg("--coordinator")
@@ -280,14 +283,14 @@ impl System {
             .arg("--token-file")
             .arg(&token_file)
             .arg("--work-dir")
-            .arg(self.dir.join(format!("agent-{index}")))
+            .arg(self.dir.join(format!("worker-{index}")))
             .arg("--runtime")
             .arg(&self.services.runtime)
             .stderr(
                 fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(self.dir.join(format!("agent-{index}.log")))
+                    .open(self.dir.join(format!("worker-{index}.log")))
                     .unwrap(),
             );
         if self.tls {
@@ -362,7 +365,7 @@ impl System {
         .to_string()
     }
 
-    /// The operating system and architecture the agents register with,
+    /// The operating system and architecture the workers register with,
     /// read back from the coordinator's log.
     fn platform(&self) -> (String, String) {
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -373,7 +376,7 @@ impl System {
                 let (os, arch) = platform.split_once('/').unwrap();
                 return (os.to_string(), arch.to_string());
             }
-            assert!(Instant::now() < deadline, "no agent registered:\n{log}");
+            assert!(Instant::now() < deadline, "no worker registered:\n{log}");
             thread::sleep(Duration::from_millis(100));
         }
     }
@@ -391,11 +394,11 @@ impl System {
             }
             assert!(
                 Instant::now() < deadline,
-                "job {job} never reached: {what}\nstatus: {}\ncoordinator log:\n{}\nagent logs:\n{}",
+                "job {job} never reached: {what}\nstatus: {}\ncoordinator log:\n{}\nworker logs:\n{}",
                 status.to_json_pretty(),
                 fs::read_to_string(self.dir.join("coordinator.log")).unwrap_or_default(),
-                (0..self.agents.len())
-                    .map(|i| fs::read_to_string(self.dir.join(format!("agent-{i}.log"))).unwrap_or_default())
+                (0..self.workers.len())
+                    .map(|i| fs::read_to_string(self.dir.join(format!("worker-{i}.log"))).unwrap_or_default())
                     .collect::<Vec<_>>()
                     .join("\n---\n"),
             );
@@ -429,8 +432,8 @@ impl System {
 
 impl Drop for System {
     fn drop(&mut self) {
-        for agent in &mut self.agents {
-            agent.kill();
+        for worker in &mut self.workers {
+            worker.kill();
         }
         self.coordinator.kill();
         if thread::panicking() {
@@ -480,18 +483,18 @@ fn serve_input(body: &'static [u8]) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-fn assert_no_job_directories(system: &System, agent: usize) {
-    let dir = system.dir.join(format!("agent-{agent}"));
+fn assert_no_job_directories(system: &System, worker: usize) {
+    let dir = system.dir.join(format!("worker-{worker}"));
     let left: Vec<_> = fs::read_dir(&dir)
         .map(|d| {
             d.flatten()
-                .filter(|e| e.file_name() != "agent-id")
+                .filter(|e| e.file_name() != "worker-id")
                 .collect()
         })
         .unwrap_or_default();
     assert!(
         left.is_empty(),
-        "the agent left job directories behind in {}",
+        "the worker left job directories behind in {}",
         dir.display()
     );
 }
@@ -505,7 +508,7 @@ fn a_job_runs_end_to_end_over_tls() {
     let Some(mut system) = System::start(true, &[]) else {
         return;
     };
-    let agent = system.start_agent("release");
+    let worker = system.start_worker("release");
     let input = serve_input(b"contents of the input\n");
 
     let job = system.submit(
@@ -543,7 +546,7 @@ fn a_job_runs_end_to_end_over_tls() {
         b"contents of the input\n"
     );
 
-    assert_no_job_directories(&system, agent);
+    assert_no_job_directories(&system, worker);
     assert!(has(&system
         .dir
         .join("data/jobs")
@@ -556,7 +559,7 @@ fn submit_and_wait_follows_the_log_and_reports_failure() {
     let Some(mut system) = System::start(false, &[]) else {
         return;
     };
-    system.start_agent("release");
+    system.start_worker("release");
     let (os, arch) = system.platform();
     let write_job = |name: &str, script: &str| {
         let description = Value::object([
@@ -617,7 +620,7 @@ fn a_running_job_can_be_cancelled() {
     let Some(mut system) = System::start(false, &[]) else {
         return;
     };
-    let agent = system.start_agent("release");
+    let worker = system.start_worker("release");
     let job = system.submit("release", PLATFORM.wait, 900, &[]);
     system.wait_for_log(&job, "waiting");
 
@@ -629,33 +632,33 @@ fn a_running_job_can_be_cancelled() {
         started.elapsed() < Duration::from_secs(60),
         "the cancel should take effect within a few report intervals"
     );
-    assert_no_job_directories(&system, agent);
+    assert_no_job_directories(&system, worker);
 
-    // The agent is free again and takes the next job.
+    // The worker is free again and takes the next job.
     let next = system.submit("release", "echo next", 120, &[]);
     assert_eq!(str_of(&system.wait_finished(&next), "outcome"), "success");
 }
 
 #[test]
-fn a_job_whose_agent_dies_is_run_again_by_another() {
+fn a_job_whose_worker_dies_is_run_again_by_another() {
     let Some(mut system) = System::start(
         false,
         &["--lease-seconds", "4", "--retry-backoff-seconds", "1"],
     ) else {
         return;
     };
-    let first = system.start_agent("release");
+    let first = system.start_worker("release");
     let job = system.submit("release", PLATFORM.slow, 300, &[]);
     system.wait_for_log(&job, "step 2");
 
-    // The agent is killed outright, with no chance to say anything.
-    system.agents[first].kill();
+    // The worker is killed outright, with no chance to say anything.
+    system.workers[first].kill();
     let requeued = system.wait_for(&job, "a second attempt", |s| {
         s.get("infrastructure_failures").and_then(Value::as_i64) == Some(1)
     });
     assert_ne!(str_of(&requeued, "state"), "finished");
 
-    system.start_agent("release");
+    system.start_worker("release");
     let done = system.wait_finished(&job);
     assert_eq!(
         str_of(&done, "outcome"),
@@ -670,19 +673,19 @@ fn a_job_whose_agent_dies_is_run_again_by_another() {
     assert!(log.contains("step 6"), "{log}");
     assert_eq!(artifact_names(&done), ["result.txt"]);
 
-    // When the dead agent is started again, it removes the container its
+    // When the dead worker is started again, it removes the container its
     // first run left behind.
-    system.restart_agent("release", first);
+    system.restart_worker("release", first);
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let log =
-            fs::read_to_string(system.dir.join(format!("agent-{first}.log"))).unwrap_or_default();
+            fs::read_to_string(system.dir.join(format!("worker-{first}.log"))).unwrap_or_default();
         if log.contains("removed a container left by an earlier run") {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "the restarted agent did not clean up:\n{log}"
+            "the restarted worker did not clean up:\n{log}"
         );
         thread::sleep(Duration::from_millis(250));
     }
@@ -693,7 +696,7 @@ fn a_coordinator_restart_does_not_disturb_a_running_job() {
     let Some(mut system) = System::start(false, &["--lease-seconds", "4"]) else {
         return;
     };
-    system.start_agent("release");
+    system.start_worker("release");
     let job = system.submit("release", PLATFORM.slow, 300, &[]);
     system.wait_for_log(&job, "step 1");
 
@@ -734,7 +737,7 @@ fn problems_outside_the_job_are_infrastructure_failures() {
     ) else {
         return;
     };
-    system.start_agent("release");
+    system.start_worker("release");
     let input = serve_input(b"unused");
 
     // An input that cannot be downloaded: tried twice, then given up on.
@@ -776,16 +779,16 @@ fn pools_are_kept_apart() {
     let Some(mut system) = System::start(false, &[]) else {
         return;
     };
-    system.start_agent("pull-request");
+    system.start_worker("pull-request");
     let release_job = system.submit("release", "echo release work", 120, &[]);
     let pr_job = system.submit("pull-request", "echo pr work", 120, &[]);
 
     assert_eq!(str_of(&system.wait_finished(&pr_job), "outcome"), "success");
-    // The only agent serves pull requests, so the release job waits.
+    // The only worker serves pull requests, so the release job waits.
     thread::sleep(Duration::from_secs(3));
     assert_eq!(str_of(&system.status(&release_job), "state"), "queued");
 
-    system.start_agent("release");
+    system.start_worker("release");
     assert_eq!(
         str_of(&system.wait_finished(&release_job), "outcome"),
         "success"
@@ -793,15 +796,15 @@ fn pools_are_kept_apart() {
 }
 
 #[test]
-fn a_drained_agent_finishes_its_job_and_exits_cleanly() {
+fn a_drained_worker_finishes_its_job_and_exits_cleanly() {
     let Some(mut system) = System::start(false, &[]) else {
         return;
     };
-    let agent = system.start_agent("release");
+    let worker = system.start_worker("release");
     let running = system.submit("release", PLATFORM.slow, 120, &[]);
     system.wait_for_log(&running, "step 1");
 
-    // The only agent is worker 1. It is drained in the middle of a job,
+    // The only worker is worker 1. It is drained in the middle of a job,
     // with another job waiting behind it.
     let listing = system.admin_ok(&["list-workers"]);
     assert!(listing.contains("active"), "{listing}");
@@ -809,21 +812,21 @@ fn a_drained_agent_finishes_its_job_and_exits_cleanly() {
     let waiting = system.submit("release", "echo later", 120, &[]);
     assert!(system.admin_ok(&["list-workers"]).contains("draining"));
 
-    // The job it was running finishes normally, then the agent exits
+    // The job it was running finishes normally, then the worker exits
     // with status 0 without taking the waiting job.
     let done = system.wait_finished(&running);
     assert_eq!(str_of(&done, "outcome"), "success");
     assert_eq!(artifact_names(&done), ["result.txt"]);
     assert_eq!(
-        system.agents[agent].wait_for_exit(Duration::from_secs(60)),
+        system.workers[worker].wait_for_exit(Duration::from_secs(60)),
         Some(0)
     );
     assert_eq!(str_of(&system.status(&waiting), "state"), "queued");
-    assert_no_job_directories(&system, agent);
+    assert_no_job_directories(&system, worker);
     assert!(!system.admin(&["drain-worker", "99"]).status.success());
 
-    // The same agent, started again, is a new worker and takes the job.
-    system.restart_agent("release", agent);
+    // The same worker, started again, is a new worker and takes the job.
+    system.restart_worker("release", worker);
     assert_eq!(
         str_of(&system.wait_finished(&waiting), "outcome"),
         "success"
@@ -831,32 +834,32 @@ fn a_drained_agent_finishes_its_job_and_exits_cleanly() {
 }
 
 #[test]
-fn a_restarted_agent_removes_the_container_it_left_behind() {
+fn a_restarted_worker_removes_the_container_it_left_behind() {
     let Some(mut system) = System::start(
         false,
         &["--lease-seconds", "4", "--retry-backoff-seconds", "1"],
     ) else {
         return;
     };
-    let agent = system.start_agent("release");
+    let worker = system.start_worker("release");
     let job = system.submit("release", PLATFORM.wait, 900, &[]);
     system.wait_for_log(&job, "waiting");
 
     // Killed outright: the container it started keeps running, with ten
     // minutes of waiting still to do.
-    system.agents[agent].kill();
-    system.restart_agent("release", agent);
+    system.workers[worker].kill();
+    system.restart_worker("release", worker);
 
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let log =
-            fs::read_to_string(system.dir.join(format!("agent-{agent}.log"))).unwrap_or_default();
+            fs::read_to_string(system.dir.join(format!("worker-{worker}.log"))).unwrap_or_default();
         if log.contains("removed a container left by an earlier run") {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "the restarted agent did not clean up:\n{log}"
+            "the restarted worker did not clean up:\n{log}"
         );
         thread::sleep(Duration::from_millis(250));
     }
@@ -868,7 +871,7 @@ fn a_restarted_agent_removes_the_container_it_left_behind() {
     });
     system.admin_ok(&["cancel", &job]);
     assert_eq!(str_of(&system.wait_finished(&job), "outcome"), "cancelled");
-    assert_no_job_directories(&system, agent);
+    assert_no_job_directories(&system, worker);
 }
 
 #[test]
@@ -923,7 +926,7 @@ fn the_admin_tool_needs_a_token() {
     assert!(!run(Some(&second), &["status", "1"]).status.success());
 
     // The coordinator's log says which administrator did what.
-    system.start_agent("release");
+    system.start_worker("release");
     let job = system.submit("release", "echo audited", 120, &[]);
     system.wait_finished(&job);
     let log = fs::read_to_string(system.dir.join("coordinator.log")).unwrap();
@@ -979,7 +982,7 @@ fn an_image_is_built_once_and_jobs_run_in_it() {
     ) else {
         return;
     };
-    system.start_agent("release");
+    system.start_worker("release");
     let mut built = BuiltImages {
         client: ci_container::Client::new(
             ci_container::Endpoint::parse(&system.services.runtime).unwrap(),
@@ -1059,7 +1062,7 @@ fn an_image_is_built_once_and_jobs_run_in_it() {
     assert!(image_id.starts_with("sha256:"), "{image_id}");
     built.ids.push(image_id.clone());
     let log = system.admin_ok(&["log", &job]);
-    assert!(log.contains("[agent] building the image"), "{log}");
+    assert!(log.contains("[worker] building the image"), "{log}");
     assert!(log.contains("image-build-step"), "{log}");
     assert!(log.contains(&marker), "{log}");
 
@@ -1075,7 +1078,7 @@ fn an_image_is_built_once_and_jobs_run_in_it() {
     );
     assert_eq!(str_of(&done, "image_id"), image_id);
     let log = system.admin_ok(&["log", &job]);
-    assert!(log.contains("[agent] the image is already built"), "{log}");
+    assert!(log.contains("[worker] the image is already built"), "{log}");
     assert!(!log.contains("image-build-step"), "{log}");
     assert!(
         log.contains(&marker),
@@ -1090,7 +1093,7 @@ fn an_image_is_built_once_and_jobs_run_in_it() {
     assert_eq!(str_of(&done, "image_id"), image_id);
     assert!(system
         .admin_ok(&["log", &job])
-        .contains("[agent] the image is already built"));
+        .contains("[worker] the image is already built"));
 
     // A job with a recipe nobody has built yet builds it on demand. A
     // new generation of the same recipe counts as one.
@@ -1104,7 +1107,7 @@ fn an_image_is_built_once_and_jobs_run_in_it() {
     );
     built.ids.push(str_of(&done, "image_id").to_string());
     let log = system.admin_ok(&["log", &job]);
-    assert!(log.contains("[agent] building the image"), "{log}");
+    assert!(log.contains("[worker] building the image"), "{log}");
     assert!(log.contains(&marker), "{log}");
     assert!(log.contains("license-text-for-the-job"), "{log}");
 
@@ -1173,7 +1176,7 @@ fn a_running_image_build_can_be_cancelled() {
     let Some(mut system) = System::start(false, &[]) else {
         return;
     };
-    let agent = system.start_agent("release");
+    let worker = system.start_worker("release");
     let dir = system.dir.join("slow");
     fs::create_dir_all(&dir).unwrap();
     fs::write(
@@ -1210,7 +1213,7 @@ fn a_running_image_build_can_be_cancelled() {
         started.elapsed() < Duration::from_secs(60),
         "the build was not interrupted"
     );
-    assert_no_job_directories(&system, agent);
+    assert_no_job_directories(&system, worker);
 
     // The same build with a short timeout is stopped at the timeout.
     let short = Value::object([

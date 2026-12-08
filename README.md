@@ -29,15 +29,15 @@ is connected to the ROS build farm or to any official ROS infrastructure.**
 | `crates/postgres` | PostgreSQL client: wire protocol, SCRAM-SHA-256 login, parameterised queries |
 | `crates/protocol` | What the coordinator and its workers say to each other |
 | `crates/coordinator` | The coordinator, `ci-coordinator`: the job queue, the worker and admin APIs, and the package repositories |
-| `crates/agent` | The worker agent, `ci-agent` |
+| `crates/worker` | The worker, `ci-worker` |
 | `crates/admin` | The administrator's tool, `ci-admin` |
 | `crates/e2e` | End-to-end tests of all of the above together |
 | `crates/scale` | The scale test's tool, `ci-scale`: a made-up ROS distribution and stand-in workers whose jobs finish at once |
 
 ## Running it
 
-The system is a PostgreSQL database, one coordinator and any number of agents.
-Each agent needs a container runtime (Docker or Podman) on its machine.
+The system is a PostgreSQL database, one coordinator and any number of workers.
+Each worker needs a container runtime (Docker or Podman) on its machine.
 
 ```
 # The coordinator. On its first start it writes the first admin token to
@@ -52,9 +52,9 @@ export CI_ADMIN_TOKEN_FILE=/var/lib/ros2ci/admin-token
 # A token for a worker. The pool is fixed by the token.
 ci-admin create-worker-token --name "builder 1" --pool release > token
 
-# An agent, on any machine that can reach the coordinator.
-ci-agent work --coordinator https://coordinator.example:8443 \
-    --token-file token --ca-file ca.pem --work-dir /var/lib/ros2ci-agent
+# A worker, on any machine that can reach the coordinator.
+ci-worker work --coordinator https://coordinator.example:8443 \
+    --token-file token --ca-file ca.pem --work-dir /var/lib/ros2ci-worker
 
 # A job.
 ci-admin submit --pool release --os linux --arch amd64 --job job.json --wait
@@ -88,15 +88,15 @@ How it behaves:
 - **One coordinator.** A second coordinator pointed at the same database
   refuses to start.
 - **Draining.** `ci-admin drain-worker <worker-id>` stops a worker cleanly:
-  it finishes the job it is running, is given no more, and its agent exits
-  with status 0. `ci-admin list-workers` shows the worker ids. An agent that
+  it finishes the job it is running, is given no more, and exits
+  with status 0. `ci-admin list-workers` shows the worker ids. A worker that
   is started again registers as a new worker and takes jobs as usual; to keep
   a machine out for good, revoke its token.
 
-An agent can also run a single job with no coordinator:
+A worker can also run a single job with no coordinator:
 
 ```
-ci-agent run-job --job job.json --work-dir work
+ci-worker run-job --job job.json --work-dir work
 ```
 
 It leaves `log.txt`, `outcome.json` and the job's outputs (under `out/`) in the
@@ -174,12 +174,12 @@ only while it runs that job. That is what keeps a private file, such as a
 license, to the jobs it was given to. A job reads whatever is stored when it
 runs, so replacing a file takes effect at once.
 
-### The contract between the agent and a job
+### The contract between the worker and a job
 
 - **Job directory.** `/job` on Linux and `C:\job` on Windows, also given in the
   `CI_JOB_DIR` environment variable.
 - **Parameters.** `params.json` in the job directory.
-- **Inputs.** Files in the `in` subdirectory. The agent downloads them from
+- **Inputs.** Files in the `in` subdirectory. The worker downloads them from
   `http://` or `https://` URLs, or from the coordinator for `stored:` names.
   `file://` URLs are accepted only by `run-job`.
 - **Outputs.** Whatever the job writes to the `out` subdirectory is copied out
@@ -188,7 +188,7 @@ runs, so replacing a file takes effect at once.
   not the fault of the code being built. Anything else is a build failure.
 
 Files go in and out through the container runtime's API. Nothing is mounted
-from the host, so the agent can itself run in a container.
+from the host, so the worker can itself run in a container.
 
 ### Package repositories
 
@@ -389,7 +389,7 @@ where it is:
 
 | Variable | Service | Tests |
 |---|---|---|
-| `CI_CONTAINER_RUNTIME` | A container runtime's socket | The agent running real jobs |
+| `CI_CONTAINER_RUNTIME` | A container runtime's socket | The worker running real jobs |
 | `CI_POSTGRES_URL` | A PostgreSQL server whose user may create databases | The database client and the coordinator |
 | Both | | The end-to-end tests |
 

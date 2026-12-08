@@ -1,11 +1,11 @@
 // Copyright 2026 The ros2ci authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The job description: everything the agent needs to run one job.
+//! The job description: everything the worker needs to run one job.
 //!
-//! The agent knows nothing about ROS, packages or pull requests. A job
+//! The worker knows nothing about ROS, packages or pull requests. A job
 //! description names an image, a command, inputs and a timeout, and the
-//! agent runs it and reports what happened.
+//! worker runs it and reports what happened.
 //!
 //! An image is named in one of two ways. A **reference** is something a
 //! registry can supply, ideally by digest. A **build definition** is the
@@ -109,11 +109,11 @@ pub struct Input {
 /// Where a file comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
-    /// A file on the agent's own disk, from a `file://` URL. Only for
-    /// jobs run by hand on the agent's machine: the coordinator refuses
+    /// A file on the worker's own disk, from a `file://` URL. Only for
+    /// jobs run by hand on the worker's machine: the coordinator refuses
     /// job descriptions that use it.
     LocalFile(PathBuf),
-    /// An `http://` or `https://` URL the agent downloads.
+    /// An `http://` or `https://` URL the worker downloads.
     Url(String),
     /// A file stored on the coordinator under this name, from a
     /// `stored:` URL. The worker running the job may download it.
@@ -166,7 +166,7 @@ impl JobDescription {
         self.inputs.iter().map(|input| &input.source).chain(context)
     }
 
-    /// Whether anything is read from the agent's own disk.
+    /// Whether anything is read from the worker's own disk.
     pub fn has_local_inputs(&self) -> bool {
         self.sources()
             .any(|source| matches!(source, Source::LocalFile(_)))

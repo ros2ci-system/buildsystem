@@ -4,7 +4,7 @@
 //! A client for the HTTP API that Docker and Podman both serve, over a
 //! Unix socket on Linux and a named pipe on Windows.
 //!
-//! Only the calls the agent needs are here: pull an image, create a
+//! Only the calls the worker needs are here: pull an image, create a
 //! container, copy files in and out, start it, follow its log, watch its
 //! state, and remove it.
 
@@ -1049,7 +1049,7 @@ mod tests {
 
     #[test]
     fn labels() {
-        for good in ["ros2ci.agent", "0123abcd", "a-b_c.d"] {
+        for good in ["ros2ci.worker", "0123abcd", "a-b_c.d"] {
             assert!(check_label(good).is_ok(), "{good}");
         }
         for bad in ["", "a=b", "a b", "a\"b", "a,b", "é"] {

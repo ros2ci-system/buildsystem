@@ -1,13 +1,13 @@
 [package]
-name = "ci_agent"
-description = "Worker agent: runs jobs in containers"
+name = "ci_worker"
+description = "Worker: runs jobs in containers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "ci-agent"
+name = "ci-worker"
 path = "src/main.rs"
 
 [dependencies]
