@@ -35,8 +35,20 @@ option, so that the password does not show in the process list.
                              the file admin-token.
   --worker-listen <addr>     Address for the worker API. Default 0.0.0.0:8443.
   --admin-listen <addr>      Address for the admin API. Default 127.0.0.1:8444.
-                             Every call needs an admin token. Keep this
-                             address private all the same.
+                             Every call needs a token, and the class of the
+                             token decides what it may do.
+  --admin-tls-cert <file>    Certificate chain for the admin API, in PEM.
+  --admin-tls-key <file>     Its private key, in PEM. Without these two the
+                             admin API is plain HTTP, for local use only:
+                             tokens would cross the network in the clear.
+  --admin-refused-per-minute <n>
+                             After this many calls of the admin API from
+                             one address were refused for want of a valid
+                             token, its connections are closed unanswered
+                             until a minute after the first. Default 10.
+  --admin-connections-per-source <n>
+                             How many connections to the admin API one
+                             address may have open at once. Default 8.
   --tls-cert <file>          Certificate chain for the worker API, in PEM.
   --tls-key <file>           Its private key, in PEM. Without these two the
                              worker API is plain HTTP, for local use only.
@@ -126,6 +138,10 @@ struct Options {
     admin_listen: String,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
+    admin_tls_cert: Option<PathBuf>,
+    admin_tls_key: Option<PathBuf>,
+    admin_refused: u32,
+    admin_connections: usize,
     repo_listen: Option<String>,
     signing_key: Option<PathBuf>,
     settings_numbers: [i64; 5],
@@ -152,6 +168,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut admin_listen = "127.0.0.1:8444".to_string();
     let mut tls_cert = None;
     let mut tls_key = None;
+    let mut admin_tls_cert = None;
+    let mut admin_tls_key = None;
+    let mut admin_refused = 10;
+    let mut admin_connections = 8;
     let mut repo_listen = None;
     let mut signing_key = None;
     let mut reconcile_interval = 5;
@@ -202,6 +222,12 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--admin-listen" => admin_listen = value()?,
             "--tls-cert" => tls_cert = Some(PathBuf::from(value()?)),
             "--tls-key" => tls_key = Some(PathBuf::from(value()?)),
+            "--admin-tls-cert" => admin_tls_cert = Some(PathBuf::from(value()?)),
+            "--admin-tls-key" => admin_tls_key = Some(PathBuf::from(value()?)),
+            "--admin-refused-per-minute" => admin_refused = number(value()?)?.max(1) as u32,
+            "--admin-connections-per-source" => {
+                admin_connections = number(value()?)?.max(1) as usize
+            }
             "--repo-listen" => repo_listen = Some(value()?),
             "--signing-key" => signing_key = Some(PathBuf::from(value()?)),
             "--reconcile-interval-seconds" => reconcile_interval = number(value()?)? as u64,
@@ -222,6 +248,9 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
+    if admin_tls_cert.is_some() != admin_tls_key.is_some() {
+        return Err("--admin-tls-cert and --admin-tls-key must be given together".to_string());
+    }
     if tls_cert.is_some() != tls_key.is_some() {
         return Err("--tls-cert and --tls-key must be given together".to_string());
     }
@@ -237,6 +266,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         admin_listen,
         tls_cert,
         tls_key,
+        admin_tls_cert,
+        admin_tls_key,
+        admin_refused,
+        admin_connections,
         repo_listen,
         signing_key,
         reconcile_interval,
@@ -281,6 +314,13 @@ fn run(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("cannot create {}: {e}", options.data_dir.display()))?;
 
     let acceptor = match (&options.tls_cert, &options.tls_key) {
+        (Some(cert), Some(key)) => {
+            Some(Acceptor::from_pem_files(cert, key).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+
+    let admin_acceptor = match (&options.admin_tls_cert, &options.admin_tls_key) {
         (Some(cert), Some(key)) => {
             Some(Acceptor::from_pem_files(cert, key).map_err(|e| e.to_string())?)
         }
@@ -436,24 +476,60 @@ fn run(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("cannot listen on {}: {e}", options.worker_listen))?;
     let admin_listener = TcpListener::bind(&options.admin_listen)
         .map_err(|e| format!("cannot listen on {}: {e}", options.admin_listen))?;
-    eprintln!(
-        "worker API on {} ({}), admin API on {}",
-        worker_listener.local_addr().map_err(|e| e.to_string())?,
-        if acceptor.is_some() {
+    let transport = |tls: bool| {
+        if tls {
             "TLS"
         } else {
             "plain HTTP, for local use only"
-        },
-        admin_listener.local_addr().map_err(|e| e.to_string())?,
+        }
+    };
+    let admin_address = admin_listener.local_addr().map_err(|e| e.to_string())?;
+    eprintln!(
+        "worker API on {} ({}), admin API on {} ({})",
+        worker_listener.local_addr().map_err(|e| e.to_string())?,
+        transport(acceptor.is_some()),
+        admin_address,
+        transport(admin_acceptor.is_some()),
     );
+    if admin_acceptor.is_none() && !admin_address.ip().is_loopback() {
+        eprintln!(
+            "warning: the admin API is reachable from other machines over plain HTTP: \
+             its tokens can be read on the way; give --admin-tls-cert and --admin-tls-key"
+        );
+    }
 
     {
+        // The admin API may face the internet, so each address is held
+        // to a few connections and a few refused calls.
+        let sources = Arc::new(ci_http::server::Sources::new(ci_http::server::Limits {
+            connections: options.admin_connections,
+            refused: options.admin_refused,
+            window: Duration::from_secs(60),
+            head: Duration::from_secs(10),
+        }));
+        {
+            let sources = Arc::clone(&sources);
+            thread::spawn(move || loop {
+                thread::sleep(Duration::from_secs(60));
+                let turned_away = sources.take_turned_away();
+                if turned_away > 0 {
+                    eprintln!(
+                        "admin API: closed {turned_away} connection(s) unanswered in the last \
+                         minute, from addresses over their limits"
+                    );
+                }
+            });
+        }
         let coordinator = Arc::clone(&coordinator);
         thread::spawn(move || {
-            ci_http::server::serve(
+            ci_http::server::serve_limited(
                 admin_listener,
-                4,
-                |socket| Ok(Stream::Plain(socket)),
+                16,
+                sources,
+                move |socket| match &admin_acceptor {
+                    Some(acceptor) => acceptor.accept(socket),
+                    None => Ok(Stream::Plain(socket)),
+                },
                 move |request| coordinator.handle_admin(request),
             )
         });

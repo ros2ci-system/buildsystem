@@ -363,6 +363,39 @@ const MIGRATIONS: &[&str] = &[
         sample text NOT NULL,
         PRIMARY KEY (machine, hour)
     );",
+    // 13: control. A token of the admin API has a class, which decides
+    // what it may do, and a submitter's token names the templates and
+    // pools it may start jobs in. A job remembers who asked for it and
+    // from what. A pool can be paused, a worker disconnected, and every
+    // call that changes something is recorded.
+    "ALTER TABLE admin_tokens ADD COLUMN class text NOT NULL DEFAULT 'admin';
+    ALTER TABLE admin_tokens ADD COLUMN pools text NOT NULL DEFAULT '';
+    ALTER TABLE admin_tokens ADD COLUMN templates text NOT NULL DEFAULT '';
+    ALTER TABLE jobs ADD COLUMN submitted_by bigint;
+    ALTER TABLE jobs ADD COLUMN template text NOT NULL DEFAULT '';
+    ALTER TABLE jobs ADD COLUMN rerun_of bigint;
+    ALTER TABLE jobs ADD COLUMN by_reconciler boolean NOT NULL DEFAULT false;
+    ALTER TABLE workers ADD COLUMN disconnected boolean NOT NULL DEFAULT false;
+    CREATE TABLE job_templates (
+        name text PRIMARY KEY,
+        document text NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE paused_pools (
+        pool text PRIMARY KEY,
+        paused_by text NOT NULL,
+        paused_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE admin_calls (
+        id bigserial PRIMARY KEY,
+        at timestamptz NOT NULL DEFAULT now(),
+        token_id bigint NOT NULL,
+        token_name text NOT NULL,
+        class text NOT NULL,
+        method text NOT NULL,
+        path text NOT NULL,
+        status bigint NOT NULL
+    );",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -454,6 +487,55 @@ pub struct Worker {
     pub draining: bool,
 }
 
+/// A token of the admin API.
+#[derive(Debug, Clone)]
+pub struct AdminToken {
+    pub id: i64,
+    pub name: String,
+    /// `submitter`, `operator` or `admin`.
+    pub class: String,
+    /// The pools and templates a submitter may start jobs in; `*` is
+    /// all of them.
+    pub pools: Vec<String>,
+    pub templates: Vec<String>,
+    pub revoked: bool,
+    pub created_at: String,
+}
+
+/// Who asked for a job, and from what.
+#[derive(Debug, Clone, Default)]
+pub struct JobOrigin {
+    /// The token of the admin API that asked for it.
+    pub submitted_by: Option<i64>,
+    /// The template it was started from, or empty.
+    pub template: String,
+    /// The job it runs again.
+    pub rerun_of: Option<i64>,
+    pub by_reconciler: bool,
+}
+
+/// What it takes to run a job again.
+#[derive(Debug, Clone)]
+pub struct JobSource {
+    pub pool: String,
+    pub os: String,
+    pub arch: String,
+    pub description: String,
+    pub origin: JobOrigin,
+}
+
+/// A call of the admin API that was not a plain read.
+#[derive(Debug, Clone)]
+pub struct AdminCall {
+    pub at: String,
+    pub token_id: i64,
+    pub token_name: String,
+    pub class: String,
+    pub method: String,
+    pub path: String,
+    pub status: i64,
+}
+
 /// A worker as the admin API lists it.
 #[derive(Debug, Clone)]
 pub struct WorkerStatus {
@@ -479,6 +561,9 @@ pub struct WorkerStatus {
     /// What the worker calls itself, which stays the same when it
     /// starts again. Empty for a worker that does not say.
     pub identity: String,
+    /// An operator cut this worker off: it is refused until it is
+    /// reconnected.
+    pub disconnected: bool,
 }
 
 /// A problem that stands, or stood until a moment ago. Times are
@@ -647,6 +732,9 @@ pub struct JobStatus {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub artifacts: Vec<Artifact>,
+    pub origin: JobOrigin,
+    /// The name of the token that asked for it.
+    pub submitted_by_name: Option<String>,
 }
 
 /// A package build that a repository holds.
@@ -2046,15 +2134,47 @@ impl Db {
         })
     }
 
-    pub fn create_admin_token(&self, name: &str, token_hash: &str) -> Result<i64, Error> {
+    pub fn create_admin_token(
+        &self,
+        name: &str,
+        token_hash: &str,
+        class: &str,
+        pools: &[String],
+        templates: &[String],
+    ) -> Result<i64, Error> {
         self.with(|c| {
             c.query(
-                "INSERT INTO admin_tokens (name, token_hash) VALUES ($1, $2) RETURNING id",
-                &[name.into(), token_hash.into()],
+                "INSERT INTO admin_tokens (name, token_hash, class, pools, templates)
+                 VALUES ($1, $2, $3, $4, $5) RETURNING id",
+                &[
+                    name.into(),
+                    token_hash.into(),
+                    class.into(),
+                    pools.join(" ").as_str().into(),
+                    templates.join(" ").as_str().into(),
+                ],
             )?
             .first()
             .ok_or_else(no_row)?
             .int(0)
+        })
+    }
+
+    /// Every token of the admin API, newest first. Their hashes are
+    /// never read back.
+    pub fn admin_tokens(&self) -> Result<Vec<AdminToken>, Error> {
+        self.with(|c| {
+            c.query(
+                &format!(
+                    "SELECT id, name, class, pools, templates, revoked,
+                            to_char(created_at AT TIME ZONE 'UTC', {TIMESTAMP})
+                     FROM admin_tokens ORDER BY id DESC"
+                ),
+                &[],
+            )?
+            .iter()
+            .map(admin_token_from_row)
+            .collect()
         })
     }
 
@@ -2072,17 +2192,220 @@ impl Db {
         })
     }
 
-    /// The id and name of the admin token with this hash, unless it has
-    /// been revoked.
-    pub fn authenticate_admin(&self, token_hash: &str) -> Result<Option<(i64, String)>, Error> {
+    /// The admin token with this hash, unless it has been revoked.
+    pub fn authenticate_admin(&self, token_hash: &str) -> Result<Option<AdminToken>, Error> {
         self.with(|c| {
             let rows = c.query(
-                "SELECT id, name FROM admin_tokens WHERE token_hash = $1 AND NOT revoked",
+                &format!(
+                    "SELECT id, name, class, pools, templates, revoked,
+                            to_char(created_at AT TIME ZONE 'UTC', {TIMESTAMP})
+                     FROM admin_tokens WHERE token_hash = $1 AND NOT revoked"
+                ),
                 &[token_hash.into()],
             )?;
+            rows.first().map(admin_token_from_row).transpose()
+        })
+    }
+
+    /// Notes a call of the admin API that was not a plain read.
+    pub fn record_admin_call(
+        &self,
+        token: &AdminToken,
+        method: &str,
+        path: &str,
+        status: u16,
+    ) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO admin_calls (token_id, token_name, class, method, path, status)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    token.id.into(),
+                    (&token.name).into(),
+                    (&token.class).into(),
+                    method.into(),
+                    path.into(),
+                    i64::from(status).into(),
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The newest calls of the admin API that were not plain reads.
+    pub fn admin_calls(&self, limit: i64) -> Result<Vec<AdminCall>, Error> {
+        self.with(|c| {
+            c.query(
+                &format!(
+                    "SELECT to_char(at AT TIME ZONE 'UTC', {TIMESTAMP}), token_id, token_name,
+                            class, method, path, status
+                     FROM admin_calls ORDER BY id DESC LIMIT $1"
+                ),
+                &[limit.into()],
+            )?
+            .iter()
+            .map(|row| {
+                Ok(AdminCall {
+                    at: row.text(0)?.to_string(),
+                    token_id: row.int(1)?,
+                    token_name: row.text(2)?.to_string(),
+                    class: row.text(3)?.to_string(),
+                    method: row.text(4)?.to_string(),
+                    path: row.text(5)?.to_string(),
+                    status: row.int(6)?,
+                })
+            })
+            .collect()
+        })
+    }
+
+    /// Stores a job template under a name, in place of any it had.
+    pub fn put_template(&self, name: &str, document: &str) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO job_templates (name, document) VALUES ($1, $2)
+                 ON CONFLICT (name) DO UPDATE SET document = $2, updated_at = now()",
+                &[name.into(), document.into()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn template(&self, name: &str) -> Result<Option<String>, Error> {
+        self.with(|c| {
+            let rows = c.query(
+                "SELECT document FROM job_templates WHERE name = $1",
+                &[name.into()],
+            )?;
             rows.first()
-                .map(|row| Ok((row.int(0)?, row.text(1)?.to_string())))
+                .map(|row| Ok(row.text(0)?.to_string()))
                 .transpose()
+        })
+    }
+
+    /// Every template with its name, by name.
+    pub fn templates(&self) -> Result<Vec<(String, String)>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT name, document FROM job_templates ORDER BY name",
+                &[],
+            )?
+            .iter()
+            .map(|row| Ok((row.text(0)?.to_string(), row.text(1)?.to_string())))
+            .collect()
+        })
+    }
+
+    pub fn delete_template(&self, name: &str) -> Result<bool, Error> {
+        self.with(|c| {
+            Ok(c.execute("DELETE FROM job_templates WHERE name = $1", &[name.into()])? > 0)
+        })
+    }
+
+    /// Pauses a pool: its workers are given no more jobs. Returns
+    /// `false` when it was paused already.
+    pub fn pause_pool(&self, pool: &str, by: &str) -> Result<bool, Error> {
+        self.with(|c| {
+            Ok(c.execute(
+                "INSERT INTO paused_pools (pool, paused_by) VALUES ($1, $2)
+                 ON CONFLICT (pool) DO NOTHING",
+                &[pool.into(), by.into()],
+            )? > 0)
+        })
+    }
+
+    /// Returns `false` when the pool was not paused.
+    pub fn resume_pool(&self, pool: &str) -> Result<bool, Error> {
+        self.with(|c| {
+            Ok(c.execute("DELETE FROM paused_pools WHERE pool = $1", &[pool.into()])? > 0)
+        })
+    }
+
+    /// The pools that are paused, with who paused each and when.
+    pub fn paused_pools(&self) -> Result<Vec<(String, String, String)>, Error> {
+        self.with(|c| {
+            c.query(
+                &format!(
+                    "SELECT pool, paused_by, to_char(paused_at AT TIME ZONE 'UTC', {TIMESTAMP})
+                     FROM paused_pools ORDER BY pool"
+                ),
+                &[],
+            )?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.text(0)?.to_string(),
+                    row.text(1)?.to_string(),
+                    row.text(2)?.to_string(),
+                ))
+            })
+            .collect()
+        })
+    }
+
+    /// Every pool a worker token that stands was issued for.
+    pub fn pools(&self) -> Result<Vec<String>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT DISTINCT pool FROM worker_tokens WHERE NOT revoked ORDER BY pool",
+                &[],
+            )?
+            .iter()
+            .map(|row| Ok(row.text(0)?.to_string()))
+            .collect()
+        })
+    }
+
+    /// Cuts a worker off: its session is refused from now on, it cannot
+    /// register again under the same name, and the lease of the job it
+    /// was running ends now, so that the job is tried again without
+    /// waiting for the lease to run out. Returns the job, or `None`
+    /// when there is no such worker or it has registered again since.
+    pub fn disconnect_worker(&self, id: i64) -> Result<Option<Option<i64>>, Error> {
+        self.with(|c| {
+            c.transaction(|c| {
+                let found = c.execute(
+                    "UPDATE workers SET disconnected = true WHERE id = $1 AND NOT replaced",
+                    &[id.into()],
+                )?;
+                if found == 0 {
+                    return Ok(None);
+                }
+                let rows = c.query(
+                    "UPDATE jobs SET lease_expires_at = now()
+                     WHERE state = 'running' AND worker_id = $1 RETURNING id",
+                    &[id.into()],
+                )?;
+                Ok(Some(rows.first().map(|row| row.int(0)).transpose()?))
+            })
+        })
+    }
+
+    /// Lets a disconnected worker register again. Returns `false` when
+    /// there is no such worker or it was not disconnected.
+    pub fn reconnect_worker(&self, id: i64) -> Result<bool, Error> {
+        self.with(|c| {
+            Ok(c.execute(
+                "UPDATE workers SET disconnected = false WHERE id = $1 AND disconnected",
+                &[id.into()],
+            )? > 0)
+        })
+    }
+
+    /// Whether the worker of this name under this enrolment token was
+    /// disconnected. A worker that does not name itself never is.
+    pub fn worker_is_disconnected(&self, token_hash: &str, identity: &str) -> Result<bool, Error> {
+        if identity.is_empty() {
+            return Ok(false);
+        }
+        self.with(|c| {
+            Ok(!c
+                .query(
+                    "SELECT 1 FROM workers w JOIN worker_tokens t ON t.id = w.token_id
+                     WHERE t.token_hash = $1 AND w.identity = $2 AND w.disconnected LIMIT 1",
+                    &[token_hash.into(), identity.into()],
+                )?
+                .is_empty())
         })
     }
 
@@ -2178,7 +2501,7 @@ impl Db {
         self.with(|c| {
             let rows = c.query(
                 "UPDATE workers SET last_seen_at = now()
-                 WHERE session_hash = $1
+                 WHERE session_hash = $1 AND NOT disconnected
                    AND NOT (SELECT revoked FROM worker_tokens WHERE id = workers.token_id)
                  RETURNING id, pool, os, arch, draining",
                 &[session_hash.into()],
@@ -2526,7 +2849,7 @@ impl Db {
                             extract(epoch FROM now() - w.last_seen_at)::bigint,
                             w.replaced, w.health,
                             extract(epoch FROM now() - w.health_at)::bigint,
-                            w.identity
+                            w.identity, w.disconnected
                      FROM workers w JOIN worker_tokens t ON t.id = w.token_id
                      WHERE NOT t.revoked
                      ORDER BY w.id DESC"
@@ -2551,6 +2874,7 @@ impl Db {
                     health: row.get(12).map(str::to_string),
                     health_seconds: row.opt_int(13)?,
                     identity: row.text(14)?.to_string(),
+                    disconnected: row.bool(15)?,
                 })
             })
             .collect()
@@ -2564,17 +2888,23 @@ impl Db {
         arch: &str,
         description: &str,
         summary: &str,
+        origin: &JobOrigin,
     ) -> Result<i64, Error> {
         self.with(|c| {
             c.query(
-                "INSERT INTO jobs (pool, os, arch, description, summary)
-                 VALUES ($1, $2, $3, $4, $5) RETURNING id",
+                "INSERT INTO jobs (pool, os, arch, description, summary,
+                                   submitted_by, template, rerun_of, by_reconciler)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
                 &[
                     pool.into(),
                     os.into(),
                     arch.into(),
                     description.into(),
                     summary.into(),
+                    origin.submitted_by.into(),
+                    (&origin.template).into(),
+                    origin.rerun_of.into(),
+                    origin.by_reconciler.into(),
                 ],
             )?
             .first()
@@ -2599,6 +2929,7 @@ impl Db {
                      SELECT id FROM jobs
                      WHERE state = 'queued' AND pool = $3 AND os = $4 AND arch = $5
                        AND not_before <= now()
+                       AND NOT EXISTS (SELECT 1 FROM paused_pools WHERE pool = $3)
                      ORDER BY id LIMIT 1
                      FOR UPDATE SKIP LOCKED
                  )
@@ -2706,7 +3037,9 @@ impl Db {
                             infrastructure_failures, cancel_requested, log_bytes,
                             to_char(created_at AT TIME ZONE 'UTC', {TIMESTAMP}),
                             to_char(started_at AT TIME ZONE 'UTC', {TIMESTAMP}),
-                            to_char(finished_at AT TIME ZONE 'UTC', {TIMESTAMP})
+                            to_char(finished_at AT TIME ZONE 'UTC', {TIMESTAMP}),
+                            submitted_by, template, rerun_of, by_reconciler,
+                            (SELECT name FROM admin_tokens WHERE id = jobs.submitted_by)
                      FROM jobs WHERE id = $1"
                 ),
                 &[job_id.into()],
@@ -2741,7 +3074,42 @@ impl Db {
                 started_at: row.get(14).map(str::to_string),
                 finished_at: row.get(15).map(str::to_string),
                 artifacts,
+                origin: JobOrigin {
+                    submitted_by: row.opt_int(16)?,
+                    template: row.text(17)?.to_string(),
+                    rerun_of: row.opt_int(18)?,
+                    by_reconciler: row.bool(19)?,
+                },
+                submitted_by_name: row.get(20).map(str::to_string),
             }))
+        })
+    }
+
+    /// What it takes to run a job again.
+    pub fn job_source(&self, job_id: i64) -> Result<Option<JobSource>, Error> {
+        self.with(|c| {
+            let rows = c.query(
+                "SELECT pool, os, arch, description, submitted_by, template, rerun_of,
+                        by_reconciler
+                 FROM jobs WHERE id = $1",
+                &[job_id.into()],
+            )?;
+            rows.first()
+                .map(|row| {
+                    Ok(JobSource {
+                        pool: row.text(0)?.to_string(),
+                        os: row.text(1)?.to_string(),
+                        arch: row.text(2)?.to_string(),
+                        description: row.text(3)?.to_string(),
+                        origin: JobOrigin {
+                            submitted_by: row.opt_int(4)?,
+                            template: row.text(5)?.to_string(),
+                            rerun_of: row.opt_int(6)?,
+                            by_reconciler: row.bool(7)?,
+                        },
+                    })
+                })
+                .transpose()
         })
     }
 
@@ -2789,7 +3157,9 @@ impl Db {
                             to_char(j.finished_at AT TIME ZONE 'UTC', {TIMESTAMP}),
                             t.name, j.summary,
                             CASE WHEN j.summary = '' THEN j.description ELSE '' END,
-                            j.change, j.published_attempt, j.published_log_bytes
+                            j.change, j.published_attempt, j.published_log_bytes,
+                            j.submitted_by, j.template, j.rerun_of, j.by_reconciler,
+                            (SELECT name FROM admin_tokens WHERE id = j.submitted_by)
                      FROM jobs j
                      LEFT JOIN workers w ON w.id = j.worker_id
                      LEFT JOIN worker_tokens t ON t.id = w.token_id
@@ -2819,6 +3189,13 @@ impl Db {
                         started_at: row.get(14).map(str::to_string),
                         finished_at: row.get(15).map(str::to_string),
                         artifacts: Vec::new(),
+                        origin: JobOrigin {
+                            submitted_by: row.opt_int(22)?,
+                            template: row.text(23)?.to_string(),
+                            rerun_of: row.opt_int(24)?,
+                            by_reconciler: row.bool(25)?,
+                        },
+                        submitted_by_name: row.get(26).map(str::to_string),
                     },
                     worker: row.get(16).map(str::to_string),
                     summary: row.text(17)?.to_string(),
@@ -3246,6 +3623,19 @@ fn worker_from_row(row: &Row) -> Result<Worker, Error> {
         os: row.text(2)?.to_string(),
         arch: row.text(3)?.to_string(),
         draining: row.bool(4)?,
+    })
+}
+
+fn admin_token_from_row(row: &Row) -> Result<AdminToken, Error> {
+    let list = |text: &str| text.split_whitespace().map(str::to_string).collect();
+    Ok(AdminToken {
+        id: row.int(0)?,
+        name: row.text(1)?.to_string(),
+        class: row.text(2)?.to_string(),
+        pools: list(row.text(3)?),
+        templates: list(row.text(4)?),
+        revoked: row.bool(5)?,
+        created_at: row.text(6)?.to_string(),
     })
 }
 

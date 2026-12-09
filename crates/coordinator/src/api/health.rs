@@ -748,9 +748,11 @@ fn otlp_request(unix_seconds: u64, current: &Value, workers: &[ShownWorker<'_>])
 /// registered again since, or it was told to stop and did. A silent
 /// worker stays, as a problem, until it comes back, is drained, or its
 /// token is revoked; only one that never named itself goes after an
-/// hour. A worker with a job is always shown.
+/// hour. A worker with a job is always shown, and so is one that was
+/// disconnected, until it is reconnected.
 fn left_out(worker: &WorkerStatus, silent: bool) -> bool {
-    worker.job_id.is_none()
+    !worker.disconnected
+        && worker.job_id.is_none()
         && (worker.replaced
             || (worker.draining && silent)
             || (worker.identity.is_empty() && worker.silent_seconds >= NAMELESS_FORGOTTEN))
@@ -787,7 +789,9 @@ impl Coordinator {
             if left_out(worker, silent) {
                 continue;
             }
-            let state = if silent {
+            let state = if worker.disconnected {
+                "disconnected"
+            } else if silent {
                 "silent"
             } else if worker.draining {
                 "draining"
@@ -800,10 +804,16 @@ impl Coordinator {
             let health = worker
                 .health
                 .as_deref()
-                .filter(|_| !silent && worker.health_seconds.is_some_and(|age| age < HEALTH_STALE))
+                .filter(|_| {
+                    !silent
+                        && !worker.disconnected
+                        && worker.health_seconds.is_some_and(|age| age < HEALTH_STALE)
+                })
                 .and_then(|text| ci_json::parse(text).ok());
             let mut problems = Vec::new();
-            if silent {
+            if worker.disconnected {
+                // Cut off on purpose: nothing is wrong.
+            } else if silent {
                 problems.push((
                     "silent".to_string(),
                     match worker.job_id {
@@ -903,6 +913,7 @@ impl Coordinator {
         for group in waiting {
             let served = workers.iter().any(|shown| {
                 shown.state != "silent"
+                    && shown.state != "disconnected"
                     && shown.state != "draining"
                     && shown.worker.pool == group.pool
                     && shown.worker.os == group.os
@@ -1124,7 +1135,8 @@ impl Coordinator {
         let all = self.db.workers().map_err(err)?;
         let workers = self.shown_workers(&all);
         let silent = workers.iter().filter(|w| w.state == "silent").count() as i64;
-        let online = workers.len() as i64 - silent;
+        let disconnected = workers.iter().filter(|w| w.state == "disconnected").count() as i64;
+        let online = workers.len() as i64 - silent - disconnected;
         let oldest = waiting.iter().map(|w| w.oldest_seconds).max();
         let publish_waiting = self.health.publish_waiting.load(Ordering::Relaxed);
         let now = unix_now();
@@ -1379,6 +1391,7 @@ mod tests {
             health: None,
             health_seconds: None,
             identity: identity.to_string(),
+            disconnected: false,
         };
         // Silent for a month: still shown.
         assert!(!left_out(&worker("one", 30 * 86400), true));
@@ -1389,6 +1402,11 @@ mod tests {
         let mut replaced = worker("one", 5);
         replaced.replaced = true;
         assert!(left_out(&replaced, false));
+        // Disconnected: shown until it is reconnected, even when drained.
+        let mut cut_off = worker("one", 30 * 86400);
+        cut_off.disconnected = true;
+        cut_off.draining = true;
+        assert!(!left_out(&cut_off, true));
         // Never with a job in hand.
         drained.job_id = Some(7);
         assert!(!left_out(&drained, true));

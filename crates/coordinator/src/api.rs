@@ -7,9 +7,10 @@
 //! Finish and artifact upload. Every call but Register needs the session
 //! token that Register returned.
 //!
-//! The **admin API** submits and inspects jobs and issues tokens. Every
-//! call needs an admin token. It listens on its own address, which should
-//! stay private as a second line of defence.
+//! The **admin API** submits and inspects jobs, controls the system and
+//! issues tokens. Every call needs a token, whose class decides what it
+//! may do; see [`control`]. It listens on its own address and may face
+//! the internet.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -24,10 +25,11 @@ use ci_protocol::{
     is_safe_artifact_path, Action, Image, JobDescription, Outcome, Source, PROTOCOL_VERSION,
 };
 
-use crate::db::{self, Artifact, Db, Requeue, Worker};
+use crate::db::{self, AdminToken, Artifact, Db, JobOrigin, Requeue, Worker};
 
 pub mod alerts;
 mod archive;
+mod control;
 pub mod health;
 pub mod publish;
 mod reconciler;
@@ -284,6 +286,15 @@ impl Coordinator {
             return Err(reject(
                 400,
                 "\"os\" and \"arch\" must be short lower-case names",
+            ));
+        }
+        if self
+            .db
+            .worker_is_disconnected(&token_hash(&enrolment), identity)?
+        {
+            return Err(reject(
+                403,
+                "this worker was disconnected; an operator must reconnect it",
             ));
         }
         let session = random_token(32);
@@ -587,21 +598,87 @@ impl Coordinator {
         // learns nothing, not even which paths exist.
         let token = request
             .bearer_token()
-            .ok_or_else(|| reject(401, "an admin token is required"))?;
-        let (_, admin) = self
+            .ok_or_else(|| reject(401, "a token is required"))?;
+        // A token is 32 random bytes in hexadecimal. Anything else is
+        // refused without asking the database.
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(reject(401, "unknown token"));
+        }
+        let caller = self
             .db
             .authenticate_admin(&token_hash(token))?
-            .ok_or_else(|| reject(401, "unknown admin token"))?;
+            .ok_or_else(|| reject(401, "unknown token"))?;
+        let class = control::Class::parse(&caller.class).ok_or_else(|| {
+            eprintln!(
+                "error: token {} has the unknown class {:?}",
+                caller.id, caller.class
+            );
+            reject(500, "internal error")
+        })?;
 
         let path = request.path.clone();
-        let segments = path_segments(&path);
+        let method = request.method.clone();
+        let result = control::check(class, control::needed(&method, &path_segments(&path)))
+            .and_then(|()| self.route_admin_call(&caller, class, &path, request));
+        // Who did what. A plain read is not kept.
+        if method != "GET" {
+            let status = match &result {
+                Ok(response) => response.status,
+                Err(Reject(status, _)) => *status,
+            };
+            if let Err(e) = self.db.record_admin_call(&caller, &method, &path, status) {
+                eprintln!("error: recording a call of the admin API: {e}");
+            }
+        }
+        result
+    }
+
+    fn route_admin_call(
+        &self,
+        caller: &AdminToken,
+        class: control::Class,
+        path: &str,
+        request: &mut Request<'_>,
+    ) -> Result<Response, Reject> {
+        let admin = caller.name.as_str();
+        let segments = path_segments(path);
         let job = |text: &str| text.parse::<i64>().map_err(|_| reject(404, "no such job"));
+        // A submitter is refused a job that is not its own.
+        let own_job = |text: &str| -> Result<i64, Reject> {
+            let id = job(text)?;
+            self.check_job_is_callers(caller, class, id)?;
+            Ok(id)
+        };
         let token_id = |text: &str| {
             text.parse::<i64>()
                 .map_err(|_| reject(404, "no such token"))
         };
         match (request.method.as_str(), segments.as_slice()) {
-            ("POST", ["admin", "v1", "admin-tokens"]) => self.create_admin_token(&admin, request),
+            ("GET", ["admin", "v1", "whoami"]) => self.whoami(caller),
+            ("GET", ["admin", "v1", "calls"]) => self.list_admin_calls(&request.query.clone()),
+            ("GET", ["admin", "v1", "admin-tokens"]) => self.list_admin_tokens(),
+            ("POST", ["admin", "v1", "admin-tokens"]) => self.create_admin_token(admin, request),
+            ("GET", ["admin", "v1", "templates"]) => self.list_templates(caller, class),
+            ("GET", ["admin", "v1", "templates", name]) => self.show_template(caller, class, name),
+            ("PUT", ["admin", "v1", "templates", name]) => self.put_template(admin, name, request),
+            ("DELETE", ["admin", "v1", "templates", name]) => self.delete_template(admin, name),
+            ("POST", ["admin", "v1", "templates", name, "jobs"]) => {
+                self.start_from_template(caller, class, name, request)
+            }
+            ("POST", ["admin", "v1", "jobs", id, "rerun"]) => {
+                self.rerun_job(caller, class, job(id)?)
+            }
+            ("POST", ["admin", "v1", "workers", id, "disconnect"]) => {
+                self.disconnect_worker(admin, id)
+            }
+            ("POST", ["admin", "v1", "workers", id, "reconnect"]) => {
+                self.reconnect_worker(admin, id)
+            }
+            ("GET", ["admin", "v1", "pools"]) => self.list_pools(),
+            ("POST", ["admin", "v1", "pools", pool, "pause"]) => self.pause_pool(admin, pool, true),
+            ("POST", ["admin", "v1", "pools", pool, "resume"]) => {
+                self.pause_pool(admin, pool, false)
+            }
             ("POST", ["admin", "v1", "admin-tokens", id, "revoke"]) => {
                 let id = token_id(id)?;
                 if !self.db.revoke_admin_token(id)? {
@@ -610,7 +687,7 @@ impl Coordinator {
                 eprintln!("admin {admin:?}: revoked admin token {id}");
                 Ok(json_ok(Value::object([("revoked", Value::Bool(true))])))
             }
-            ("POST", ["admin", "v1", "worker-tokens"]) => self.create_worker_token(&admin, request),
+            ("POST", ["admin", "v1", "worker-tokens"]) => self.create_worker_token(admin, request),
             ("POST", ["admin", "v1", "worker-tokens", id, "revoke"]) => {
                 let id = token_id(id)?;
                 if !self.db.revoke_worker_token(id)? {
@@ -631,9 +708,9 @@ impl Coordinator {
                 Ok(json_ok(Value::object([("draining", Value::Bool(true))])))
             }
             ("GET", ["admin", "v1", "alerts"]) => self.alert_status(),
-            ("POST", ["admin", "v1", "alerts", "test"]) => self.alert_test(&admin, request),
+            ("POST", ["admin", "v1", "alerts", "test"]) => self.alert_test(admin, request),
             ("GET", ["admin", "v1", "files"]) => self.list_stored_files(),
-            ("PUT", ["admin", "v1", "files", name]) => self.put_stored_file(&admin, name, request),
+            ("PUT", ["admin", "v1", "files", name]) => self.put_stored_file(admin, name, request),
             ("DELETE", ["admin", "v1", "files", name]) => {
                 if !is_plain_file_name(name) || !self.db.delete_stored_file(name)? {
                     return Err(reject(404, "no such stored file"));
@@ -642,37 +719,37 @@ impl Coordinator {
                 eprintln!("admin {admin:?}: deleted stored file {name}");
                 Ok(json_ok(Value::object([("deleted", Value::Bool(true))])))
             }
-            ("POST", ["admin", "v1", "jobs"]) => self.submit_job(&admin, request),
-            ("GET", ["admin", "v1", "jobs", id]) => self.job_status(job(id)?),
-            ("POST", ["admin", "v1", "jobs", id, "cancel"]) => self.cancel_job(&admin, job(id)?),
-            ("GET", ["admin", "v1", "jobs", id, "log"]) => self.job_log(job(id)?),
+            ("POST", ["admin", "v1", "jobs"]) => self.submit_job(caller, request),
+            ("GET", ["admin", "v1", "jobs", id]) => self.job_status(own_job(id)?),
+            ("POST", ["admin", "v1", "jobs", id, "cancel"]) => self.cancel_job(admin, own_job(id)?),
+            ("GET", ["admin", "v1", "jobs", id, "log"]) => self.job_log(own_job(id)?),
             ("GET", ["admin", "v1", "jobs", id, "artifacts", rest @ ..]) if !rest.is_empty() => {
-                self.job_artifact(job(id)?, &rest.join("/"))
+                self.job_artifact(own_job(id)?, &rest.join("/"))
             }
-            ("PUT", ["admin", "v1", "reconciler"]) => self.configure_reconciler(&admin, request),
+            ("PUT", ["admin", "v1", "reconciler"]) => self.configure_reconciler(admin, request),
             ("GET", ["admin", "v1", "reconciler"]) => self.reconciler_status(),
             ("POST", ["admin", "v1", "reconciler", "rebuild"]) => {
-                self.rebuild_package(&admin, request)
+                self.rebuild_package(admin, request)
             }
-            ("POST", ["admin", "v1", "reconciler", "intake"]) => self.retry_intake(&admin),
-            ("POST", ["admin", "v1", "archive"]) => self.archive_release(&admin, request),
+            ("POST", ["admin", "v1", "reconciler", "intake"]) => self.retry_intake(admin),
+            ("POST", ["admin", "v1", "archive"]) => self.archive_release(admin, request),
             ("GET", ["admin", "v1", "archive", rosdistro]) => self.archived_releases(rosdistro),
-            ("POST", ["admin", "v1", "repositories"]) => self.create_repository(&admin, request),
+            ("POST", ["admin", "v1", "repositories"]) => self.create_repository(admin, request),
             ("GET", ["admin", "v1", "repositories", name]) => self.repository_status(name),
             ("POST", ["admin", "v1", "repositories", name, "revisions"]) => {
-                self.allocate_revision(&admin, name, request)
+                self.allocate_revision(admin, name, request)
             }
             ("POST", ["admin", "v1", "repositories", name, "publish"]) => {
-                self.publish(&admin, name, request)
+                self.publish(admin, name, request)
             }
             ("GET", ["admin", "v1", "repositories", name, "stages", stage]) => {
                 self.stage_status(name, stage)
             }
-            ("POST", ["admin", "v1", "promotions"]) => self.promote(&admin, request),
+            ("POST", ["admin", "v1", "promotions"]) => self.promote(admin, request),
             ("GET", ["admin", "v1", "promotions", "stages", stage]) => self.list_promotions(stage),
             ("GET", ["admin", "v1", "promotions", id]) => self.promotion_record(id),
             ("POST", ["admin", "v1", "reconciler", "targets", target, "hold"]) => {
-                self.hold_testing(&admin, target, request)
+                self.hold_testing(admin, target, request)
             }
             _ => Err(reject(404, "not found")),
         }
@@ -699,9 +776,40 @@ impl Coordinator {
         if name.is_empty() || name.len() > 200 || name.chars().any(char::is_control) {
             return Err(reject(400, "\"name\" must be a short description"));
         }
+        let class = match body.get("class") {
+            None => control::Class::Admin,
+            Some(value) => value
+                .as_str()
+                .and_then(control::Class::parse)
+                .ok_or_else(|| reject(400, "\"class\" must be submitter, operator or admin"))?,
+        };
+        let pools = control::name_list(&body, "pools")?;
+        let templates = control::name_list(&body, "templates")?;
+        if class == control::Class::Submitter {
+            if pools.is_empty() || templates.is_empty() {
+                return Err(reject(
+                    400,
+                    "a submitter's token must name the \"pools\" and \"templates\" it may use",
+                ));
+            }
+        } else if !pools.is_empty() || !templates.is_empty() {
+            return Err(reject(
+                400,
+                "only a submitter's token names \"pools\" and \"templates\"",
+            ));
+        }
         let token = random_token(32);
-        let id = self.db.create_admin_token(name, &token_hash(&token))?;
-        eprintln!("admin {admin:?}: created admin token {id}: {name}");
+        let id = self.db.create_admin_token(
+            name,
+            &token_hash(&token),
+            class.as_str(),
+            &pools,
+            &templates,
+        )?;
+        eprintln!(
+            "admin {admin:?}: created {} token {id}: {name}",
+            class.as_str()
+        );
         Ok(Response::json(
             201,
             Value::object([
@@ -761,6 +869,9 @@ impl Coordinator {
                             ("registered_at", Value::from(w.registered_at)),
                             ("last_seen_at", Value::from(w.last_seen_at)),
                             ("draining", Value::Bool(w.draining)),
+                            ("replaced", Value::Bool(w.replaced)),
+                            ("disconnected", Value::Bool(w.disconnected)),
+                            ("silent_seconds", Value::Int(w.silent_seconds)),
                             ("job_id", w.job_id.map_or(Value::Null, Value::Int)),
                         ])
                     })
@@ -852,7 +963,12 @@ impl Coordinator {
         ])))
     }
 
-    fn submit_job(&self, admin: &str, request: &mut Request<'_>) -> Result<Response, Reject> {
+    fn submit_job(
+        &self,
+        caller: &AdminToken,
+        request: &mut Request<'_>,
+    ) -> Result<Response, Reject> {
+        let admin = caller.name.as_str();
         let body = read_json(request)?;
         let pool = str_field(&body, "pool")?;
         let os = str_field(&body, "os")?;
@@ -866,7 +982,16 @@ impl Coordinator {
         let description = body
             .get("description")
             .ok_or_else(|| reject(400, "\"description\" is required"))?;
-        let id = self.submit_description(pool, os, arch, description)?;
+        let id = self.submit_description(
+            pool,
+            os,
+            arch,
+            description,
+            &JobOrigin {
+                submitted_by: Some(caller.id),
+                ..JobOrigin::default()
+            },
+        )?;
         eprintln!("admin {admin:?}: submitted job {id}: pool {pool}, {os}/{arch}");
         Ok(Response::json(
             201,
@@ -882,7 +1007,17 @@ impl Coordinator {
         os: &str,
         arch: &str,
         description: &Value,
+        origin: &JobOrigin,
     ) -> Result<i64, Reject> {
+        let parsed = self.check_description(description)?;
+        let summary = publish::job_summary(&parsed, &self.db.private_stored_files()?).to_json();
+        Ok(self
+            .db
+            .submit_job(pool, os, arch, &description.to_json(), &summary, origin)?)
+    }
+
+    /// Checks that a job description is one that could run.
+    fn check_description(&self, description: &Value) -> Result<JobDescription, Reject> {
         let description = description.to_json();
         let parsed = JobDescription::parse(&description)
             .map_err(|e| Reject(400, format!("job description: {e}")))?;
@@ -911,8 +1046,7 @@ impl Coordinator {
                 ));
             }
         }
-        let summary = publish::job_summary(&parsed, &self.db.private_stored_files()?).to_json();
-        Ok(self.db.submit_job(pool, os, arch, &description, &summary)?)
+        Ok(parsed)
     }
 
     fn job_status(&self, job_id: i64) -> Result<Response, Reject> {
@@ -944,6 +1078,17 @@ impl Coordinator {
             ("created_at", Value::from(job.created_at)),
             ("started_at", optional(job.started_at)),
             ("finished_at", optional(job.finished_at)),
+            (
+                "submitted_by",
+                job.origin.submitted_by.map_or(Value::Null, Value::Int),
+            ),
+            ("submitted_by_name", optional(job.submitted_by_name)),
+            ("template", Value::from(job.origin.template)),
+            (
+                "rerun_of",
+                job.origin.rerun_of.map_or(Value::Null, Value::Int),
+            ),
+            ("by_reconciler", Value::Bool(job.origin.by_reconciler)),
             (
                 "artifacts",
                 Value::Array(

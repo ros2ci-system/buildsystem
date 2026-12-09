@@ -85,7 +85,7 @@ const STATE_KINDS = {
   up_to_date: 'ok', succeeded: 'ok', success: 'ok', idle: 'ok',
   building: 'busy', running: 'busy', queued: 'idle', draining: 'idle',
   blocked: 'idle', cancelled: 'idle',
-  failed: 'bad', silent: 'bad', timeout: 'bad', infrastructure_failure: 'bad', build_failure: 'bad',
+  failed: 'bad', silent: 'bad', disconnected: 'idle', timeout: 'bad', infrastructure_failure: 'bad', build_failure: 'bad',
 };
 
 function words(state) {

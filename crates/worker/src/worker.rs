@@ -607,6 +607,17 @@ impl Reporter<'_> {
                 }
                 true
             }
+            Ok((401, _)) => {
+                // The coordinator no longer knows this session: the
+                // worker was disconnected or its token revoked, and the
+                // job is not this worker's any more.
+                eprintln!(
+                    "job {} attempt {}: the coordinator refused this worker; stopping the job",
+                    self.job_id, self.attempt
+                );
+                self.action = Action::Abandon;
+                true
+            }
             Ok((status, reply)) => {
                 eprintln!(
                     "warning: Report was answered with {status}: {}",

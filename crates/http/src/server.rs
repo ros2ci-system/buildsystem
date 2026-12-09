@@ -8,13 +8,15 @@
 //! ambiguous in a request is refused outright, because ambiguity about
 //! where a request ends is how request smuggling works.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{body_framing, is_token_byte, read_headers, read_line, BodyReader, Error, Framing};
 
@@ -147,6 +149,15 @@ pub fn serve_connection<S: Read + Write>(
     stream: S,
     handler: &dyn Fn(&mut Request<'_>) -> Response,
 ) -> io::Result<()> {
+    serve_one(stream, handler).map(|_| ())
+}
+
+/// As [`serve_connection`], and returns the status that was sent, if a
+/// reply was sent at all.
+fn serve_one<S: Read + Write>(
+    stream: S,
+    handler: &dyn Fn(&mut Request<'_>) -> Response,
+) -> io::Result<Option<u16>> {
     let mut reader = BufReader::new(stream);
     let response = match read_request_head(&mut reader) {
         Ok(head) => {
@@ -168,13 +179,15 @@ pub fn serve_connection<S: Read + Write>(
             };
             handler(&mut request)
         }
-        Err(Reject::Closed) => return Ok(()),
+        Err(Reject::Closed) => return Ok(None),
         Err(Reject::Io(e)) => return Err(e),
         Err(Reject::Status(status, message)) => Response::text(status, format!("{message}\n")),
     };
+    let status = response.status;
     // Whatever is left of the request body is not read: the connection is
     // closed after the reply, so the next request cannot be confused by it.
-    write_response(reader.get_mut(), response)
+    write_response(reader.get_mut(), response)?;
+    Ok(Some(status))
 }
 
 struct Head {
@@ -388,6 +401,236 @@ where
             Ok((socket, _)) => {
                 // Full queue: drop the connection, which closes it.
                 let _ = sender.try_send(socket);
+            }
+            Err(e) if is_transient(&e) => thread::sleep(Duration::from_millis(50)),
+            Err(e) => return e,
+        }
+    }
+}
+
+/// What [`serve_limited`] allows one source, for a server that faces the
+/// internet.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// How many connections one source may have open at once.
+    pub connections: usize,
+    /// How many calls of one source may be answered 401 within `window`
+    /// before its connections are closed unanswered for the rest of it.
+    pub refused: u32,
+    pub window: Duration,
+    /// How long a client may take over the handshake and the head of its
+    /// request, in all.
+    pub head: Duration,
+}
+
+/// At most this many sources are remembered at once. More than this is
+/// a flood from more addresses than any limit by source can answer;
+/// new sources are then turned away until others are forgotten.
+const MAX_SOURCES: usize = 262_144;
+
+struct Source {
+    open: usize,
+    refused: u32,
+    /// When the first of the refused calls counted in `refused` was.
+    since: Instant,
+}
+
+struct SourceTable {
+    sources: HashMap<u128, Source>,
+    pruned: Instant,
+}
+
+/// Who has called a limited server lately. A source is an IPv4 address,
+/// or the first 64 bits of an IPv6 address: one machine holds a whole
+/// /64.
+pub struct Sources {
+    limits: Limits,
+    table: Mutex<SourceTable>,
+    turned_away: AtomicU64,
+}
+
+impl Sources {
+    pub fn new(limits: Limits) -> Sources {
+        Sources {
+            limits,
+            table: Mutex::new(SourceTable {
+                sources: HashMap::new(),
+                pruned: Instant::now(),
+            }),
+            turned_away: AtomicU64::new(0),
+        }
+    }
+
+    fn key(address: IpAddr) -> u128 {
+        match address {
+            IpAddr::V4(v4) => u128::from(v4.to_ipv6_mapped()),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => u128::from(v4.to_ipv6_mapped()),
+                None => u128::from(v6) & !u128::from(u64::MAX),
+            },
+        }
+    }
+
+    /// Whether a new connection from this address is served. If it is,
+    /// [`Sources::finished`] must be called when it is over.
+    pub fn admit(&self, address: IpAddr, now: Instant) -> bool {
+        let limits = self.limits;
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        if table.sources.len() > 4096 && now.duration_since(table.pruned) >= Duration::from_secs(1)
+        {
+            table.sources.retain(|_, source| {
+                source.open > 0
+                    || (source.refused > 0 && now.duration_since(source.since) < limits.window)
+            });
+            table.pruned = now;
+        }
+        let key = Sources::key(address);
+        if table.sources.len() >= MAX_SOURCES && !table.sources.contains_key(&key) {
+            self.turned_away.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let source = table.sources.entry(key).or_insert(Source {
+            open: 0,
+            refused: 0,
+            since: now,
+        });
+        if source.refused > 0 && now.duration_since(source.since) >= limits.window {
+            source.refused = 0;
+        }
+        if source.refused >= limits.refused || source.open >= limits.connections {
+            self.turned_away.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        source.open += 1;
+        true
+    }
+
+    /// Notes that a connection that was admitted is over, and whether
+    /// its call was refused for want of a valid token.
+    pub fn finished(&self, address: IpAddr, refused: bool, now: Instant) {
+        let window = self.limits.window;
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(source) = table.sources.get_mut(&Sources::key(address)) {
+            source.open = source.open.saturating_sub(1);
+            if refused {
+                if source.refused == 0 || now.duration_since(source.since) >= window {
+                    source.refused = 0;
+                    source.since = now;
+                }
+                source.refused += 1;
+            }
+        }
+    }
+
+    /// How many connections were closed unanswered since this was last
+    /// asked.
+    pub fn take_turned_away(&self) -> u64 {
+        self.turned_away.swap(0, Ordering::Relaxed)
+    }
+}
+
+/// A connection whose client has yet to finish its request head.
+struct Watched {
+    socket: TcpStream,
+    deadline: Instant,
+    head_read: Arc<AtomicBool>,
+}
+
+/// As [`serve`], for a server that anyone can reach. A source that has
+/// too many connections open, or too many calls answered 401 lately,
+/// has its new connections closed at once: before any handshake, and
+/// without taking a thread. A client that does not finish its handshake
+/// and request head in time is cut off, so that a few slow clients
+/// cannot hold every thread.
+pub fn serve_limited<S, W, H>(
+    listener: TcpListener,
+    threads: usize,
+    sources: Arc<Sources>,
+    wrap: W,
+    handler: H,
+) -> io::Error
+where
+    S: Read + Write,
+    W: Fn(TcpStream) -> io::Result<S> + Send + Sync + 'static,
+    H: Fn(&mut Request<'_>) -> Response + Send + Sync + 'static,
+{
+    let (sender, receiver) = mpsc::sync_channel::<(TcpStream, IpAddr)>(threads * 4);
+    let receiver = Arc::new(Mutex::new(receiver));
+    let wrap = Arc::new(wrap);
+    let handler = Arc::new(handler);
+    let watched: Arc<Mutex<Vec<Watched>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let watched = Arc::clone(&watched);
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_millis(250));
+            let now = Instant::now();
+            watched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|entry| {
+                    if entry.head_read.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if now >= entry.deadline {
+                        // This ends the read the serving thread waits in.
+                        let _ = entry.socket.shutdown(Shutdown::Both);
+                        return false;
+                    }
+                    true
+                });
+        });
+    }
+    for _ in 0..threads {
+        let receiver = Arc::clone(&receiver);
+        let wrap = Arc::clone(&wrap);
+        let handler = Arc::clone(&handler);
+        let sources = Arc::clone(&sources);
+        let watched = Arc::clone(&watched);
+        thread::spawn(move || loop {
+            let next = receiver.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            let Ok((socket, address)) = next else { return };
+            let _ = socket.set_read_timeout(Some(IO_TIMEOUT));
+            let _ = socket.set_write_timeout(Some(IO_TIMEOUT));
+            let _ = socket.set_nodelay(true);
+            let head_read = Arc::new(AtomicBool::new(false));
+            if let Ok(clone) = socket.try_clone() {
+                watched
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(Watched {
+                        socket: clone,
+                        deadline: Instant::now() + sources.limits.head,
+                        head_read: Arc::clone(&head_read),
+                    });
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let stream = wrap(socket).ok()?;
+                serve_one(stream, &|request: &mut Request<'_>| {
+                    head_read.store(true, Ordering::Relaxed);
+                    handler(request)
+                })
+                .ok()
+                .flatten()
+            }));
+            head_read.store(true, Ordering::Relaxed);
+            if result.is_err() {
+                eprintln!("error: a request handler panicked");
+            }
+            let refused = matches!(result, Ok(Some(401)));
+            sources.finished(address, refused, Instant::now());
+        });
+    }
+    loop {
+        match listener.accept() {
+            Ok((socket, peer)) => {
+                let address = peer.ip();
+                if !sources.admit(address, Instant::now()) {
+                    continue; // dropped, which closes it
+                }
+                // Full queue: drop the connection, which closes it.
+                if sender.try_send((socket, address)).is_err() {
+                    sources.finished(address, false, Instant::now());
+                }
             }
             Err(e) if is_transient(&e) => thread::sleep(Duration::from_millis(50)),
             Err(e) => return e,
@@ -639,5 +882,120 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
+    }
+
+    fn limits() -> Limits {
+        Limits {
+            connections: 2,
+            refused: 3,
+            window: Duration::from_secs(60),
+            head: Duration::from_millis(300),
+        }
+    }
+
+    #[test]
+    fn a_source_is_limited_in_connections_and_in_refused_calls() {
+        let sources = Sources::new(limits());
+        let start = Instant::now();
+        let one: IpAddr = "192.0.2.1".parse().unwrap();
+        let other: IpAddr = "192.0.2.2".parse().unwrap();
+        // Two at once, and no more.
+        assert!(sources.admit(one, start));
+        assert!(sources.admit(one, start));
+        assert!(!sources.admit(one, start));
+        assert!(sources.admit(other, start));
+        sources.finished(one, false, start);
+        sources.finished(one, false, start);
+        // Calls that were served do not count against it.
+        for _ in 0..10 {
+            assert!(sources.admit(one, start));
+            sources.finished(one, false, start);
+        }
+        // Three refused calls, and it is turned away for the rest of the
+        // minute that began with the first.
+        for second in [10, 20, 30] {
+            let now = start + Duration::from_secs(second);
+            assert!(sources.admit(one, now));
+            sources.finished(one, true, now);
+        }
+        assert!(!sources.admit(one, start + Duration::from_secs(31)));
+        assert!(!sources.admit(one, start + Duration::from_secs(69)));
+        assert!(sources.admit(other, start + Duration::from_secs(31)));
+        assert!(sources.admit(one, start + Duration::from_secs(70)));
+        assert_eq!(sources.take_turned_away(), 3);
+        assert_eq!(sources.take_turned_away(), 0);
+    }
+
+    #[test]
+    fn an_ipv6_source_is_its_first_64_bits() {
+        let key = |text: &str| Sources::key(text.parse().unwrap());
+        assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::9"));
+        assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+        assert_eq!(key("::ffff:192.0.2.1"), key("192.0.2.1"));
+        assert_ne!(key("192.0.2.1"), key("192.0.2.2"));
+    }
+
+    #[test]
+    fn a_limited_server_closes_on_a_source_that_was_refused_too_often() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let sources = Arc::new(Sources::new(limits()));
+        thread::spawn(move || {
+            serve_limited(
+                listener,
+                4,
+                sources,
+                Ok,
+                |request: &mut Request<'_>| match request.bearer_token() {
+                    Some("right") => Response::text(200, "ok"),
+                    _ => Response::text(401, "no"),
+                },
+            )
+        });
+        let call = |token: &str| {
+            let stream = TcpStream::connect(address).unwrap();
+            crate::Request::new("GET", "/", "test")
+                .header("authorization", &format!("Bearer {token}"))
+                .send(stream)
+                .map(|response| response.status)
+        };
+        assert_eq!(call("right").unwrap(), 200);
+        for _ in 0..3 {
+            assert_eq!(call("wrong").unwrap(), 401);
+            // The count is kept after the reply is sent.
+            thread::sleep(Duration::from_millis(50));
+        }
+        // Even the right token is not heard now: the connection is
+        // closed before anything is read.
+        assert!(call("right").is_err());
+        assert!(call("wrong").is_err());
+    }
+
+    #[test]
+    fn a_limited_server_cuts_off_a_client_that_sends_no_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let sources = Arc::new(Sources::new(limits()));
+        thread::spawn(move || {
+            serve_limited(listener, 1, sources, Ok, |_: &mut Request<'_>| {
+                Response::text(200, "ok")
+            })
+        });
+        // The only thread waits for this client, which says half a line.
+        let mut slow = TcpStream::connect(address).unwrap();
+        slow.write_all(b"GET / HT").unwrap();
+        let started = Instant::now();
+        let mut rest = Vec::new();
+        slow.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let _ = slow.read_to_end(&mut rest);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(5), "cut off after {took:?}");
+        // And the thread is free again.
+        let stream = TcpStream::connect(address).unwrap();
+        let response = crate::Request::new("GET", "/", "test")
+            .send(stream)
+            .unwrap();
+        assert_eq!(response.status, 200);
     }
 }

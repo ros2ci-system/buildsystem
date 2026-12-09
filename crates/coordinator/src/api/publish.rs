@@ -356,6 +356,7 @@ impl Coordinator {
         for one in &shown {
             match one.state {
                 "silent" => silent += 1,
+                "disconnected" => {}
                 "draining" => {
                     online += 1;
                     draining += 1;

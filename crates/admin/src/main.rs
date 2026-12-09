@@ -18,7 +18,15 @@ use ci_openpgp::SigningKey;
 mod release;
 
 const USAGE: &str = "\
-Usage: ci-admin [--admin-url <url>] [--token-file <file>] <command>
+Usage: ci-admin [--admin-url <url>] [--token-file <file>] [--ca-file <file>]
+                <command>
+
+A token is of one of three classes. A submitter starts jobs from the
+templates and in the pools its token names, and may see, cancel and run
+again the jobs it started. An operator may also read everything, cancel
+and run again any job, rebuild packages, drain and disconnect workers,
+pause pools, hold testing and take the rosdistro in again. An admin may
+do everything.
 
 Commands:
   create-worker-token --name <text> --pool <pool>
@@ -29,22 +37,73 @@ Commands:
       are refused from then on.
   list-workers
       Lists the registered workers: id, pool, platform, when each last
-      called, the job it is running, and whether it is draining.
+      called, the job it is running, and whether it is draining,
+      disconnected, or replaced by a later registration of the same
+      worker.
   drain-worker <worker-id>
       Stops a worker cleanly. It finishes the job it is running, takes no
       more, and exits with status 0. A worker that is started
       again registers as a new worker and takes jobs as usual.
+  disconnect-worker <worker-id>
+      Cuts a worker off by force. It is refused at its next call and
+      cannot register again, and the job it was running goes back to the
+      queue at once. Nothing is done to the machine: a build that hangs
+      there keeps running until someone deals with it.
+  reconnect-worker <worker-id>
+      Lets a disconnected worker register again.
+  pause-pool <pool>
+      Gives the workers of a pool no more jobs. Jobs that are running go
+      on, and new jobs wait in the queue.
+  resume-pool <pool>
+      Lets a paused pool go on.
+  list-pools
+      Lists the pools and which are paused, by whom and since when.
   alerts
       Lists the problems the coordinator knows of and whether each has
       been announced, and for each alert webhook how many messages wait.
   test-alert
       Sends a test event to every alert webhook now and says how each
       answered. The exit status is 1 if any did not take it.
+  create-token --name <text> --class <submitter|operator|admin>
+               [--pool <pool>]... [--template <template>]...
+      Issues a token of the admin API and prints it. Give each person or
+      service its own, so that the record says who did what. A
+      submitter's token names the pools and the templates it may start
+      jobs in, each given once or more; * stands for all.
   create-admin-token --name <text>
-      Issues another admin token and prints it. Give each person or
-      service its own, so that the coordinator's log says who did what.
+      The same as create-token --class admin.
+  list-tokens
+      Lists the tokens of the admin API: id, class, whether revoked, name,
+      and for a submitter its pools and templates.
   revoke-admin-token <token-id>
-      Revokes an admin token.
+      Revokes a token of the admin API, of any class.
+  whoami
+      Says which token this is and what its class is, as JSON.
+  calls [--limit <n>]
+      Lists the newest calls that changed something or tried to: when,
+      which token, what, and how it was answered. Default 100.
+  store-template <name> <file>
+      Stores a job template under a name, replacing any earlier one. The
+      file is JSON: os, arch, pools (a list; the first is used when none
+      is asked for), an optional description, parameters (a list, each
+      with a name, an optional description, a type of text, bool, int or
+      choice, choices for a choice, and an optional default), and job, a
+      job description. What is given for the parameters is put in the
+      parameters of the job; nothing else of the job can be changed by
+      whoever starts it.
+  list-templates
+      Lists the templates this token may use, as JSON.
+  show-template <name>
+      Prints one template as JSON.
+  delete-template <name>
+      Deletes a template. Jobs started from it are not touched.
+  start <template> [--pool <pool>] [--param <name>=<value>]... [--wait]
+      Starts a job from a template and prints its id. With --wait,
+      follows the job's log as submit does.
+  rerun <job-id> [--wait]
+      Queues a new job that is the same as an earlier one and prints its
+      id. A job of the reconciler is not run again this way: rebuild
+      the package.
   store-file <name> <file> [--private]
       Stores a file on the coordinator under a name, replacing any earlier
       one. A job reads it by naming it as stored:<name>, and only the
@@ -161,13 +220,18 @@ Commands:
   --admin-url <url>    The coordinator's admin API. Defaults to the
                        CI_ADMIN_URL environment variable, then to
                        http://127.0.0.1:8444.
-  --token-file <file>  A file holding an admin token. Defaults to the
+  --token-file <file>  A file holding a token. Defaults to the
                        CI_ADMIN_TOKEN_FILE environment variable. The
                        coordinator writes the first token to the file
                        admin-token in its data directory.
+  --ca-file <file>     More certificate authorities to trust for an
+                       https:// admin API, in PEM, beside the public ones.
+                       Defaults to the CI_ADMIN_CA_FILE environment
+                       variable.
 ";
 
 struct Admin {
+    connector: Connector,
     base: Url,
     /// The `Authorization` header value.
     authorization: String,
@@ -189,7 +253,7 @@ impl Admin {
                 .header("Content-Type", "application/json")
                 .body(Body::Bytes(body.as_bytes()));
         }
-        let response = Connector::plain_only().send(&url, request).map_err(|e| {
+        let response = self.connector.send(&url, request).map_err(|e| {
             format!(
                 "cannot reach the coordinator's admin API at {}: {e}",
                 self.base.host_header()
@@ -230,7 +294,7 @@ impl Admin {
             .header("Authorization", &self.authorization)
             .header("Content-Type", "application/octet-stream")
             .body(Body::Sized(&mut file, size));
-        let mut response = Connector::plain_only().send(&url, request).map_err(|e| {
+        let mut response = self.connector.send(&url, request).map_err(|e| {
             format!(
                 "cannot reach the coordinator's admin API at {}: {e}",
                 self.base.host_header()
@@ -294,6 +358,45 @@ fn parse_args(args: &[String], flags: &[&str]) -> Result<Parsed, String> {
     Ok((options, positional))
 }
 
+/// For a command that takes nothing.
+fn no_arguments(args: &[String]) -> Result<(), String> {
+    match args.first() {
+        Some(arg) => Err(format!("unexpected argument {arg:?}")),
+        None => Ok(()),
+    }
+}
+
+/// Reads what was given for a parameter of a template as its type.
+fn typed_parameter(name: &str, kind: &str, text: &str) -> Result<Value, String> {
+    match kind {
+        "bool" => match text {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            _ => Err(format!("--param {name}: expected true or false")),
+        },
+        "int" => text
+            .parse::<i64>()
+            .map(Value::Int)
+            .map_err(|_| format!("--param {name}: expected a whole number")),
+        _ => Ok(Value::from(text)),
+    }
+}
+
+/// Prints the id of a job that was just queued, or follows it.
+fn started(admin: &Admin, reply: &Value, follow: bool) -> Result<ExitCode, String> {
+    let id = reply
+        .get("job_id")
+        .and_then(Value::as_i64)
+        .ok_or("the reply has no job id")?;
+    if follow {
+        eprintln!("job {id} queued");
+        wait(admin, id)
+    } else {
+        println!("{id}");
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
 fn option<'a>(options: &'a [(String, String)], name: &str) -> Result<&'a str, String> {
     options
         .iter()
@@ -322,13 +425,18 @@ fn main() -> ExitCode {
     let mut admin_url =
         std::env::var("CI_ADMIN_URL").unwrap_or_else(|_| "http://127.0.0.1:8444".to_string());
     let mut token_file = std::env::var("CI_ADMIN_TOKEN_FILE").ok();
-    while let Some(name @ ("--admin-url" | "--token-file")) = args.first().map(String::as_str) {
+    let mut ca_file = std::env::var("CI_ADMIN_CA_FILE").ok();
+    while let Some(name @ ("--admin-url" | "--token-file" | "--ca-file")) =
+        args.first().map(String::as_str)
+    {
         if args.len() < 2 {
             eprintln!("ci-admin: {name} needs a value");
             return ExitCode::from(64);
         }
         if name == "--admin-url" {
             admin_url = args[1].clone();
+        } else if name == "--ca-file" {
+            ca_file = Some(args[1].clone());
         } else {
             token_file = Some(args[1].clone());
         }
@@ -354,14 +462,14 @@ fn main() -> ExitCode {
     let result = Url::parse(&admin_url)
         .map_err(|e| e.to_string())
         .and_then(|base| {
-            if base.https {
-                return Err(
-                    "the admin API is plain HTTP on a private address; use an http:// URL"
-                        .to_string(),
-                );
-            }
+            let connector = if base.https {
+                Connector::with_public_roots(ca_file.as_deref().map(std::path::Path::new))
+                    .map_err(|e| e.to_string())?
+            } else {
+                Connector::plain_only()
+            };
             let token_file = token_file
-                .ok_or("an admin token is needed: use --token-file or set CI_ADMIN_TOKEN_FILE")?;
+                .ok_or("a token is needed: use --token-file or set CI_ADMIN_TOKEN_FILE")?;
             let token = fs::read_to_string(&token_file)
                 .map_err(|e| format!("cannot read {token_file}: {e}"))?
                 .trim()
@@ -370,6 +478,7 @@ fn main() -> ExitCode {
                 return Err(format!("{token_file} does not hold a token"));
             }
             let admin = Admin {
+                connector,
                 base,
                 authorization: format!("Bearer {token}"),
             };
@@ -498,8 +607,8 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
             }
             let reply = admin.json("GET", "/admin/v1/workers", None)?;
             println!(
-                "{:>6}  {:<16} {:<16} {:<20}  {:>6}  STATE  TOKEN",
-                "WORKER", "POOL", "PLATFORM", "LAST SEEN", "JOB"
+                "{:>6}  {:<16} {:<16} {:<20}  {:>6}  {:<12} TOKEN",
+                "WORKER", "POOL", "PLATFORM", "LAST SEEN", "JOB", "STATE"
             );
             for worker in reply
                 .get("workers")
@@ -507,9 +616,18 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                 .unwrap_or(&[])
             {
                 let text = |key: &str| worker.get(key).and_then(Value::as_str).unwrap_or("?");
-                let draining = worker.get("draining") == Some(&Value::Bool(true));
+                let is = |key: &str| worker.get(key) == Some(&Value::Bool(true));
+                let state = if is("disconnected") {
+                    "disconnected"
+                } else if is("replaced") {
+                    "replaced"
+                } else if is("draining") {
+                    "draining"
+                } else {
+                    "active"
+                };
                 println!(
-                    "{:>6}  {:<16} {:<16} {:<20}  {:>6}  {:<8} {} ({})",
+                    "{:>6}  {:<16} {:<16} {:<20}  {:>6}  {:<12} {} ({})",
                     worker.get("worker_id").and_then(Value::as_i64).unwrap_or(0),
                     text("pool"),
                     format!("{}/{}", text("os"), text("arch")),
@@ -518,10 +636,260 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                         .get("job_id")
                         .and_then(Value::as_i64)
                         .map_or("-".to_string(), |id| id.to_string()),
-                    if draining { "draining" } else { "active" },
+                    state,
                     worker.get("token_id").and_then(Value::as_i64).unwrap_or(0),
                     text("token_name"),
                 );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "create-token" => {
+            let (options, positional) = parse_args(args, &[])?;
+            only_options(&options, &["name", "class", "pool", "template"])?;
+            if !positional.is_empty() {
+                return Err(format!("unexpected argument {:?}", positional[0]));
+            }
+            let all = |name: &str| -> Vec<&str> {
+                options
+                    .iter()
+                    .filter(|(n, _)| n == name)
+                    .map(|(_, v)| v.as_str())
+                    .collect()
+            };
+            let mut body = vec![
+                ("name", Value::from(option(&options, "name")?)),
+                ("class", Value::from(option(&options, "class")?)),
+            ];
+            if !all("pool").is_empty() {
+                body.push(("pools", Value::strings(all("pool"))));
+            }
+            if !all("template").is_empty() {
+                body.push(("templates", Value::strings(all("template"))));
+            }
+            let reply = admin.json("POST", "/admin/v1/admin-tokens", Some(&Value::object(body)))?;
+            eprintln!(
+                "token id {}",
+                reply.get("token_id").and_then(Value::as_i64).unwrap_or(0)
+            );
+            println!(
+                "{}",
+                reply
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .ok_or("the reply has no token")?
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        "list-tokens" => {
+            no_arguments(args)?;
+            let reply = admin.json("GET", "/admin/v1/admin-tokens", None)?;
+            println!("{:>6}  {:<10} {:<8} NAME", "TOKEN", "CLASS", "STATE");
+            for token in reply.get("tokens").and_then(Value::as_array).unwrap_or(&[]) {
+                let text = |key: &str| token.get(key).and_then(Value::as_str).unwrap_or("?");
+                let list = |key: &str| {
+                    token
+                        .get(key)
+                        .and_then(Value::as_array)
+                        .unwrap_or(&[])
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let revoked = token.get("revoked") == Some(&Value::Bool(true));
+                let limits = if text("class") == "submitter" {
+                    format!(
+                        "  (pools: {}; templates: {})",
+                        list("pools"),
+                        list("templates")
+                    )
+                } else {
+                    String::new()
+                };
+                println!(
+                    "{:>6}  {:<10} {:<8} {}{limits}",
+                    token.get("token_id").and_then(Value::as_i64).unwrap_or(0),
+                    text("class"),
+                    if revoked { "revoked" } else { "active" },
+                    text("name"),
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "whoami" | "list-templates" => {
+            no_arguments(args)?;
+            let path = if command == "whoami" {
+                "/admin/v1/whoami"
+            } else {
+                "/admin/v1/templates"
+            };
+            print!("{}", admin.json("GET", path, None)?.to_json_pretty());
+            Ok(ExitCode::SUCCESS)
+        }
+        "calls" => {
+            let (options, positional) = parse_args(args, &[])?;
+            only_options(&options, &["limit"])?;
+            if !positional.is_empty() {
+                return Err(format!("unexpected argument {:?}", positional[0]));
+            }
+            let limit = match option(&options, "limit") {
+                Ok(text) => text
+                    .parse::<u32>()
+                    .map_err(|_| "--limit must be a number".to_string())?,
+                Err(_) => 100,
+            };
+            let reply = admin.json("GET", &format!("/admin/v1/calls?limit={limit}"), None)?;
+            for call in reply.get("calls").and_then(Value::as_array).unwrap_or(&[]) {
+                let text = |key: &str| call.get(key).and_then(Value::as_str).unwrap_or("?");
+                println!(
+                    "{}  {:>3}  {:<6} {}  by {} {} ({})",
+                    text("at"),
+                    call.get("status").and_then(Value::as_i64).unwrap_or(0),
+                    text("method"),
+                    text("path"),
+                    text("class"),
+                    call.get("token_id").and_then(Value::as_i64).unwrap_or(0),
+                    text("token_name"),
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "store-template" => {
+            let (options, positional) = parse_args(args, &[])?;
+            only_options(&options, &[])?;
+            let [name, path] = positional.as_slice() else {
+                return Err("store-template takes a name and a file".to_string());
+            };
+            let text = fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+            let document = ci_json::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+            admin.json(
+                "PUT",
+                &format!("/admin/v1/templates/{}", ci_http::percent_encode(name)),
+                Some(&document),
+            )?;
+            eprintln!("template {name} stored");
+            Ok(ExitCode::SUCCESS)
+        }
+        "show-template" | "delete-template" => {
+            let (options, positional) = parse_args(args, &[])?;
+            only_options(&options, &[])?;
+            let [name] = positional.as_slice() else {
+                return Err(format!("{command} takes the name of a template"));
+            };
+            let path = format!("/admin/v1/templates/{}", ci_http::percent_encode(name));
+            if command == "show-template" {
+                print!("{}", admin.json("GET", &path, None)?.to_json_pretty());
+            } else {
+                admin.json("DELETE", &path, None)?;
+                eprintln!("template {name} deleted");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "start" => {
+            let (options, positional) = parse_args(args, &["wait"])?;
+            only_options(&options, &["pool", "param", "wait"])?;
+            let [name] = positional.as_slice() else {
+                return Err("start takes the name of a template".to_string());
+            };
+            let path = format!("/admin/v1/templates/{}", ci_http::percent_encode(name));
+            // The template says of what type each parameter is.
+            let template = admin.json("GET", &path, None)?;
+            let listed = template
+                .get("parameters")
+                .and_then(Value::as_array)
+                .unwrap_or(&[]);
+            let mut parameters = Vec::new();
+            for (_, pair) in options.iter().filter(|(n, _)| n == "param") {
+                let (key, text) = pair
+                    .split_once('=')
+                    .ok_or_else(|| format!("--param {pair}: expected name=value"))?;
+                let kind = listed
+                    .iter()
+                    .find(|p| p.get("name").and_then(Value::as_str) == Some(key))
+                    .and_then(|p| p.get("type"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("template {name} has no parameter {key}"))?;
+                parameters.push((key, typed_parameter(key, kind, text)?));
+            }
+            let mut body = vec![("parameters", Value::object(parameters))];
+            if let Ok(pool) = option(&options, "pool") {
+                body.push(("pool", Value::from(pool)));
+            }
+            let reply = admin.json("POST", &format!("{path}/jobs"), Some(&Value::object(body)))?;
+            started(admin, &reply, options.iter().any(|(n, _)| n == "wait"))
+        }
+        "rerun" => {
+            let (options, positional) = parse_args(args, &["wait"])?;
+            only_options(&options, &["wait"])?;
+            let reply = admin.json(
+                "POST",
+                &format!("/admin/v1/jobs/{}/rerun", job_id(&positional)?),
+                None,
+            )?;
+            started(admin, &reply, options.iter().any(|(n, _)| n == "wait"))
+        }
+        "disconnect-worker" | "reconnect-worker" => {
+            let (options, positional) = parse_args(args, &[])?;
+            only_options(&options, &[])?;
+            let id = positional
+                .first()
+                .and_then(|text| text.parse::<i64>().ok())
+                .filter(|id| *id > 0)
+                .ok_or("a worker id is required")?;
+            if command == "disconnect-worker" {
+                let reply =
+                    admin.json("POST", &format!("/admin/v1/workers/{id}/disconnect"), None)?;
+                match reply.get("job_id").and_then(Value::as_i64) {
+                    Some(job) => {
+                        eprintln!("worker {id} is disconnected; job {job} goes back to the queue")
+                    }
+                    None => eprintln!("worker {id} is disconnected"),
+                }
+            } else {
+                admin.json("POST", &format!("/admin/v1/workers/{id}/reconnect"), None)?;
+                eprintln!("worker {id} may register again");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "pause-pool" | "resume-pool" => {
+            let (options, positional) = parse_args(args, &[])?;
+            only_options(&options, &[])?;
+            let [pool] = positional.as_slice() else {
+                return Err(format!("{command} takes the name of a pool"));
+            };
+            let action = if command == "pause-pool" {
+                "pause"
+            } else {
+                "resume"
+            };
+            admin.json(
+                "POST",
+                &format!("/admin/v1/pools/{}/{action}", ci_http::percent_encode(pool)),
+                None,
+            )?;
+            if command == "pause-pool" {
+                eprintln!("pool {pool} is paused");
+            } else {
+                eprintln!("pool {pool} goes on");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "list-pools" => {
+            no_arguments(args)?;
+            let reply = admin.json("GET", "/admin/v1/pools", None)?;
+            println!("{:<16} STATE", "POOL");
+            for pool in reply.get("pools").and_then(Value::as_array).unwrap_or(&[]) {
+                let text = |key: &str| pool.get(key).and_then(Value::as_str).unwrap_or("?");
+                if pool.get("paused") == Some(&Value::Bool(true)) {
+                    println!(
+                        "{:<16} paused since {} by {}",
+                        text("pool"),
+                        text("paused_at"),
+                        text("paused_by")
+                    );
+                } else {
+                    println!("{:<16} active", text("pool"));
+                }
             }
             Ok(ExitCode::SUCCESS)
         }

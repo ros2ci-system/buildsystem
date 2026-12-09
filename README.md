@@ -68,13 +68,15 @@ To run all of this in containers, see [deploy/README.md](deploy/README.md).
 Without `--tls-cert` and `--tls-key` the worker API is plain HTTP, which is
 only for running everything on one machine.
 
-Every call to the admin API needs an admin token, and the coordinator's log
-names the token behind each action. `ci-admin create-admin-token` issues more,
-so each person or service can have its own, and `ci-admin revoke-admin-token`
-takes one away. The admin API also listens on its own address, `127.0.0.1` by
-default; keep it private as a second line of defence. If every admin token is
-lost or revoked, revoke them all in the database and restart the coordinator:
-it writes a new first token when no usable one exists.
+Every call to the admin API needs a token, and the class of the token
+decides what it may do; see [Control](#control). `ci-admin create-token`
+issues more, so each person or service can have its own, and
+`ci-admin revoke-admin-token` takes one away. The admin API listens on its
+own address, `127.0.0.1` by default. To reach it from other machines, give
+it `--admin-listen` and a certificate with `--admin-tls-cert` and
+`--admin-tls-key`. If every admin token is lost or revoked, revoke them all
+in the database and restart the coordinator: it writes a new first token
+when no usable one exists.
 
 How it behaves:
 
@@ -97,7 +99,7 @@ How it behaves:
   it finishes the job it is running, is given no more, and exits
   with status 0. `ci-admin list-workers` shows the worker ids. A worker that
   is started again registers as a new worker and takes jobs as usual; to keep
-  a machine out for good, revoke its token.
+  a machine out, disconnect it (see [Control](#control)) or revoke its token.
 
 A worker can also run a single job with no coordinator:
 
@@ -647,6 +649,138 @@ health: none could be measured. At 200 workers the histories are 58,000
 writes to the store a day, each of about 70 kB once a day of samples is
 kept. What that costs at a hosted store has not been checked.
 
+### Control
+
+The admin API is made to face the internet: the site's forms and `ci-admin`
+call the same API, and a call without a valid token is answered 401 before
+anything else is looked at.
+
+- **Three classes of token.** The first token is an admin's.
+
+  | Class | May |
+  |---|---|
+  | Submitter | Start jobs from the templates and in the pools its token names; see, cancel and run again the jobs it started; ask which token it is |
+  | Operator | Also read everything but the tokens; cancel and run again any job; rebuild a package; drain, disconnect and reconnect workers; pause and resume pools; hold and release testing; take the rosdistro in again; send a test alert |
+  | Admin | Everything: also issue and revoke tokens, store templates and files, submit a job description as it stands, set up the reconciler and the repositories, promote main |
+
+  A call that is not in a class's list is answered 403 and changes
+  nothing. A call that is new to the code needs an admin until it is
+  listed for another class.
+- **Templates.** A template is a job description with a name, the platform
+  it runs on, the pools it may run in, and a list of parameters, each
+  text, true or false, a whole number, or one of a list of choices, with
+  an optional default. `ci-admin store-template <name> <file>` stores one
+  and `ci-admin start <template> --param name=value` starts a job from
+  it. What is given for the parameters is put in the job's `parameters`,
+  which the job reads as `params.json`. Nothing else of the job can be
+  changed by whoever starts it: not the image, the command, the inputs
+  or the platform. A parameter the template does not list is refused. A
+  template whose job could not be queued is refused when it is stored.
+
+  ```json
+  {
+    "description": "CI on Linux",
+    "os": "linux", "arch": "amd64",
+    "pools": ["ci"],
+    "parameters": [
+      {"name": "branch", "description": "The branch to test"},
+      {"name": "build_type", "type": "choice",
+       "choices": ["Debug", "Release"], "default": "Release"},
+      {"name": "coverage", "type": "bool", "default": false}
+    ],
+    "job": {"image": "...", "command": ["..."]}
+  }
+  ```
+- **Who asked.** A job records the token that started it, the template it
+  came from and the job it runs again. That is what makes a job a
+  submitter's own.
+- **Run again.** `ci-admin rerun <job-id>` queues a new job that is the
+  same as an earlier one. A job of the reconciler is not run again this
+  way, because nothing would take what the copy built: rebuild the
+  package. A submitter can run its job again only while its token still
+  names the template and the pool, and the template still exists.
+- **Disconnect.** `ci-admin disconnect-worker <worker-id>` cuts one worker
+  off without touching the others under its token. Its next call is
+  refused, it cannot register again under its name, and the job it was
+  running goes back to the queue at once, as an infrastructure failure
+  with the usual delay before the retry. A worker program that is still
+  alive stops the job's container at its next report and exits; the same
+  now happens when its token is revoked. Nothing else is done to the
+  machine: if the worker program itself hangs, the build keeps running
+  until someone deals with it. The worker stays in the list as
+  disconnected, which is not a problem and raises no alert, until
+  `ci-admin reconnect-worker` lets it register again.
+- **Pause.** `ci-admin pause-pool <pool>` gives the workers of a pool no
+  more jobs. Jobs that are running go on to their end and new jobs wait
+  in the queue. `ci-admin resume-pool` lets it go on. A pause outlives a
+  restart. A paused pool is not listed as a problem.
+- **Who did what.** Every call that is not a plain read is recorded with
+  the token, its class, the call and the status it was answered with,
+  refused calls among them. `ci-admin calls` lists them.
+- **TLS.** `--admin-tls-cert` and `--admin-tls-key` put the admin API on
+  TLS. `ci-admin` takes an `https://` address and trusts the public
+  certificate authorities, and those in `--ca-file` beside them. Without
+  a certificate the coordinator warns when the admin API listens on an
+  address other machines can reach.
+- **Limits on each address.** An address is an IPv4 address or the first
+  64 bits of an IPv6 address.
+  - After 10 calls from one address were answered 401
+    (`--admin-refused-per-minute`), its connections are closed unanswered,
+    before any handshake, until a minute after the first of them. This
+    holds for every caller at that address, the right token or not.
+  - One address may have 8 connections open at once
+    (`--admin-connections-per-source`).
+  - A client has 10 seconds in all for the handshake and the head of its
+    request, so a client that sends nothing cannot hold a thread.
+  - A token that is not 64 hexadecimal digits is refused without asking
+    the database.
+  - Each minute in which connections were closed this way, the
+    coordinator's log says how many.
+- **Not done:**
+  - The site has no forms yet, and the API does not yet allow calls from
+    the site's origin; both are the next milestone.
+  - Behind a proxy every call comes from the proxy's address, so the
+    limits would treat all callers as one. The coordinator does not read
+    a forwarded address.
+  - The limits answer a flood from few addresses. A flood from very many
+    is for a firewall or a CDN in front.
+  - The worker API has none of these limits.
+  - The record of calls is never trimmed.
+  - A token does not expire.
+
+Tested on 2026-12-09. The scale test's full build of 10,000 jobs was run
+with 200 stand-in workers that report health, the publisher on and the
+admin API on TLS, while a program on the same machine called the admin
+API as fast as it could with tokens of the right shape that the
+coordinator does not know:
+
+| | Full build | Coordinator's processor time | The flood |
+|---|---|---|---|
+| Left alone | 468 s | 110 s | None |
+| Flooded from one address | 537 s | 149 s | 3.7 million calls, 6,900 a second: 97 answered 401, the rest closed unanswered |
+| Flooded from 2,000 addresses | 542 s | 184 s | 3.0 million calls, 5,600 a second: 180,000 answered 401 (333 a second, each a handshake and a question to the database), the rest closed unanswered |
+| The same flood aimed at a stand-in that only closes connections | 564 s | 124 s | 3.5 million calls |
+
+The build was slower with the flood aimed elsewhere than with it aimed at
+the coordinator, so the 15% is what the flooding program cost this
+machine of 4 cores, not what the calls cost the coordinator. The
+coordinator itself spent 39 s and 74 s more processor time over nine
+minutes: at most 14% of one core. `ci-admin` from another address worked
+throughout. The flood came from this machine only, over the loopback
+interface.
+
+With a real worker running a job in a container, `disconnect-worker`
+put the job back in the queue, the worker stopped the container and
+exited, and no problem was raised.
+
+The coordinator was 314 to 342 MB at its largest in these runs, against
+216 MB before. The admin API now has 16 threads where it had 4, and the
+allocator keeps memory for each thread: the test asks for the state of
+all 10,000 builds every five seconds, a reply of 2.5 MB, and each thread
+that has answered it keeps about 9 MB. Measured apart: 155 MB after 64
+such calls, 42 MB with the allocator held to one pool
+(`MALLOC_ARENA_MAX=1`).
+
 ## Testing
 
 The tests are defined by `ci/Dockerfile.test` and run the same way anywhere
@@ -818,6 +952,8 @@ compared with each other.
 | OpenTelemetry Collector 0.115.1 as the metrics backend | Tested |
 | Alerts to a webhook over plain HTTP and over HTTPS | Tested, with a receiver written for the test |
 | Alerts to any real service | Not tested |
+| The admin API over TLS, with `ci-admin` | Tested, with a certificate made for the tests |
+| The admin API reached from the internet | Not tested: only from this machine |
 | Health sampling on Linux | Tested |
 | Health sampling on Windows, through PowerShell | Not run on Windows; only the reading of its output is tested |
 

@@ -1224,7 +1224,8 @@ fn a_restart_loses_nothing() {
 
 #[test]
 fn the_admin_api_needs_an_admin_token() {
-    let Some(mut c) = Coordinator::start(&[]) else {
+    // This test makes more refused calls than one address is allowed.
+    let Some(mut c) = Coordinator::start(&["--admin-refused-per-minute", "1000"]) else {
         return;
     };
     let session = c.register("release", "linux", "amd64");
@@ -4177,4 +4178,733 @@ fn the_history_of_each_machine_is_kept_and_published() {
         month.get("rows").unwrap().to_json(),
         format!("[[{hour},[0.5,1,1.5],null,[500,500,500],[200,300,400]]]")
     );
+}
+
+/// Creates a token of the admin API and returns it with its number.
+fn create_token(
+    c: &Coordinator,
+    name: &str,
+    class: &str,
+    lists: &[(&str, &[&str])],
+) -> (i64, String) {
+    let mut body = vec![("name", Value::from(name)), ("class", Value::from(class))];
+    for (member, items) in lists {
+        body.push((*member, Value::strings(items.iter())));
+    }
+    let (status, reply) = c.admin("POST", "/admin/v1/admin-tokens", Some(Value::object(body)));
+    assert_eq!(status, 201, "{reply:?}");
+    (
+        reply.get("token_id").unwrap().as_i64().unwrap(),
+        str_of(&reply, "token").to_string(),
+    )
+}
+
+/// A template whose job is the one the other tests submit.
+fn template(pools: &[&str]) -> Value {
+    Value::object([
+        ("description", Value::from("A test job")),
+        ("os", Value::from("linux")),
+        ("arch", Value::from("amd64")),
+        ("pools", Value::strings(pools.iter())),
+        (
+            "parameters",
+            Value::Array(vec![
+                Value::object([("name", Value::from("branch"))]),
+                Value::object([
+                    ("name", Value::from("build_type")),
+                    ("type", Value::from("choice")),
+                    ("choices", Value::strings(["Debug", "Release"])),
+                    ("default", Value::from("Release")),
+                ]),
+            ]),
+        ),
+        ("job", description()),
+    ])
+}
+
+/// Calls the admin API with a token of its own.
+fn as_token(
+    c: &Coordinator,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    c.json(&c.admin_url, method, path, Some(token), body)
+}
+
+#[test]
+fn each_class_is_refused_everything_outside_its_list() {
+    let Some(c) = Coordinator::start(&[]) else {
+        return;
+    };
+    let (status, reply) = c.admin("PUT", "/admin/v1/templates/ci", Some(template(&["ci"])));
+    assert_eq!(status, 200, "{reply:?}");
+    let (_, submitter) = create_token(
+        &c,
+        "a submitter",
+        "submitter",
+        &[("pools", &["ci"]), ("templates", &["ci"])],
+    );
+    let (_, operator) = create_token(&c, "an operator", "operator", &[]);
+    let own = {
+        let body = Value::object([(
+            "parameters",
+            Value::object([("branch", Value::from("main"))]),
+        )]);
+        let (status, reply) = as_token(
+            &c,
+            &submitter,
+            "POST",
+            "/admin/v1/templates/ci/jobs",
+            Some(body),
+        );
+        assert_eq!(status, 201, "{reply:?}");
+        reply.get("job_id").unwrap().as_i64().unwrap()
+    };
+    let job = |rest: &str| format!("/admin/v1/jobs/{own}{rest}");
+
+    // Every call there is, with the least class that may make it.
+    let calls: Vec<(&str, String, &str)> = vec![
+        ("GET", "/admin/v1/whoami".into(), "submitter"),
+        ("GET", "/admin/v1/templates".into(), "submitter"),
+        ("GET", "/admin/v1/templates/ci".into(), "submitter"),
+        ("GET", job(""), "submitter"),
+        ("GET", job("/log"), "submitter"),
+        ("GET", job("/artifacts/none"), "submitter"),
+        ("POST", job("/rerun"), "submitter"),
+        ("POST", job("/cancel"), "submitter"),
+        ("GET", "/admin/v1/workers".into(), "operator"),
+        ("GET", "/admin/v1/pools".into(), "operator"),
+        ("GET", "/admin/v1/alerts".into(), "operator"),
+        ("GET", "/admin/v1/calls".into(), "operator"),
+        ("GET", "/admin/v1/files".into(), "operator"),
+        ("GET", "/admin/v1/reconciler".into(), "operator"),
+        ("GET", "/admin/v1/archive/rolling".into(), "operator"),
+        ("GET", "/admin/v1/repositories/none".into(), "operator"),
+        (
+            "GET",
+            "/admin/v1/repositories/none/stages/testing".into(),
+            "operator",
+        ),
+        ("GET", "/admin/v1/promotions/stages/main".into(), "operator"),
+        ("GET", "/admin/v1/promotions/1".into(), "operator"),
+        ("POST", "/admin/v1/workers/999/drain".into(), "operator"),
+        (
+            "POST",
+            "/admin/v1/workers/999/disconnect".into(),
+            "operator",
+        ),
+        ("POST", "/admin/v1/workers/999/reconnect".into(), "operator"),
+        ("POST", "/admin/v1/pools/ci/pause".into(), "operator"),
+        ("POST", "/admin/v1/pools/ci/resume".into(), "operator"),
+        ("POST", "/admin/v1/reconciler/rebuild".into(), "operator"),
+        ("POST", "/admin/v1/reconciler/intake".into(), "operator"),
+        (
+            "POST",
+            "/admin/v1/reconciler/targets/none/hold".into(),
+            "operator",
+        ),
+        ("POST", "/admin/v1/alerts/test".into(), "operator"),
+        ("GET", "/admin/v1/admin-tokens".into(), "admin"),
+        ("POST", "/admin/v1/admin-tokens".into(), "admin"),
+        ("POST", "/admin/v1/admin-tokens/999/revoke".into(), "admin"),
+        ("POST", "/admin/v1/worker-tokens".into(), "admin"),
+        ("POST", "/admin/v1/worker-tokens/999/revoke".into(), "admin"),
+        ("PUT", "/admin/v1/templates/other".into(), "admin"),
+        ("DELETE", "/admin/v1/templates/other".into(), "admin"),
+        ("PUT", "/admin/v1/files/some-file".into(), "admin"),
+        ("DELETE", "/admin/v1/files/some-file".into(), "admin"),
+        ("POST", "/admin/v1/jobs".into(), "admin"),
+        ("PUT", "/admin/v1/reconciler".into(), "admin"),
+        ("POST", "/admin/v1/archive".into(), "admin"),
+        ("POST", "/admin/v1/repositories".into(), "admin"),
+        (
+            "POST",
+            "/admin/v1/repositories/none/revisions".into(),
+            "admin",
+        ),
+        (
+            "POST",
+            "/admin/v1/repositories/none/publish".into(),
+            "admin",
+        ),
+        ("POST", "/admin/v1/promotions".into(), "admin"),
+        ("POST", "/admin/v1/no/such/call".into(), "admin"),
+    ];
+    let rank = |class: &str| {
+        ["submitter", "operator", "admin"]
+            .iter()
+            .position(|c| *c == class)
+            .unwrap()
+    };
+    let empty = || Some(Value::object::<&str>([]));
+    for (method, path, need) in &calls {
+        for (class, token) in [("submitter", &submitter), ("operator", &operator)] {
+            let body = if *method == "GET" { None } else { empty() };
+            let text = body.map(|b| b.to_json());
+            let (status, bytes) = c.call(
+                &c.admin_url,
+                method,
+                path,
+                Some(token),
+                text.as_deref().map(str::as_bytes),
+            );
+            // A log or an artifact is not JSON.
+            let reply = ci_json::parse_bytes(&bytes).unwrap_or(Value::Null);
+            if rank(class) < rank(need) {
+                assert_eq!(status, 403, "{method} {path} as {class}: {reply:?}");
+                assert_eq!(
+                    str_of(&reply, "error"),
+                    format!(
+                        "this call needs {} token; this is {} token",
+                        if *need == "admin" {
+                            "an admin"
+                        } else {
+                            "an operator"
+                        },
+                        if class == "submitter" {
+                            "a submitter"
+                        } else {
+                            "an operator"
+                        },
+                    )
+                );
+            } else {
+                // Whatever else it is answered with, it is let through.
+                assert!(
+                    status != 403 && status != 401,
+                    "{method} {path} as {class}: {status} {reply:?}"
+                );
+            }
+        }
+    }
+
+    // What was refused changed nothing.
+    let (_, tokens) = c.admin("GET", "/admin/v1/admin-tokens", None);
+    assert_eq!(tokens.get("tokens").unwrap().as_array().unwrap().len(), 3);
+    let (_, workers) = c.admin("GET", "/admin/v1/workers", None);
+    assert!(workers
+        .get("workers")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(c.admin("GET", "/admin/v1/templates/other", None).0, 404);
+
+    // Who did what is kept, the refused calls among it.
+    let (status, reply) = as_token(&c, &operator, "GET", "/admin/v1/calls?limit=1000", None);
+    assert_eq!(status, 200);
+    let kept = reply.get("calls").unwrap().as_array().unwrap();
+    let found = |method: &str, path: &str, name: &str, status: i64| {
+        kept.iter().any(|call| {
+            str_of(call, "method") == method
+                && str_of(call, "path") == path
+                && str_of(call, "token_name") == name
+                && call.get("status").unwrap().as_i64() == Some(status)
+        })
+    };
+    assert!(found("POST", "/admin/v1/worker-tokens", "a submitter", 403));
+    assert!(found("POST", "/admin/v1/promotions", "an operator", 403));
+    assert!(found(
+        "POST",
+        "/admin/v1/pools/ci/pause",
+        "an operator",
+        200
+    ));
+    assert!(found(
+        "POST",
+        "/admin/v1/templates/ci/jobs",
+        "a submitter",
+        201
+    ));
+    assert!(
+        kept.iter().all(|call| str_of(call, "method") != "GET"),
+        "a plain read was kept"
+    );
+
+    // A token says what it is.
+    let (_, me) = as_token(&c, &submitter, "GET", "/admin/v1/whoami", None);
+    assert_eq!(str_of(&me, "class"), "submitter");
+    assert_eq!(me.get("pools").unwrap().to_json(), r#"["ci"]"#);
+    assert_eq!(me.get("templates").unwrap().to_json(), r#"["ci"]"#);
+
+    // A token is made with a class that exists, and only a submitter's
+    // names pools and templates.
+    let make = |body: Value| c.admin("POST", "/admin/v1/admin-tokens", Some(body)).0;
+    let named = |class: &str| vec![("name", Value::from("x")), ("class", Value::from(class))];
+    assert_eq!(make(Value::object(named("root"))), 400);
+    assert_eq!(make(Value::object(named("submitter"))), 400);
+    let mut limited = named("operator");
+    limited.push(("pools", Value::strings(["ci"])));
+    assert_eq!(make(Value::object(limited)), 400);
+}
+
+#[test]
+fn a_submitter_starts_jobs_from_its_templates_and_touches_only_its_own() {
+    let Some(c) = Coordinator::start(&[]) else {
+        return;
+    };
+    for name in ["ci", "nightly"] {
+        let (status, reply) = c.admin(
+            "PUT",
+            &format!("/admin/v1/templates/{name}"),
+            Some(template(&["ci", "big"])),
+        );
+        assert_eq!(status, 200, "{reply:?}");
+    }
+    let lists: &[(&str, &[&str])] = &[("pools", &["ci"]), ("templates", &["ci"])];
+    let (one_id, one) = create_token(&c, "submitter one", "submitter", lists);
+    let (_, two) = create_token(&c, "submitter two", "submitter", lists);
+    let (_, operator) = create_token(&c, "an operator", "operator", &[]);
+    let start = |token: &str, template: &str, body: Value| {
+        as_token(
+            &c,
+            token,
+            "POST",
+            &format!("/admin/v1/templates/{template}/jobs"),
+            Some(body),
+        )
+    };
+    let with = |pool: Option<&str>, parameters: &[(&str, Value)]| {
+        let mut body = vec![("parameters", Value::object(parameters.iter().cloned()))];
+        if let Some(pool) = pool {
+            body.push(("pool", Value::from(pool)));
+        }
+        Value::object(body)
+    };
+    let branch = |name: &str| [("branch", Value::from(name))];
+
+    // It sees its own template only, and not the job behind it.
+    let (_, listed) = as_token(&c, &one, "GET", "/admin/v1/templates", None);
+    let listed = listed.get("templates").unwrap().as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(str_of(&listed[0], "name"), "ci");
+    assert!(listed[0].get("job").is_none());
+    let (status, shown) = as_token(&c, &one, "GET", "/admin/v1/templates/ci", None);
+    assert_eq!(status, 200);
+    assert!(shown.get("job").is_none());
+    assert_eq!(
+        as_token(&c, &one, "GET", "/admin/v1/templates/nightly", None).0,
+        403
+    );
+    let (_, shown) = as_token(&c, &operator, "GET", "/admin/v1/templates/ci", None);
+    assert!(shown.get("job").is_some());
+
+    // What it may not start.
+    let (status, reply) = start(&one, "nightly", with(None, &branch("main")));
+    assert_eq!(
+        (status, str_of(&reply, "error")),
+        (403, "this token may not use this template")
+    );
+    let (status, reply) = start(&one, "ci", with(Some("big"), &branch("main")));
+    assert_eq!(
+        (status, str_of(&reply, "error")),
+        (403, "this token may not start jobs in pool big")
+    );
+    let (status, reply) = start(&one, "ci", with(Some("release"), &branch("main")));
+    assert_eq!(
+        (status, str_of(&reply, "error")),
+        (400, "this template runs in: ci, big")
+    );
+    let (status, reply) = start(&one, "ci", with(None, &[]));
+    assert_eq!(
+        (status, str_of(&reply, "error")),
+        (400, "parameter \"branch\" is required")
+    );
+    let (status, reply) = start(
+        &one,
+        "ci",
+        with(
+            None,
+            &[
+                ("branch", Value::from("main")),
+                ("image", Value::from("evil")),
+            ],
+        ),
+    );
+    assert_eq!(
+        (status, str_of(&reply, "error")),
+        (400, "this template has no parameter \"image\"")
+    );
+    assert_eq!(start(&one, "none", with(None, &branch("main"))).0, 403);
+    assert_eq!(start(&operator, "none", with(None, &branch("main"))).0, 404);
+
+    // What it may: the job runs in the first pool of the template, with
+    // what was given and the defaults as its parameters.
+    let (status, reply) = start(&one, "ci", with(None, &branch("feature/x")));
+    assert_eq!(status, 201, "{reply:?}");
+    let job_id = reply.get("job_id").unwrap().as_i64().unwrap();
+    let (status, state) = as_token(&c, &one, "GET", &format!("/admin/v1/jobs/{job_id}"), None);
+    assert_eq!(status, 200);
+    assert_eq!(str_of(&state, "pool"), "ci");
+    assert_eq!(str_of(&state, "template"), "ci");
+    assert_eq!(state.get("submitted_by").unwrap().as_i64(), Some(one_id));
+    assert_eq!(str_of(&state, "submitted_by_name"), "submitter one");
+    let session = c.register("ci", "linux", "amd64");
+    let (_, claimed) = c.worker("/worker/v1/claim", &session, Value::object::<&str>([]));
+    let claimed = claimed.get("job").unwrap();
+    assert_eq!(claimed.get("job_id").unwrap().as_i64(), Some(job_id));
+    assert_eq!(
+        claimed
+            .get("description")
+            .unwrap()
+            .get("parameters")
+            .unwrap()
+            .to_json(),
+        r#"{"branch":"feature/x","build_type":"Release"}"#
+    );
+
+    // Another submitter may not look at it, cancel it or run it again.
+    let path = |rest: &str| format!("/admin/v1/jobs/{job_id}{rest}");
+    for (method, rest) in [
+        ("GET", ""),
+        ("GET", "/log"),
+        ("POST", "/cancel"),
+        ("POST", "/rerun"),
+    ] {
+        let (status, reply) = as_token(&c, &two, method, &path(rest), None);
+        assert_eq!(status, 403, "{method} {rest}: {reply:?}");
+        assert_eq!(
+            str_of(&reply, "error"),
+            "this job was not started with this token"
+        );
+    }
+    assert_eq!(
+        as_token(&c, &two, "GET", "/admin/v1/jobs/99999", None).0,
+        404
+    );
+    assert!(!c
+        .status(job_id)
+        .get("cancel_requested")
+        .unwrap()
+        .as_bool()
+        .unwrap());
+
+    // Its own it may run again and cancel; the new job is its own too.
+    let (status, reply) = as_token(&c, &one, "POST", &path("/rerun"), None);
+    assert_eq!(status, 201, "{reply:?}");
+    let again = reply.get("job_id").unwrap().as_i64().unwrap();
+    let state = c.status(again);
+    assert_eq!(state.get("rerun_of").unwrap().as_i64(), Some(job_id));
+    assert_eq!(state.get("submitted_by").unwrap().as_i64(), Some(one_id));
+    assert_eq!(str_of(&state, "template"), "ci");
+    assert_eq!(str_of(&state, "pool"), "ci");
+    let (status, state) = as_token(&c, &one, "POST", &path("/cancel"), None);
+    assert_eq!(status, 200);
+    assert_eq!(state.get("cancel_requested").unwrap().as_bool(), Some(true));
+
+    // An operator may do both to any job. The copy is then the
+    // operator's, so the submitter may not touch it.
+    let (status, reply) = as_token(
+        &c,
+        &operator,
+        "POST",
+        &format!("/admin/v1/jobs/{again}/rerun"),
+        None,
+    );
+    assert_eq!(status, 201, "{reply:?}");
+    let third = reply.get("job_id").unwrap().as_i64().unwrap();
+    assert_eq!(
+        as_token(
+            &c,
+            &one,
+            "POST",
+            &format!("/admin/v1/jobs/{third}/cancel"),
+            None
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        as_token(
+            &c,
+            &operator,
+            "POST",
+            &format!("/admin/v1/jobs/{again}/cancel"),
+            None
+        )
+        .0,
+        200
+    );
+
+    // Once the template is gone, the submitter cannot run its job again.
+    assert_eq!(c.admin("DELETE", "/admin/v1/templates/ci", None).0, 200);
+    let (status, reply) = as_token(&c, &one, "POST", &path("/rerun"), None);
+    assert_eq!(
+        (status, str_of(&reply, "error")),
+        (403, "this token may no longer use this template")
+    );
+
+    // A job of the reconciler is not run again this way.
+    let config = ci_postgres::Config::parse(&c.database_url).unwrap();
+    let mut connection = ci_postgres::Connection::connect(&config).unwrap();
+    connection
+        .execute(
+            "UPDATE jobs SET by_reconciler = true WHERE id = $1",
+            &[third.into()],
+        )
+        .unwrap();
+    let (status, reply) = c.admin("POST", &format!("/admin/v1/jobs/{third}/rerun"), None);
+    assert_eq!(status, 409, "{reply:?}");
+
+    // A template that could not be queued is refused when it is stored.
+    let mut bad = template(&["ci"]);
+    if let Value::Object(members) = &mut bad {
+        members.retain(|(name, _)| name != "job");
+        members.push((
+            "job".to_string(),
+            Value::object([("command", Value::strings(["run"]))]),
+        ));
+    }
+    let (status, reply) = c.admin("PUT", "/admin/v1/templates/bad", Some(bad));
+    assert_eq!(status, 400, "{reply:?}");
+    assert!(
+        str_of(&reply, "error").starts_with("job description:"),
+        "{reply:?}"
+    );
+}
+
+#[test]
+fn a_disconnected_workers_job_is_run_again_by_another_worker() {
+    let Some(c) = Coordinator::start(&["--lease-seconds", "600", "--retry-backoff-seconds", "1"])
+    else {
+        return;
+    };
+    let (status, reply) = c.admin(
+        "POST",
+        "/admin/v1/worker-tokens",
+        Some(Value::object([
+            ("name", Value::from("builder")),
+            ("pool", Value::from("release")),
+        ])),
+    );
+    assert_eq!(status, 201, "{reply:?}");
+    let enrolment = str_of(&reply, "token").to_string();
+    let register = |identity: &str| {
+        c.worker(
+            "/worker/v1/register",
+            &enrolment,
+            Value::object([
+                ("protocol_version", Value::Int(1)),
+                ("os", Value::from("linux")),
+                ("arch", Value::from("amd64")),
+                ("identity", Value::from(identity)),
+            ]),
+        )
+    };
+    let registered = |identity: &str| {
+        let (status, reply) = register(identity);
+        assert_eq!(status, 200, "{reply:?}");
+        (
+            reply.get("worker_id").unwrap().as_i64().unwrap(),
+            str_of(&reply, "session_token").to_string(),
+        )
+    };
+    let (hung_id, hung) = registered("hung");
+    let (_, healthy) = registered("healthy");
+    let (_, operator) = create_token(&c, "an operator", "operator", &[]);
+
+    let job_id = c.submit("release", "linux", "amd64");
+    let first = c.claim(&hung).unwrap();
+    assert_eq!(first, (job_id, 1));
+    assert_eq!(c.report(&hung, first, 0, b"attempt one\n").0, "continue");
+
+    // An operator cuts the worker off. Its lease had ten minutes to run;
+    // the job goes back to the queue all the same.
+    let started = Instant::now();
+    let (status, reply) = as_token(
+        &c,
+        &operator,
+        "POST",
+        &format!("/admin/v1/workers/{hung_id}/disconnect"),
+        None,
+    );
+    assert_eq!(status, 200, "{reply:?}");
+    assert_eq!(reply.get("job_id").unwrap().as_i64(), Some(job_id));
+    let second = c.claim_eventually(&healthy);
+    assert_eq!(second, (job_id, 2), "the same job, as a new attempt");
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "the job waited {:?}",
+        started.elapsed()
+    );
+
+    // The worker that was cut off is refused everything, and cannot
+    // register again under its name.
+    let empty = || Value::object::<&str>([]);
+    assert_eq!(c.worker("/worker/v1/claim", &hung, empty()).0, 401);
+    let report = Value::object([
+        ("job_id", Value::Int(job_id)),
+        ("attempt", Value::Int(1)),
+        ("log_offset", Value::Int(12)),
+        ("log_base64", Value::from(base64_encode(b"late\n"))),
+    ]);
+    assert_eq!(c.worker("/worker/v1/report", &hung, report).0, 401);
+    let (status, reply) = register("hung");
+    assert_eq!(status, 403, "{reply:?}");
+    assert_eq!(
+        str_of(&reply, "error"),
+        "this worker was disconnected; an operator must reconnect it"
+    );
+    // Another worker under the same token is not held back.
+    assert_eq!(register("another").0, 200);
+
+    // It is listed as disconnected.
+    let (_, listed) = c.admin("GET", "/admin/v1/workers", None);
+    let listed = listed.get("workers").unwrap().as_array().unwrap();
+    let cut_off: Vec<i64> = listed
+        .iter()
+        .filter(|w| w.get("disconnected").unwrap().as_bool() == Some(true))
+        .map(|w| w.get("worker_id").unwrap().as_i64().unwrap())
+        .collect();
+    assert_eq!(cut_off, [hung_id]);
+
+    // The other worker finishes the job.
+    assert_eq!(c.finish(&healthy, second, "success", vec![]).0, 200);
+    assert_eq!(
+        str_of(&c.wait_for_state(job_id, "finished"), "outcome"),
+        "success"
+    );
+
+    // Reconnected, it registers again and takes jobs.
+    let path = format!("/admin/v1/workers/{hung_id}/reconnect");
+    assert_eq!(as_token(&c, &operator, "POST", &path, None).0, 200);
+    assert_eq!(as_token(&c, &operator, "POST", &path, None).0, 404);
+    let (_, back) = registered("hung");
+    let next = c.submit("release", "linux", "amd64");
+    assert_eq!(c.claim(&back), Some((next, 1)));
+}
+
+#[test]
+fn a_paused_pool_gives_out_no_jobs() {
+    let Some(c) = Coordinator::start(&[]) else {
+        return;
+    };
+    let paused = c.register("release", "linux", "amd64");
+    let other = c.register("ci", "linux", "amd64");
+    let (_, operator) = create_token(&c, "an operator", "operator", &[]);
+    let running = c.submit("release", "linux", "amd64");
+    let waiting = c.submit("release", "linux", "amd64");
+    let elsewhere = c.submit("ci", "linux", "amd64");
+    let first = c.claim(&paused).unwrap();
+    assert_eq!(first, (running, 1));
+
+    let pause = |action: &str| {
+        as_token(
+            &c,
+            &operator,
+            "POST",
+            &format!("/admin/v1/pools/release/{action}"),
+            None,
+        )
+    };
+    assert_eq!(pause("pause").0, 200);
+    assert_eq!(pause("pause").0, 200, "pausing twice is not an error");
+    // The pool gives out nothing; the job that runs goes on to its end.
+    assert_eq!(c.claim(&paused), None);
+    assert_eq!(c.report(&paused, first, 0, b"still going\n").0, "continue");
+    assert_eq!(c.finish(&paused, first, "success", vec![]).0, 200);
+    assert_eq!(c.claim(&paused), None);
+    assert_eq!(str_of(&c.status(waiting), "state"), "queued");
+    // Another pool is not touched.
+    assert_eq!(c.claim(&other), Some((elsewhere, 1)));
+
+    let (_, listed) = as_token(&c, &operator, "GET", "/admin/v1/pools", None);
+    let listed = listed.get("pools").unwrap().as_array().unwrap();
+    let state: Vec<(&str, bool)> = listed
+        .iter()
+        .map(|p| {
+            (
+                str_of(p, "pool"),
+                p.get("paused").unwrap().as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(state, [("ci", false), ("release", true)]);
+    assert_eq!(str_of(&listed[1], "paused_by"), "an operator");
+
+    // A pause outlives a restart.
+    let mut c = c;
+    c.restart();
+    assert_eq!(c.claim(&paused), None);
+
+    let (_, operator) = create_token(&c, "another operator", "operator", &[]);
+    let path = "/admin/v1/pools/release/resume";
+    assert_eq!(as_token(&c, &operator, "POST", path, None).0, 200);
+    assert_eq!(c.claim(&paused), Some((waiting, 1)));
+}
+
+#[test]
+fn the_admin_api_closes_on_an_address_that_was_refused_too_often() {
+    let Some(c) = Coordinator::start(&["--admin-refused-per-minute", "3"]) else {
+        return;
+    };
+    let good = c.admin_token();
+    let session = c.register("release", "linux", "amd64");
+    let try_call = |token: Option<&str>| -> Option<u16> {
+        let url = Url::parse(&format!("{}/admin/v1/whoami", c.admin_url)).unwrap();
+        let host = url.host_header();
+        let authorization = token.map(|t| format!("Bearer {t}"));
+        let mut request = Request::new("GET", &url.target, &host);
+        if let Some(value) = &authorization {
+            request = request.header("Authorization", value);
+        }
+        Connector::plain_only()
+            .send(&url, request)
+            .ok()
+            .map(|response| response.status)
+    };
+    // Good calls, and calls a class is refused, never count.
+    for _ in 0..10 {
+        assert_eq!(try_call(Some(&good)), Some(200));
+    }
+    // No token, a made-up one, and one of the right shape that is unknown.
+    let unknown = "0123456789abcdef".repeat(4);
+    for token in [None, Some("not-a-token"), Some(unknown.as_str())] {
+        assert_eq!(try_call(token), Some(401));
+        // The count is kept after the reply is sent.
+        thread::sleep(Duration::from_millis(100));
+    }
+    // From now on the address is not heard at all, even with the right
+    // token: the connection is closed before anything is read.
+    assert_eq!(try_call(Some(&good)), None);
+    assert_eq!(try_call(None), None);
+    // The worker API is not affected.
+    assert_eq!(c.claim(&session), None);
+}
+
+#[test]
+fn the_admin_api_speaks_tls_when_given_a_certificate() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../net/tests/fixtures");
+    let cert = fixtures.join("server.pem");
+    let key = fixtures.join("server.key");
+    let Some(c) = Coordinator::start(&[
+        "--admin-tls-cert",
+        cert.to_str().unwrap(),
+        "--admin-tls-key",
+        key.to_str().unwrap(),
+    ]) else {
+        return;
+    };
+    let token = c.admin_token();
+    let authorization = format!("Bearer {token}");
+    let call = |connector: &Connector, scheme: &str| -> Option<u16> {
+        let url = Url::parse(&format!(
+            "{scheme}://localhost:{}/admin/v1/whoami",
+            c.admin_port
+        ))
+        .unwrap();
+        let host = url.host_header();
+        let request =
+            Request::new("GET", &url.target, &host).header("Authorization", &authorization);
+        connector.send(&url, request).ok().map(|r| r.status)
+    };
+    let trusting = Connector::with_ca_file(&fixtures.join("ca.pem")).unwrap();
+    assert_eq!(call(&trusting, "https"), Some(200));
+    // Not to a client that does not know the authority, and not in the
+    // clear.
+    let other = Connector::with_ca_file(&fixtures.join("other-ca.pem")).unwrap();
+    assert_eq!(call(&other, "https"), None);
+    assert_ne!(call(&Connector::plain_only(), "http"), Some(200));
 }

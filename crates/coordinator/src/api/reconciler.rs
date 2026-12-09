@@ -564,8 +564,17 @@ impl Coordinator {
     }
 
     fn submit_internal(&self, place: &Place, description: &Value) -> Result<i64, String> {
-        self.submit_description(&place.pool, &place.os, &place.arch, description)
-            .map_err(|Reject(_, message)| message)
+        self.submit_description(
+            &place.pool,
+            &place.os,
+            &place.arch,
+            description,
+            &crate::db::JobOrigin {
+                by_reconciler: true,
+                ..crate::db::JobOrigin::default()
+            },
+        )
+        .map_err(|Reject(_, message)| message)
     }
 
     /// A job's `results.json`, if it left one.
