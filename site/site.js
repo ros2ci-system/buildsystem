@@ -552,7 +552,7 @@ async function workers() {
         el('th', { scope: 'col', class: 'n', text: 'Load' }), el('th', { scope: 'col', class: 'n', text: 'Memory available' }),
         'Disks', 'Last call', 'Problems'], rows)
         : el('p', { class: 'note', text: 'No worker has called in the last hour.' }),
-      el('p', { class: 'note', text: `A worker is shown as silent when it has not called for ${silentAfter} seconds, and is dropped from the list after an hour. A worker that starts again takes the place of its earlier entry. Load is the load average over a minute beside the number of processors, or the share of the processors in use where the system has no load average. The name of a worker leads to the history of its machine.` })),
+      el('p', { class: 'note', text: `A worker is shown as silent when it has not called for ${silentAfter} seconds, and stays in the list, as a problem, until it calls again, is drained, or its token is revoked. A worker that starts again takes the place of its earlier entry. Load is the load average over a minute beside the number of processors, or the share of the processors in use where the system has no load average. The name of a worker leads to the history of its machine.` })),
   ];
 }
 
@@ -804,7 +804,7 @@ async function worker() {
         problems.length ? el('ul', { class: 'problems' }, problems.map((text) => el('li', { text })))
           : el('p', { class: 'note', text: 'Nothing is wrong with this worker, as far as it is measured.' }))));
   } else {
-    parts.push(el('p', { class: 'note', text: 'This worker is not in the list of workers: it has not called for an hour, or it was stopped. What follows is the last history published for it.' }));
+    parts.push(el('p', { class: 'note', text: 'This worker is not in the list of workers: it was stopped, or its token was revoked. What follows is the last history published for it.' }));
   }
   parts.push(el('div', { class: 'head' }, el('h2', { text: month ? 'The last 30 days' : 'The last day' }),
     el('div', { class: 'right' }, rangeButtons(workerView))));

@@ -28,8 +28,9 @@ use ci_net::{Connector, Url};
 use super::Coordinator;
 use crate::db::{Waiting, WorkerStatus};
 
-/// A worker that has not called for this long is not shown at all.
-const WORKER_FORGOTTEN: i64 = 3600;
+/// A worker that never named itself and has not called for this long is
+/// not shown at all: it could never be seen to come back.
+const NAMELESS_FORGOTTEN: i64 = 3600;
 
 /// What a worker said about its machine is not shown once it is this
 /// old, in seconds.
@@ -265,7 +266,8 @@ fn duration_text(seconds: i64) -> String {
     match seconds {
         s if s < 120 => format!("{s} seconds"),
         s if s < 7200 => format!("{} minutes", s / 60),
-        s => format!("{} hours", s / 3600),
+        s if s < 172_800 => format!("{} hours", s / 3600),
+        s => format!("{} days", s / 86400),
     }
 }
 
@@ -742,6 +744,18 @@ fn otlp_request(unix_seconds: u64, current: &Value, workers: &[ShownWorker<'_>])
     metrics.into_request()
 }
 
+/// Whether a worker is left out of what the site shows: it has
+/// registered again since, or it was told to stop and did. A silent
+/// worker stays, as a problem, until it comes back, is drained, or its
+/// token is revoked; only one that never named itself goes after an
+/// hour. A worker with a job is always shown.
+fn left_out(worker: &WorkerStatus, silent: bool) -> bool {
+    worker.job_id.is_none()
+        && (worker.replaced
+            || (worker.draining && silent)
+            || (worker.identity.is_empty() && worker.silent_seconds >= NAMELESS_FORGOTTEN))
+}
+
 impl Coordinator {
     /// How long a worker may go without calling before it is silent:
     /// three of the calls it should have made.
@@ -763,19 +777,14 @@ impl Coordinator {
         }
     }
 
-    /// The workers the site shows, with what is wrong with each. A
-    /// worker is left out when it has registered again since, when it
-    /// was told to stop and did, or when it has been silent for an hour.
+    /// The workers the site shows, with what is wrong with each; see
+    /// [`left_out`] for those it does not show.
     pub(super) fn shown_workers<'a>(&self, workers: &'a [WorkerStatus]) -> Vec<ShownWorker<'a>> {
         let silent_after = self.worker_silent_seconds();
         let mut shown = Vec::new();
         for worker in workers {
             let silent = worker.silent_seconds >= silent_after;
-            if worker.job_id.is_none()
-                && (worker.replaced
-                    || worker.silent_seconds >= WORKER_FORGOTTEN
-                    || (worker.draining && silent))
-            {
+            if left_out(worker, silent) {
                 continue;
             }
             let state = if silent {
@@ -1353,6 +1362,42 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_worker_stays_until_it_is_drained() {
+        let worker = |identity: &str, silent_seconds: i64| WorkerStatus {
+            id: 1,
+            token_id: 1,
+            token_name: "builder".to_string(),
+            pool: "release".to_string(),
+            os: "linux".to_string(),
+            arch: "amd64".to_string(),
+            registered_at: String::new(),
+            last_seen_at: String::new(),
+            draining: false,
+            job_id: None,
+            silent_seconds,
+            replaced: false,
+            health: None,
+            health_seconds: None,
+            identity: identity.to_string(),
+        };
+        // Silent for a month: still shown.
+        assert!(!left_out(&worker("one", 30 * 86400), true));
+        // Drained, or started again since: gone.
+        let mut drained = worker("one", 30 * 86400);
+        drained.draining = true;
+        assert!(left_out(&drained, true));
+        let mut replaced = worker("one", 5);
+        replaced.replaced = true;
+        assert!(left_out(&replaced, false));
+        // Never with a job in hand.
+        drained.job_id = Some(7);
+        assert!(!left_out(&drained, true));
+        // One that never named itself goes after an hour.
+        assert!(!left_out(&worker("", 3599), true));
+        assert!(left_out(&worker("", 3600), true));
+    }
+
+    #[test]
     fn sizes_and_times_in_words() {
         assert_eq!(bytes_text(0), "0 bytes");
         assert_eq!(bytes_text(999), "999 bytes");
@@ -1362,6 +1407,8 @@ mod tests {
         assert_eq!(duration_text(45), "45 seconds");
         assert_eq!(duration_text(600), "10 minutes");
         assert_eq!(duration_text(3 * 3600), "3 hours");
+        assert_eq!(duration_text(47 * 3600), "47 hours");
+        assert_eq!(duration_text(9 * 86400 + 5), "9 days");
     }
 
     #[test]

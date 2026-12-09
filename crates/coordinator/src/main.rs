@@ -101,6 +101,10 @@ option, so that the password does not show in the process list.
   --machine-history-seconds <n>
                              How often the history of each worker's
                              machine is published. Default 300.
+  --ca-file <file>           More certificate authorities to trust, in PEM,
+                             beside the public ones, when the coordinator
+                             calls an https:// address: a forge, the
+                             store, a metrics backend or a webhook.
   --lease-seconds <n>        How long a job stays claimed without a Report.
                              Default 60.
   --report-interval-seconds <n>
@@ -134,6 +138,7 @@ struct Options {
     site_dir: Option<PathBuf>,
     health_interval: u64,
     otlp_url: Option<String>,
+    ca_file: Option<PathBuf>,
     alert_urls: Vec<String>,
     /// after, clear after, remind, alive
     alert_numbers: [i64; 4],
@@ -158,6 +163,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut site_dir = None;
     let mut health_interval = 60;
     let mut otlp_url = None;
+    let mut ca_file = None;
     let mut alert_urls = Vec::new();
     let mut alert_numbers = [60i64, 60, 86400, 0];
     let mut site_url = None;
@@ -207,6 +213,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--site-dir" => site_dir = Some(PathBuf::from(value()?)),
             "--health-interval-seconds" => health_interval = number(value()?)? as u64,
             "--otlp-url" => otlp_url = Some(value()?),
+            "--ca-file" => ca_file = Some(PathBuf::from(value()?)),
             "--lease-seconds" => numbers[0] = number(value()?)?,
             "--report-interval-seconds" => numbers[1] = number(value()?)?,
             "--claim-interval-seconds" => numbers[2] = number(value()?)?,
@@ -241,6 +248,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         site_dir,
         health_interval,
         otlp_url,
+        ca_file,
         alert_urls,
         alert_numbers,
         site_url,
@@ -295,7 +303,8 @@ fn run(args: &[String]) -> Result<(), String> {
         None => None,
     };
 
-    let forges = ci_net::Connector::with_public_roots(None).map_err(|e| e.to_string())?;
+    let forges = ci_net::Connector::with_public_roots(options.ca_file.as_deref())
+        .map_err(|e| e.to_string())?;
     let publisher = match &options.publish_url {
         Some(url) => {
             let variable = |name: &str| {

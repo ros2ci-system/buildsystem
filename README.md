@@ -497,6 +497,14 @@ PostgreSQL are doing, and what is wrong.
   list at once, and the job that registration was running goes back to the
   queue at once. A worker that was drained and has stopped is not listed
   as silent.
+- **A worker that stays silent** stays in the list, as a problem with a
+  reminder each day, until it calls again. To take a machine out of
+  service for good, drain it (`ci-admin drain-worker`) or revoke its
+  token: it then leaves the list and its problem is cleared.
+- **Private certificate authorities.** `--ca-file <file>` names more
+  certificate authorities for the coordinator to trust, beside the public
+  ones, when it calls an `https://` address: the store, a metrics backend
+  or a webhook.
 - **Export.** With `--otlp-url http://collector:4318` the coordinator also
   posts every sample, and what each worker last said, to
   `<url>/v1/metrics` as OTLP over HTTP in JSON. This is for a metrics
@@ -593,9 +601,7 @@ history of each worker's machine and 30 days of history of everything.
   30 days. The System page and the worker pages have a choice between the
   last day and the last 30 days.
 - **Not done:** mail, chat or pager messages sent directly; alerts about
-  single jobs or packages; a silent worker is dropped from the list after
-  an hour, and its problem is then announced as cleared although the
-  worker has not come back; the histories of machines that are gone are
+  single jobs or packages; the histories of machines that are gone are
   never removed from the store.
 
 Tested on 2026-12-08 on one machine with default settings, a real worker
@@ -610,6 +616,16 @@ and a receiver that checked the signature of every message:
 | The webhook answered 503 while the disk filled | Tries at 0, 10, 30 and 70 s; listed as a problem on the System page after the third |
 | The coordinator was restarted while the message waited, then the webhook came back | The message once, 30 s after the webhook was back |
 | The store could not be reached from the start | `appeared` after 360 s: five minutes without a step published, and the delay |
+
+Tested again on 2026-12-09 with a receiver that spoke HTTPS under a
+certificate authority made for the test, given with `--ca-file`:
+
+| What happened | What the webhook got |
+|---|---|
+| The receiver was stopped for 11.5 minutes; in that time a worker was killed and started again, and the coordinator was restarted | Tries at 0, 10, 30, 70, 150 and 310 s that failed; `appeared` and then `cleared`, each once, 26 s after the receiver was back |
+| A killed worker's last call was set three hours back | Nothing: the worker stayed listed as silent and its problem stayed open |
+| That worker was drained | `cleared` after 58 s, and the worker left the list |
+| The coordinator was started without `--ca-file` | Nothing; `ci-admin test-alert` says the certificate's issuer is not known |
 
 The scale test's full build of 10,000 jobs was run twice with 200
 stand-in workers and the publisher on. In one run the workers said
@@ -800,8 +816,8 @@ compared with each other.
 | Garage 2.1.0 as the store that is published to | Tested |
 | The site in Firefox, from that store | Looked at by hand; no automatic tests |
 | OpenTelemetry Collector 0.115.1 as the metrics backend | Tested |
-| Alerts to a webhook over plain HTTP | Tested, with a receiver written for the test |
-| Alerts to a webhook over HTTPS, and to any real service | Not tested |
+| Alerts to a webhook over plain HTTP and over HTTPS | Tested, with a receiver written for the test |
+| Alerts to any real service | Not tested |
 | Health sampling on Linux | Tested |
 | Health sampling on Windows, through PowerShell | Not run on Windows; only the reading of its output is tested |
 
