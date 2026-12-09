@@ -34,6 +34,7 @@ pub mod health;
 pub mod publish;
 mod reconciler;
 mod repositories;
+pub mod stored;
 
 /// Largest JSON request body accepted. A Report carries a chunk of log,
 /// so this also bounds how much log one Report can deliver.
@@ -61,6 +62,11 @@ pub struct Settings {
     pub site_origin: Option<String>,
     /// The address of the admin API as the site's visitors reach it.
     pub api_url: Option<String>,
+    /// The stages of every repository that go to the store.
+    pub stored_stages: Vec<crate::repo::Stage>,
+    /// How long the store keeps a package file after its stage stopped
+    /// listing it.
+    pub superseded_kept_seconds: i64,
 }
 
 pub struct Coordinator {

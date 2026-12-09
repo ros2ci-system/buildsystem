@@ -4,10 +4,12 @@
 //! Writes objects to storage that speaks the S3 API.
 //!
 //! Only what the coordinator needs to publish outward is here: put an
-//! object, read one back, delete one. Requests are signed with AWS
+//! object from memory or from a file, copy one inside the store, read
+//! one back, delete one. Requests are signed with AWS
 //! Signature Version 4 and name the bucket in the path, which every
 //! S3-compatible store accepts. Nothing here is specific to one provider.
 
+use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ci_crypto::{hex_encode, hmac_sha256, sha256};
@@ -189,6 +191,82 @@ impl Client {
             200..=299 => Ok(()),
             _ => Err(format!(
                 "storing {key}: the store answered {status}: {text}"
+            )),
+        }
+    }
+
+    /// Stores an object read from `body`, which is `size` bytes whose
+    /// SHA-256 is `sha256`, in hexadecimal. The store checks the hash,
+    /// so a file that is not what it was said to be is refused.
+    pub fn put_from(
+        &self,
+        key: &str,
+        content_type: &str,
+        cache_control: &str,
+        body: &mut dyn Read,
+        size: u64,
+        sha256: &str,
+    ) -> Result<(), String> {
+        let path = self.path(key)?;
+        let now = Utc::now();
+        let host = self.endpoint.host_header();
+        let time = now.time_stamp();
+        let authorization = self.authorization("PUT", &path, &[], &host, sha256, &now);
+        let mut request = Request::new("PUT", &path, &host)
+            .header("x-amz-date", &time)
+            .header("x-amz-content-sha256", sha256)
+            .header("Authorization", &authorization)
+            .header("content-type", content_type);
+        if !cache_control.is_empty() {
+            request = request.header("cache-control", cache_control);
+        }
+        let mut response = self
+            .connector
+            .send(&self.endpoint, request.body(Body::Sized(body, size)))
+            .map_err(|e| format!("storing {key}: {e}"))?;
+        let text = response.body_text(2048).unwrap_or_default();
+        match response.status {
+            200..=299 => Ok(()),
+            status => Err(format!(
+                "storing {key}: the store answered {status}: {text}"
+            )),
+        }
+    }
+
+    /// Makes `to` a copy of the object `from`, inside the store, with
+    /// what `from` tells readers about itself.
+    pub fn copy(&self, from: &str, to: &str) -> Result<(), String> {
+        let path = self.path(to)?;
+        let source = self.path(from)?;
+        let now = Utc::now();
+        let payload_hash = hex_encode(&sha256(b""));
+        let host = self.endpoint.host_header();
+        let time = now.time_stamp();
+        let authorization = self.authorization(
+            "PUT",
+            &path,
+            &[("x-amz-copy-source", &source)],
+            &host,
+            &payload_hash,
+            &now,
+        );
+        let request = Request::new("PUT", &path, &host)
+            .header("x-amz-date", &time)
+            .header("x-amz-content-sha256", &payload_hash)
+            .header("x-amz-copy-source", &source)
+            .header("Authorization", &authorization)
+            .body(Body::Bytes(b""));
+        let mut response = self
+            .connector
+            .send(&self.endpoint, request)
+            .map_err(|e| format!("copying {from} to {to}: {e}"))?;
+        let text = response.body_text(2048).unwrap_or_default();
+        // A copy that failed part of the way is answered with 200 and an
+        // error in the body.
+        match response.status {
+            200..=299 if !text.contains("<Error>") => Ok(()),
+            status => Err(format!(
+                "copying {from} to {to}: the store answered {status}: {text}"
             )),
         }
     }

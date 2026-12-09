@@ -444,6 +444,49 @@ function targetRows(distribution, controls) {
   });
 }
 
+// How a client is set up to read the repository of each target from
+// where the site is. The stage is the one the visitor last chose.
+const reading = { stage: null };
+function readingPanel(distribution, redraw) {
+  const targets = distribution.targets.filter((target) => target.read_as);
+  if (!targets.length) return null;
+  const stages = targets[0].read_as.stages;
+  // What users install first, then testing; building is for builds.
+  const stage = stages.includes(reading.stage) ? reading.stage
+    : ['main', 'testing', 'building'].find((name) => stages.includes(name));
+  const seen = new Set();
+  const blocks = [];
+  for (const target of targets) {
+    if (seen.has(target.repository)) continue;
+    seen.add(target.repository);
+    const address = new URL(`repos/${target.repository}/${stage}`, document.baseURI).href;
+    const name = target.repository;
+    const text = target.read_as.format === 'apt'
+      ? `sudo curl -fsSL -o /usr/share/keyrings/${name}.asc ${address}/key.asc\n`
+        + `echo "deb [signed-by=/usr/share/keyrings/${name}.asc] ${address} ${target.read_as.suite} main" \\\n`
+        + `    | sudo tee /etc/apt/sources.list.d/${name}.list\nsudo apt-get update`
+      : `sudo tee /etc/yum.repos.d/${name}.repo <<EOF\n[${name}]\nname=${name}\nbaseurl=${address}/\\$basearch\n`
+        + `repo_gpgcheck=1\ngpgcheck=0\ngpgkey=${address}/key.asc\nEOF`;
+    blocks.push(el('div', { class: 'stack' },
+      el('p', { class: 'note-plain' }, el('span', { class: 'mono', text: name }),
+        ` (${target.read_as.format === 'apt' ? 'apt' : 'dnf'})`),
+      el('pre', { class: 'console short', text })));
+  }
+  return el('details', { class: 'panel', open: reading.open ? '' : null,
+    on: { toggle: (event) => { reading.open = event.target.open; } } },
+  el('summary', { text: 'Read these repositories with apt or dnf' }),
+  el('div', { class: 'filters' }, el('span', { class: 'label', text: 'Stage' }),
+    stages.map((name) => el('button', {
+      type: 'button', class: 'round', 'aria-pressed': String(name === stage), text: name,
+      on: { click: () => { reading.stage = name; reading.open = true; redraw(); } },
+    }))),
+  el('p', { class: 'note', text: stage === 'main' ? 'Main is what users install.'
+    : stage === 'testing' ? 'Testing lists the last consistent set of builds that passed the health gate.'
+      : 'Building lists every build as soon as it is published. It is for package builds; sets of packages in it need not fit together.' }),
+  blocks,
+  el('p', { class: 'note', text: 'The index of each repository is signed; the packages are not signed one by one. dnf is set up accordingly.' }));
+}
+
 const TARGET_HEADINGS = ['Target',
   ...['Up to date', 'Building', 'Queued', 'Failed', 'Blocked'].map((text) => el('th', { scope: 'col', class: 'n', text })),
   'Testing stage'];
@@ -579,6 +622,7 @@ async function distribution() {
     ...controlParts(),
     el('section', { class: 'panel' }, el('h2', { text: 'Targets' }),
       table(control.api ? [...TARGET_HEADINGS, 'Control'] : TARGET_HEADINGS, targetRows(d, control.api))),
+    readingPanel(d, redraw),
   ];
   if (picked) {
     const stage = (value, before) => (value === 1 ? before : value);

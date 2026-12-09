@@ -1703,10 +1703,26 @@ impl Coordinator {
                 entries.resize(index, Value::Null);
                 entries.push(Value::Array(entry));
             }
+            // How a client reads the target's repository where the site
+            // is: its format and the stages that go to the store.
+            let stored: Vec<&str> = Stage::ALL
+                .into_iter()
+                .filter(|stage| self.is_stored(*stage))
+                .map(Stage::as_str)
+                .collect();
+            let read_as = match self.db.repository(&target.repository).map_err(err)? {
+                Some(repository) if !stored.is_empty() => Value::object([
+                    ("format", Value::from(repository.format.as_str())),
+                    ("suite", Value::from(repository.suite.as_str())),
+                    ("stages", Value::strings(stored)),
+                ]),
+                _ => Value::Null,
+            };
             let about = || {
                 vec![
                     ("name", Value::from(target.name.as_str())),
                     ("repository", Value::from(target.repository.as_str())),
+                    ("read_as", read_as.clone()),
                     ("os", Value::from(target.place.os.as_str())),
                     ("arch", Value::from(target.place.arch.as_str())),
                     ("packages", Value::Int(rows.len() as i64)),

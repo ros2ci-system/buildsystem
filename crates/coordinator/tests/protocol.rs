@@ -2908,6 +2908,9 @@ struct Store {
     objects: Arc<Mutex<BTreeMap<String, Stored>>>,
     /// While set, every request is refused.
     failing: Arc<AtomicBool>,
+    /// Every change in the order it was made: the method, or COPY, and
+    /// the object.
+    changes: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 #[derive(Clone)]
@@ -2930,6 +2933,8 @@ impl Store {
         let objects: Arc<Mutex<BTreeMap<String, Stored>>> = Arc::default();
         let failing = Arc::new(AtomicBool::new(false));
         let (kept, refuse) = (Arc::clone(&objects), Arc::clone(&failing));
+        let changes: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let made = Arc::clone(&changes);
         thread::spawn(move || {
             ci_http::server::serve(listener, 8, Ok, move |request| {
                 if refuse.load(Ordering::SeqCst) {
@@ -2949,6 +2954,12 @@ impl Store {
                 let header = |name: &str| request.header(name).unwrap_or("").to_string();
                 let (content_type, cache_control) =
                     (header("content-type"), header("cache-control"));
+                if request.method == "DELETE" && signed {
+                    kept.lock().unwrap().remove(&key);
+                    made.lock().unwrap().push(("DELETE".to_string(), key));
+                    return Response::empty(204);
+                }
+                let source = header("x-amz-copy-source");
                 let Ok(Some(body)) = request.body_bytes(64 << 20) else {
                     return Response::text(400, "no body");
                 };
@@ -2956,6 +2967,16 @@ impl Store {
                     return Response::text(403, "not a signed put of this body");
                 }
                 let mut kept = kept.lock().unwrap();
+                if !source.is_empty() {
+                    let from = source.strip_prefix("/bucket/site/").unwrap_or("");
+                    let Some(copy) = kept.get(from).cloned() else {
+                        return Response::text(404, "nothing to copy");
+                    };
+                    kept.insert(key.clone(), Stored { puts: 1, ..copy });
+                    made.lock().unwrap().push(("COPY".to_string(), key));
+                    return Response::text(200, "<CopyObjectResult/>");
+                }
+                made.lock().unwrap().push(("PUT".to_string(), key.clone()));
                 let puts = kept.get(&key).map_or(0, |stored| stored.puts) + 1;
                 kept.insert(
                     key,
@@ -2973,6 +2994,7 @@ impl Store {
             url,
             objects,
             failing,
+            changes,
         }
     }
 
@@ -3021,6 +3043,257 @@ impl Store {
 }
 
 const PUBLISH_OFTEN: [&str; 2] = ["--publish-interval-seconds", "1"];
+
+/// Runs a job that builds one Debian package of `my_tool` and publishes
+/// it into `test-apt` under the next rebuild counter. Returns the
+/// status of the publish, and where the package goes in a stage.
+fn publish_my_tool(c: &Coordinator, session: &str, package: &[u8]) -> (u16, String) {
+    let (status, reply) = c.admin(
+        "POST",
+        "/admin/v1/repositories/test-apt/revisions",
+        Some(Value::object([
+            ("package", Value::from("my_tool")),
+            ("version", Value::from("1.2.3")),
+        ])),
+    );
+    assert_eq!(status, 200, "{reply:?}");
+    let revision = reply.get("revision").unwrap().as_i64().unwrap();
+    let metadata = Value::object([
+        ("version", Value::Int(1)),
+        ("format", Value::from("deb")),
+        (
+            "packages",
+            Value::Array(vec![Value::object([
+                ("file", Value::from("packages/my-tool.deb")),
+                ("kind", Value::from("binary")),
+                (
+                    "fields",
+                    Value::Array(vec![
+                        Value::strings(["Package", "ros-rolling-my-tool"]),
+                        Value::strings([
+                            "Version".to_string(),
+                            format!("1.2.3-{revision}resolute"),
+                        ]),
+                        Value::strings(["Architecture", "amd64"]),
+                    ]),
+                ),
+            ])]),
+        ),
+    ])
+    .to_json();
+    let job_id = c.submit("release", "linux", "amd64");
+    let job = c.claim(session).unwrap();
+    let mut listed = Vec::new();
+    for (path, data) in [
+        ("packages/my-tool.deb", package),
+        ("repo-metadata.json", metadata.as_bytes()),
+    ] {
+        let target = format!("/worker/v1/jobs/{job_id}/attempts/1/artifacts/{path}");
+        assert_eq!(
+            c.call(&c.worker_url, "PUT", &target, Some(session), Some(data))
+                .0,
+            200
+        );
+        listed.push(Value::object([
+            ("path", Value::from(path)),
+            ("size", Value::Int(data.len() as i64)),
+            ("sha256", Value::from(hex_encode(&sha256(data)))),
+        ]));
+    }
+    assert_eq!(c.finish(session, job, "success", listed).0, 200);
+    let (status, _) = c.admin(
+        "POST",
+        "/admin/v1/repositories/test-apt/publish",
+        Some(Value::object([
+            ("job_id", Value::Int(job_id)),
+            ("package", Value::from("my_tool")),
+            ("version", Value::from("1.2.3")),
+            ("revision", Value::Int(revision)),
+            ("names", Value::strings(["ros-rolling-my-tool"])),
+        ])),
+    );
+    (
+        status,
+        format!("pool/amd64/my_tool/1.2.3-{revision}resolute/my-tool.deb"),
+    )
+}
+
+#[test]
+fn a_stage_goes_to_the_store_whole_and_its_top_last() {
+    let key_path =
+        std::env::temp_dir().join(format!("ros2ci-test-store-key-{}", std::process::id()));
+    let key =
+        ci_openpgp::SigningKey::generate("Test <test@example.invalid>", 1_795_000_000).unwrap();
+    fs::write(&key_path, key.to_file_text()).unwrap();
+    let store = Store::start();
+    let Some(mut c) = Coordinator::start(&[
+        "--signing-key",
+        key_path.to_str().unwrap(),
+        "--publish-url",
+        &store.url,
+        "--publish-stages",
+        "building,testing",
+        "--superseded-kept-seconds",
+        "0",
+        PUBLISH_OFTEN[0],
+        PUBLISH_OFTEN[1],
+    ]) else {
+        return;
+    };
+    let repository = Value::object([
+        ("name", Value::from("test-apt")),
+        ("format", Value::from("apt")),
+        ("suite", Value::from("resolute")),
+        ("version_suffix", Value::from("resolute")),
+        ("architectures", Value::strings(["amd64"])),
+        ("source_arch", Value::from("amd64")),
+    ]);
+    assert_eq!(
+        c.admin("POST", "/admin/v1/repositories", Some(repository))
+            .0,
+        201
+    );
+    // The stages that were asked for are in the store, empty and
+    // signed; main was not asked for.
+    let top = |stage: &str| format!("repos/test-apt/{stage}/dists/resolute/InRelease");
+    for stage in ["building", "testing"] {
+        let release = store.stored(&top(stage)).expect(stage);
+        assert_eq!(release.cache_control, "no-cache");
+        assert_eq!(
+            store
+                .body(&format!("repos/test-apt/{stage}/key.asc"))
+                .unwrap(),
+            key.public_key_armored().into_bytes()
+        );
+    }
+    assert!(store
+        .keys()
+        .iter()
+        .all(|k| !k.starts_with("repos/test-apt/main/")));
+
+    // A build: its package is stored before any part of the index, and
+    // the signed top after everything it names.
+    let session = c.register("release", "linux", "amd64");
+    let before = store.changes.lock().unwrap().len();
+    let (status, first) = publish_my_tool(&c, &session, b"the first build");
+    assert_eq!(status, 200);
+    let made: Vec<(String, String)> = store.changes.lock().unwrap()[before..]
+        .iter()
+        .filter(|(_, key)| key.starts_with("repos/test-apt/building/"))
+        .cloned()
+        .collect();
+    let place = |end: &str| {
+        made.iter()
+            .position(|(method, key)| method == "PUT" && key.ends_with(end))
+            .unwrap_or_else(|| panic!("{end} was not stored: {made:?}"))
+    };
+    let by_hash = made
+        .iter()
+        .position(|(_, key)| key.contains("/binary-amd64/by-hash/SHA256/"))
+        .expect("the index named by its hash");
+    assert!(place(&first) < by_hash, "{made:?}");
+    assert!(by_hash < place("/binary-amd64/Packages"), "{made:?}");
+    assert!(
+        place("/binary-amd64/Packages") < place("/Release"),
+        "{made:?}"
+    );
+    assert_eq!(place("/InRelease"), made.len() - 1, "{made:?}");
+
+    let building = "repos/test-apt/building";
+    let package = store.stored(&format!("{building}/{first}")).unwrap();
+    assert_eq!(package.body, b"the first build");
+    assert_eq!(package.cache_control, "max-age=31536000, immutable");
+    assert_eq!(
+        package.content_type,
+        "application/vnd.debian.binary-package"
+    );
+    // What the top names by hash is there, and is what it says.
+    let packages = store
+        .body(&format!(
+            "{building}/dists/resolute/main/binary-amd64/Packages"
+        ))
+        .unwrap();
+    assert!(String::from_utf8_lossy(&packages).contains(&format!("Filename: {first}\n")));
+    let hash = hex_encode(&sha256(&packages));
+    let named = store
+        .stored(&format!(
+            "{building}/dists/resolute/main/binary-amd64/by-hash/SHA256/{hash}"
+        ))
+        .unwrap();
+    assert_eq!(named.body, packages);
+    assert_eq!(named.cache_control, "max-age=31536000, immutable");
+    let release = String::from_utf8(store.body(&top("building")).unwrap()).unwrap();
+    assert!(release.contains(&format!(
+        " {hash} {} main/binary-amd64/Packages\n",
+        packages.len()
+    )));
+    // Nothing of it is in testing, which does not list the build.
+    assert!(store
+        .body(&format!("repos/test-apt/testing/{first}"))
+        .is_none());
+
+    // While the store fails, a publish says so: builds read the
+    // building stage there. The store is as it was.
+    store.failing.store(true, Ordering::SeqCst);
+    let (status, second) = publish_my_tool(&c, &session, b"the second build");
+    assert_eq!(status, 502);
+    assert_eq!(
+        String::from_utf8(store.body(&top("building")).unwrap()).unwrap(),
+        release
+    );
+    // When it works again the stage is brought up to date with nobody
+    // asking, and the build it no longer lists is removed, after the
+    // top that stopped naming it was replaced.
+    let before = store.changes.lock().unwrap().len();
+    store.failing.store(false, Ordering::SeqCst);
+    store.wait_for("the second build", |store| {
+        store
+            .body(&format!("{building}/{first}"))
+            .is_none()
+            .then_some(())
+    });
+    assert_eq!(
+        store.body(&format!("{building}/{second}")).unwrap(),
+        b"the second build"
+    );
+    let made = store.changes.lock().unwrap()[before..].to_vec();
+    let at = |method: &str, end: &str| {
+        made.iter()
+            .position(|(m, key)| m == method && key.ends_with(end))
+            .unwrap_or_else(|| panic!("no {method} of {end}: {made:?}"))
+    };
+    assert!(at("PUT", &second) < at("PUT", "building/dists/resolute/InRelease"));
+    assert!(at("PUT", "building/dists/resolute/InRelease") < at("DELETE", &first));
+    let packages = store
+        .body(&format!(
+            "{building}/dists/resolute/main/binary-amd64/Packages"
+        ))
+        .unwrap();
+    assert!(String::from_utf8_lossy(&packages).contains(&format!("Filename: {second}\n")));
+
+    // A stage that did not change is not sent again by a restart.
+    let puts = store.stored(&top("building")).unwrap().puts;
+    c.restart();
+    thread::sleep(Duration::from_millis(2500));
+    assert_eq!(store.stored(&top("building")).unwrap().puts, puts);
+
+    // Another store holds nothing, so every stage is put there whole.
+    let other = Store::start();
+    let index = c.options.iter().position(|o| *o == store.url).unwrap();
+    c.options[index] = other.url.clone();
+    c.restart();
+    other.wait_for("the stage in the new store", |other| {
+        other
+            .body(&top("building"))
+            .filter(|_| other.body(&top("testing")).is_some())
+    });
+    assert_eq!(
+        other.body(&format!("{building}/{second}")).unwrap(),
+        b"the second build"
+    );
+    assert!(other.body(&format!("{building}/{first}")).is_none());
+    let _ = fs::remove_file(&key_path);
+}
 
 #[test]
 fn a_job_is_published_with_its_log_as_it_runs() {

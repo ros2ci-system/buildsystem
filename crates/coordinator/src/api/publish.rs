@@ -105,6 +105,11 @@ impl Publisher {
         }
     }
 
+    /// The store, for what is not a document.
+    pub(super) fn client(&self) -> &Client {
+        &self.client
+    }
+
     /// Stores a document of history, with the time it is written.
     fn history(&self, key: &str, mut value: Value, done: &mut Done) -> Result<(), String> {
         stamp(&mut value);
@@ -282,9 +287,12 @@ impl Coordinator {
             return Err(format!("{} has no index.html", directory.display()));
         }
         for name in &names {
-            if name.starts_with("data/") || name.starts_with("logs/") {
+            if ["data/", "logs/", "repos/"]
+                .iter()
+                .any(|own| name.starts_with(own))
+            {
                 return Err(format!(
-                    "{}: the site may not have files below data/ or logs/, \
+                    "{}: the site may not have files below data/, logs/ or repos/, \
                      which the coordinator writes",
                     directory.join(name).display()
                 ));

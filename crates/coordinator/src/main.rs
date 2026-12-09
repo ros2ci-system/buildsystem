@@ -74,6 +74,16 @@ option, so that the password does not show in the process list.
                              Nothing is published unless this is given.
   --publish-region <name>    The region the store expects in signatures.
                              Default us-east-1.
+  --publish-stages <list>    The stages of every package repository to
+                             store beside what is published, separated by
+                             commas: building, testing, main. Each is a
+                             whole repository under repos/<name>/<stage>.
+                             Needs --publish-url and --signing-key. With
+                             building in the list, no build is queued
+                             until the store has what it depends on.
+  --superseded-kept-seconds <n>
+                             How long the store keeps a package file after
+                             its stage stopped listing it. Default 3600.
   --publish-interval-seconds <n>
                              How often what has changed is published.
                              Default 10.
@@ -168,6 +178,8 @@ struct Options {
     site_url: Option<String>,
     api_url: Option<String>,
     machine_history: u64,
+    stored_stages: Vec<repo::Stage>,
+    superseded_kept: i64,
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
@@ -197,6 +209,8 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut site_url = None;
     let mut api_url = None;
     let mut machine_history = 300;
+    let mut stored_stages = Vec::new();
+    let mut superseded_kept = 3600;
     // lease, report interval, claim interval, max failures, backoff
     let mut numbers = [60i64, 10, 3, 3, 30];
     let mut iter = args.iter();
@@ -245,6 +259,17 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--main-records-kept" => main_records_kept = number(value()?)?,
             "--publish-url" => publish_url = Some(value()?),
             "--publish-region" => publish_region = value()?,
+            "--publish-stages" => {
+                for name in value()?.split(',') {
+                    let stage = repo::Stage::parse(name).ok_or_else(|| {
+                        format!("--publish-stages: {name:?} is not building, testing or main")
+                    })?;
+                    if !stored_stages.contains(&stage) {
+                        stored_stages.push(stage);
+                    }
+                }
+            }
+            "--superseded-kept-seconds" => superseded_kept = or_zero(value()?)?,
             "--publish-interval-seconds" => publish_interval = number(value()?)? as u64,
             "--site-dir" => site_dir = Some(PathBuf::from(value()?)),
             "--health-interval-seconds" => health_interval = number(value()?)? as u64,
@@ -266,6 +291,9 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     }
     if site_dir.is_some() && publish_url.is_none() {
         return Err("--site-dir needs --publish-url".to_string());
+    }
+    if !stored_stages.is_empty() && (publish_url.is_none() || signing_key.is_none()) {
+        return Err("--publish-stages needs --publish-url and --signing-key".to_string());
     }
     if numbers[1] * 2 > numbers[0] {
         return Err("--lease-seconds must be at least twice --report-interval-seconds".to_string());
@@ -297,6 +325,8 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         site_url,
         api_url,
         machine_history,
+        stored_stages,
+        superseded_kept,
         settings_numbers: numbers,
     })
 }
@@ -454,6 +484,8 @@ fn run(args: &[String]) -> Result<(), String> {
             main_records_kept: options.main_records_kept,
             site_origin,
             api_url,
+            stored_stages: options.stored_stages.clone(),
+            superseded_kept_seconds: options.superseded_kept,
         },
     });
 
@@ -472,6 +504,17 @@ fn run(args: &[String]) -> Result<(), String> {
         );
     }
 
+    if let (Some(url), false) = (&options.publish_url, options.stored_stages.is_empty()) {
+        // Somewhere new holds no repository yet, so every stage is
+        // stored again from the start.
+        if coordinator
+            .db
+            .repositories_stored_in(url)
+            .map_err(|e| e.to_string())?
+        {
+            eprintln!("the repositories go to another store than before: storing every stage");
+        }
+    }
     // A stop between publishing a build and writing the index left the
     // index behind what the repository holds.
     coordinator.write_stale_indexes()?;
@@ -648,7 +691,9 @@ fn run(args: &[String]) -> Result<(), String> {
             let mut last_error = String::new();
             loop {
                 let started = std::time::Instant::now();
-                let result = coordinator.publish_step();
+                let result = coordinator
+                    .publish_step()
+                    .and_then(|done| coordinator.store_what_is_behind().map(|()| done));
                 match &result {
                     Ok(_) => coordinator.health.published_at.store(
                         std::time::SystemTime::now()

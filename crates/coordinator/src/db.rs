@@ -398,6 +398,20 @@ const MIGRATIONS: &[&str] = &[
     );",
     // 14: what a call of the admin API did, in words, for the site.
     "ALTER TABLE admin_calls ADD COLUMN action text NOT NULL DEFAULT '';",
+    // 15: repositories in the store. Whether the store's copy of a
+    // stage is what is on disk, every object of each stage that the
+    // store holds, and the store they were put in.
+    "ALTER TABLE repository_stages ADD COLUMN stored boolean NOT NULL DEFAULT false;
+    CREATE TABLE repository_objects (
+        repository text NOT NULL REFERENCES repositories (name),
+        stage text NOT NULL,
+        path text NOT NULL,
+        sha256 text NOT NULL,
+        package boolean NOT NULL,
+        unlisted_at timestamptz,
+        PRIMARY KEY (repository, stage, path)
+    );
+    CREATE TABLE repository_store (url text NOT NULL);",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -739,6 +753,18 @@ pub struct JobStatus {
     pub origin: JobOrigin,
     /// The name of the token that asked for it.
     pub submitted_by_name: Option<String>,
+}
+
+/// An object of a stage of a repository that the store holds.
+#[derive(Debug, Clone)]
+pub struct StoredObject {
+    /// Relative to the stage, as a client asks for it.
+    pub path: String,
+    pub sha256: String,
+    /// A package file, as opposed to a part of the index.
+    pub package: bool,
+    /// How long ago the stage stopped listing it, if it has.
+    pub unlisted_seconds: Option<i64>,
 }
 
 /// A package build that a repository holds.
@@ -1427,11 +1453,225 @@ impl Db {
     pub fn stage_written(&self, repository: &str, stage: Stage) -> Result<(), Error> {
         self.with(|c| {
             c.execute(
-                "UPDATE repository_stages SET index_stale = false
+                "UPDATE repository_stages SET index_stale = false, stored = false
                  WHERE repository = $1 AND stage = $2",
                 &[repository.into(), stage.as_str().into()],
             )
             .map(|_| ())
+        })
+    }
+
+    /// The stages of a repository whose copy in the store is not what
+    /// is on disk.
+    pub fn unstored_stages(&self, repository: &str) -> Result<Vec<Stage>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT stage FROM repository_stages WHERE repository = $1 AND NOT stored",
+                &[repository.into()],
+            )?
+            .iter()
+            .map(|row| stage_from_text(row.text(0)?))
+            .collect()
+        })
+    }
+
+    /// Every stage whose copy in the store is not what is on disk, with
+    /// its repository.
+    pub fn unstored(&self) -> Result<Vec<(String, Stage)>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT repository, stage FROM repository_stages
+                 WHERE NOT stored ORDER BY repository",
+                &[],
+            )?
+            .iter()
+            .map(|row| Ok((row.text(0)?.to_string(), stage_from_text(row.text(1)?)?)))
+            .collect()
+        })
+    }
+
+    /// Records that the store's copy of a stage is what is on disk.
+    pub fn stage_stored(&self, repository: &str, stage: Stage) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE repository_stages SET stored = true
+                 WHERE repository = $1 AND stage = $2",
+                &[repository.into(), stage.as_str().into()],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The package files of the builds a stage lists: path, SHA-256 and
+    /// size of each.
+    pub fn stage_packages(
+        &self,
+        repository: &str,
+        stage: Stage,
+    ) -> Result<Vec<(String, String, i64)>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT f.path, f.sha256, f.size
+                 FROM repository_stage_builds s
+                 JOIN repository_files f USING (repository, package, arch, version, revision)
+                 WHERE s.repository = $1 AND s.stage = $2",
+                &[repository.into(), stage.as_str().into()],
+            )?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.text(0)?.to_string(),
+                    row.text(1)?.to_string(),
+                    row.int(2)?,
+                ))
+            })
+            .collect()
+        })
+    }
+
+    /// What the store holds of a stage.
+    pub fn stored_objects(
+        &self,
+        repository: &str,
+        stage: Stage,
+    ) -> Result<Vec<StoredObject>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT path, sha256, package,
+                        EXTRACT(EPOCH FROM now() - unlisted_at)::bigint
+                 FROM repository_objects WHERE repository = $1 AND stage = $2",
+                &[repository.into(), stage.as_str().into()],
+            )?
+            .iter()
+            .map(|row| {
+                Ok(StoredObject {
+                    path: row.text(0)?.to_string(),
+                    sha256: row.text(1)?.to_string(),
+                    package: row.bool(2)?,
+                    unlisted_seconds: row.opt_int(3)?,
+                })
+            })
+            .collect()
+        })
+    }
+
+    /// Another stage of the repository whose copy in the store holds
+    /// this package file.
+    pub fn stage_storing(
+        &self,
+        repository: &str,
+        stage: Stage,
+        path: &str,
+        sha256: &str,
+    ) -> Result<Option<Stage>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT stage FROM repository_objects
+                 WHERE repository = $1 AND stage <> $2 AND path = $3 AND sha256 = $4 AND package
+                 LIMIT 1",
+                &[
+                    repository.into(),
+                    stage.as_str().into(),
+                    path.into(),
+                    sha256.into(),
+                ],
+            )?
+            .first()
+            .map(|row| stage_from_text(row.text(0)?))
+            .transpose()
+        })
+    }
+
+    /// Records an object the store now holds.
+    pub fn object_stored(
+        &self,
+        repository: &str,
+        stage: Stage,
+        path: &str,
+        sha256: &str,
+        package: bool,
+    ) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO repository_objects (repository, stage, path, sha256, package)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (repository, stage, path)
+                 DO UPDATE SET sha256 = $4, package = $5, unlisted_at = NULL",
+                &[
+                    repository.into(),
+                    stage.as_str().into(),
+                    path.into(),
+                    sha256.into(),
+                    package.into(),
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Records whether the stage still lists these objects: one that it
+    /// does not is kept in the store for a while from now.
+    pub fn objects_listed(
+        &self,
+        repository: &str,
+        stage: Stage,
+        paths: &[&str],
+        listed: bool,
+    ) -> Result<(), Error> {
+        let sql = if listed {
+            "UPDATE repository_objects SET unlisted_at = NULL
+             WHERE repository = $1 AND stage = $2 AND path = $3"
+        } else {
+            "UPDATE repository_objects SET unlisted_at = now()
+             WHERE repository = $1 AND stage = $2 AND path = $3 AND unlisted_at IS NULL"
+        };
+        self.with(|c| {
+            for path in paths {
+                c.execute(
+                    sql,
+                    &[repository.into(), stage.as_str().into(), (*path).into()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Forgets an object that was removed from the store.
+    pub fn object_removed(&self, repository: &str, stage: Stage, path: &str) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM repository_objects
+                 WHERE repository = $1 AND stage = $2 AND path = $3",
+                &[repository.into(), stage.as_str().into(), path.into()],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Says which store the repositories are put in. If it is another
+    /// than last time, nothing is in it yet: what was recorded of the
+    /// old one is forgotten, and every stage is to be stored. Returns
+    /// whether it was another.
+    pub fn repositories_stored_in(&self, url: &str) -> Result<bool, Error> {
+        self.with(|c| {
+            c.transaction(|c| {
+                let before = c
+                    .query("SELECT url FROM repository_store", &[])?
+                    .first()
+                    .map(|row| row.text(0).map(str::to_string))
+                    .transpose()?;
+                if before.as_deref() == Some(url) {
+                    return Ok(false);
+                }
+                c.execute("DELETE FROM repository_store", &[])?;
+                c.execute(
+                    "INSERT INTO repository_store (url) VALUES ($1)",
+                    &[url.into()],
+                )?;
+                c.execute("DELETE FROM repository_objects", &[])?;
+                c.execute("UPDATE repository_stages SET stored = false", &[])?;
+                Ok(before.is_some())
+            })
         })
     }
 

@@ -210,11 +210,41 @@ impl Coordinator {
     fn write_repository(&self, repository: &Repository) -> Result<usize, Reject> {
         let name = repository.name.as_str();
         let stages = self.db.stale_stages(name)?;
-        if stages.is_empty() {
+        if !stages.is_empty() {
+            self.write_stages(repository, &stages)?;
+        }
+        if self.settings.stored_stages.is_empty() || self.publisher.is_none() {
+            return Ok(stages.len());
+        }
+        // Builds read the building stage. If they read it from the
+        // store, nothing may go on until the store has it.
+        let building_behind = || -> Result<bool, Reject> {
+            Ok(self.is_stored(Stage::Building)
+                && self.db.unstored_stages(name)?.contains(&Stage::Building))
+        };
+        // With nothing newly written, the other stages are left to the
+        // publisher, which tries again at its own pace.
+        if stages.is_empty() && !building_behind()? {
             return Ok(0);
         }
+        if let Err(message) = self.store_repository(repository) {
+            if building_behind()? {
+                return Err(Reject(
+                    502,
+                    format!("{message}. The change itself is made, and storing it is tried again"),
+                ));
+            }
+            eprintln!("warning: {message}; it is tried again");
+        }
+        Ok(stages.len())
+    }
+
+    /// Writes the index of each of these stages on disk, and removes
+    /// the files of the builds that nothing lists any more.
+    fn write_stages(&self, repository: &Repository, stages: &[Stage]) -> Result<(), Reject> {
+        let name = repository.name.as_str();
         let root = self.repository_root(name);
-        for stage in &stages {
+        for stage in stages {
             let files = self.db.stage_files(name, *stage)?;
             repo::write_stage_index(
                 &root,
@@ -248,7 +278,7 @@ impl Coordinator {
             }
         }
         self.db.garbage_removed(name)?;
-        Ok(stages.len())
+        Ok(())
     }
 
     /// Writes the indexes of a repository that are out of date. Returns
@@ -266,10 +296,15 @@ impl Coordinator {
             return Ok(());
         }
         for name in self.db.stale_repositories().map_err(|e| e.to_string())? {
-            let written = self
-                .write_stale_index(&name)
-                .map_err(|Reject(_, message)| format!("the index of {name}: {message}"))?;
-            eprintln!("wrote {written} indexes of {name}, which were out of date");
+            match self.write_stale_index(&name) {
+                Ok(written) => {
+                    eprintln!("wrote {written} indexes of {name}, which were out of date")
+                }
+                // The store failing does not keep the coordinator from
+                // starting.
+                Err(Reject(502, message)) => eprintln!("warning: {message}"),
+                Err(Reject(_, message)) => return Err(format!("the index of {name}: {message}")),
+            }
         }
         Ok(())
     }

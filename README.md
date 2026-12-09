@@ -295,6 +295,87 @@ ci-admin promote --to 12        # sets main back to what record 12 left
   them in a directory, the newest; a large rebuild would otherwise leave
   a copy of the whole index for each of its steps.
 
+#### Repositories in the store
+
+With `--publish-stages`, the coordinator also keeps a copy of the stages
+it names in the store the site is published to (see "The site" below),
+so that apt and dnf clients read them where they read the site and never
+reach the coordinator:
+
+```
+ci-coordinator ... --publish-url https://store.example/bucket/folder \
+    --signing-key signing-key --publish-stages building,testing,main
+```
+
+Each stage is a whole repository at `repos/<name>/<stage>` below the
+bucket or folder. A client is set up with that address and the key at
+`repos/<name>/<stage>/key.asc`; the Distribution page of the site shows
+the lines for apt and for dnf.
+
+- **Why each stage has its own copy of the packages.** The store has no
+  links: every file a client asks for has to be an object at the address
+  the index gives. A build that three stages list is therefore stored
+  three times. The second and third are copies made inside the store,
+  which sends nothing; only the first is uploaded.
+- **The order.** The store replaces one object at a time, so a change to
+  a stage is stored in the order a client reads it backwards: the package
+  files, then the parts of the index that are named by their hash, then
+  the signed top. Until the top is replaced a client sees the stage as it
+  was, and everything the old top names is still there. From then on it
+  sees the new one, and everything that names is there already.
+- **What is removed, and when.** After the top is replaced. A part of the
+  index that the disk no longer holds is removed from the store too: the
+  disk keeps superseded parts for an hour. A package file is removed an
+  hour after its stage stopped listing it (`--superseded-kept-seconds`).
+- **What readers may keep.** Package files and the parts of the index
+  named by their hash never change and say so
+  (`max-age=31536000, immutable`). Everything that changes under its
+  name says `no-cache`, so a CDN asks the store each time whether it has
+  changed. A copy kept for even a few seconds would show a build an index
+  from before the build it depends on was published.
+- **Builds that read the store.** If `building` is in the list and the
+  reconciler's `repository_url` names the store's address, nothing is
+  queued until the store has the building stage the build was queued
+  against: a step of the reconciler that cannot store it stops there and
+  is tried again. If `building` is not in the list, a store that fails
+  holds nothing up; the stages are stored when it works again, and the
+  site says in the meantime that publishing fails.
+- **Only what changed is sent.** The coordinator records in its database
+  what the store holds of each stage, and asks the store for nothing. If
+  `--publish-url` names another place than before, every stage is stored
+  there from the start. If objects are removed from the store by hand,
+  the coordinator does not know; start it once with another
+  `--publish-url`, or remove the rows of `repository_objects`.
+- **Signed apart.** An apt client reads `InRelease`, which is one file.
+  `Release` with `Release.gpg`, and `repomd.xml` with `repomd.xml.asc`,
+  are two files each, and no store replaces two files together. A client
+  that reads one of a pair before a change and the other after it finds
+  that the signature does not fit, refuses the index, and has to ask
+  again. This is so for any RPM repository that changes while it is read,
+  on disk as well; the stages people install from change seldom.
+- **`--repo-listen` is unchanged.** It serves the same stages from the
+  disk and can be used beside the store or without it.
+
+What was tested, on one machine with Garage as the store and a small
+server in front of it where a CDN would be (2026-12-09):
+
+| Test | Result |
+|---|---|
+| The reconciler built 5 real packages in a chain of 4 levels for Ubuntu 26.04 and for RHEL 10, each build reading the building stage from the store's address | All 10 builds passed |
+| apt on Ubuntu 26.04 and dnf on AlmaLinux 10, set up with the lines the site shows, installing from main at the store's address | 5 and 9 packages installed; apt with another key refused the repository |
+| A reader of all six stages through that run, checking each signed top, every part it names and every package file: 31,752 tops, 109,620 files | No fault; every request answered 200 |
+| The same reader, on a sample of 30 files a stage, at scale: 200 stand-in packages on five targets in three repositories, a full build, a promotion of main, and part of a rebuild of everything; 219 changes of a top, 150,128 requests | No fault; every request answered 200 |
+| Copies inside the store when testing and main took the builds in | 3,400 each time, none uploaded; 1,400 copies in 2.5 s |
+| The full build at scale without and with every stage stored | 225 s and 256 s |
+| The pairs signed apart, read 31,752 times in the real run | 2 did not fit |
+
+The run at scale was cut short by this machine running out of memory
+part of the way through the rebuild of everything; the second promotion
+and setting main back were not reached. Not tested: a real CDN, a store
+other than Garage, a store far away, and repositories of real size (the
+Rolling repository for Ubuntu is about 46 GB for two architectures, so
+three stored stages of it hold about 140 GB).
+
 ### Releases and the source archive
 
 A release enters the system through two jobs, which `ci-admin release` runs
@@ -413,6 +494,7 @@ ci-coordinator ... --publish-url https://store.example/bucket/folder \
   | `data/distributions/<name>.json` | Every package on every target: state, versions in building, testing and main, why | When it changes |
   | `data/jobs.json` | Every running job, the next 100 queued and the last 200 finished | When it changes |
   | `data/workers.json` | Workers that called in the last hour, with what each says of its machine and what is wrong with it | When it changes |
+  | `repos/<name>/<stage>/...` | The stages of the package repositories named by `--publish-stages`, each a whole apt or RPM repository | When a stage changes |
   | `data/site.json` | The address the site's controls send their calls to (`--api-url`) | When it changes |
   | `data/calls.json` | The last 100 things done with a token: when, which token, its class, and what, in words | When it changes |
   | `data/health.json` | What is wrong, the newest sample of the coordinator and PostgreSQL, and a day of samples | When it changes |
