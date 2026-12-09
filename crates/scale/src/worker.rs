@@ -54,6 +54,9 @@ pub struct Shared {
     /// A file that names the packages whose builds are to fail, one a
     /// line. It is read for every build, so it can change during a run.
     pub fail_path: Option<PathBuf>,
+    /// How often each worker says how its machine is doing, as a real
+    /// worker does, if at all.
+    pub health_every: Option<Duration>,
     pub counters: Counters,
 }
 
@@ -179,16 +182,21 @@ impl Shared {
     }
 
     /// One worker: registers, then takes and answers jobs for ever.
-    pub fn work(&self, group: &Group) -> Result<(), String> {
+    pub fn work(&self, group: &Group, number: usize) -> Result<(), String> {
+        let mut registration = vec![
+            ("protocol_version", Value::Int(1)),
+            ("os", Value::from(group.os.as_str())),
+            ("arch", Value::from(group.arch.as_str())),
+        ];
+        if self.health_every.is_some() {
+            registration.push(("identity", Value::from(format!("stand-in-{number}"))));
+        }
         let reply = self.post(
             "/worker/v1/register",
             &group.token,
-            Value::object([
-                ("protocol_version", Value::Int(1)),
-                ("os", Value::from(group.os.as_str())),
-                ("arch", Value::from(group.arch.as_str())),
-            ]),
+            Value::object(registration),
         )?;
+        let mut health_said: Option<Instant> = None;
         let session = reply
             .get("session_token")
             .and_then(Value::as_str)
@@ -201,7 +209,42 @@ impl Shared {
                 .unwrap_or(3),
         );
         loop {
-            let reply = self.post("/worker/v1/claim", &session, Value::object::<&str>([]))?;
+            // Made-up numbers that change, so that every sample differs.
+            let mut claim = Vec::new();
+            if let Some(every) = self.health_every {
+                if health_said.is_none_or(|at| at.elapsed() >= every) {
+                    health_said = Some(Instant::now());
+                    let wobble = (SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs())
+                        + number as u64 * 7)
+                        % 100;
+                    claim.push((
+                        "health",
+                        Value::object([
+                            ("cpus", Value::Int(16)),
+                            ("load1", Value::Float(wobble as f64 / 10.0)),
+                            ("memory_total_bytes", Value::Int(64_000_000_000)),
+                            (
+                                "memory_available_bytes",
+                                Value::Int(20_000_000_000 + wobble as i64 * 300_000_000),
+                            ),
+                            (
+                                "disks",
+                                Value::Array(vec![Value::object([
+                                    ("path", Value::from("/var/lib/ros2ci/work")),
+                                    ("total_bytes", Value::Int(500_000_000_000)),
+                                    (
+                                        "free_bytes",
+                                        Value::Int(200_000_000_000 + wobble as i64 * 1_000_000_000),
+                                    ),
+                                ])]),
+                            ),
+                        ]),
+                    ));
+                }
+            }
+            let reply = self.post("/worker/v1/claim", &session, Value::object(claim))?;
             let Some(job) = reply.get("job").filter(|job| !job.is_null()) else {
                 thread::sleep(idle);
                 continue;

@@ -40,13 +40,15 @@ Usage: ci-scale <command> [options]
 
   run --distribution <file> --coordinator <url> --git-listen <addr>
       --workers <os>:<arch>:<count>:<token file> ... [--job-millis <n>]
-      [--fail-file <file>]
+      [--fail-file <file>] [--health-seconds <n>]
       Stands in for the rosdistro's git server, which answers at
       http://<addr>/rosdistro.git with one branch, main, and for workers.
       A worker's pool is that of its token. Jobs finish at once, or after
       --job-millis. The builds of the packages named in the fail file,
       one a line, fail; the file is read for every build, so it can
-      change while this runs. Runs until stopped.
+      change while this runs. With --health-seconds, each worker names
+      itself and says that often how its machine is doing, in made-up
+      numbers. Runs until stopped.
 
 The package build jobs must carry a parameter named scale that says what
 to pretend to build: an object with format (deb or rpm), suffix (what
@@ -225,16 +227,22 @@ fn stand_in(options: &Options) -> Result<(), String> {
         distribution: RwLock::new(Arc::new(distribution)),
         job_time: Duration::from_millis(options.number("job-millis", 0)?),
         fail_path: options.get("fail-file").map(PathBuf::from),
+        health_every: match options.number("health-seconds", 0)? {
+            0 => None,
+            seconds => Some(Duration::from_secs(seconds)),
+        },
         counters: Counters::default(),
     });
     shared.follow_distribution();
     shared.serve_git_refs(listener);
+    let mut number = 0;
     for group in groups {
         for _ in 0..group.count {
             let shared = Arc::clone(&shared);
             let group = group.clone();
+            number += 1;
             thread::spawn(move || {
-                if let Err(message) = shared.work(&group) {
+                if let Err(message) = shared.work(&group, number) {
                     eprintln!("a {}/{} worker stopped: {message}", group.os, group.arch);
                 }
             });

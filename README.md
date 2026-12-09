@@ -90,6 +90,9 @@ How it behaves:
   it delays jobs but loses nothing, and running jobs carry on.
 - **One coordinator.** A second coordinator pointed at the same database
   refuses to start.
+- **Alerts.** Given a webhook, the coordinator tells it when something is
+  wrong and when it is right again; see
+  [Alerts and history](#alerts-and-history).
 - **Draining.** `ci-admin drain-worker <worker-id>` stops a worker cleanly:
   it finishes the job it is running, is given no more, and exits
   with status 0. `ci-admin list-workers` shows the worker ids. A worker that
@@ -409,6 +412,9 @@ ci-coordinator ... --publish-url https://store.example/bucket/folder \
   | `data/jobs.json` | Every running job, the next 100 queued and the last 200 finished | When it changes |
   | `data/workers.json` | Workers that called in the last hour, with what each says of its machine and what is wrong with it | When it changes |
   | `data/health.json` | What is wrong, the newest sample of the coordinator and PostgreSQL, and a day of samples | When it changes |
+  | `data/health-month.json` | 30 days of the same numbers: the lowest, mean and highest of each hour | When it changes, which is each hour |
+  | `data/machines/<name>/day.json` | A day of samples of one worker's machine | Every `--machine-history-seconds` (default 300) |
+  | `data/machines/<name>/month.json` | 30 days of that machine: the lowest, mean and highest of each hour | Each hour |
   | `data/jobs/<id>.json` | One job: state, times, worker, parameters, artifacts, how much log | When the job changes, once it has started |
   | `logs/<id>/<attempt>/<n>.txt` | The log in pieces of 128 KiB | As the log grows; a full piece once |
 
@@ -422,7 +428,8 @@ ci-coordinator ... --publish-url https://store.example/bucket/folder \
   loses none of it. Given a `--publish-url` it has not published to
   before, the coordinator publishes every job again.
 - **The pages** are `index.html`, `distribution.html?name=<name>`,
-  `jobs.html`, `job.html?id=<id>`, `workers.html` and `system.html`. They are plain files
+  `jobs.html`, `job.html?id=<id>`, `workers.html`, `worker.html?machine=<name>` and
+  `system.html`. They are plain files
   with relative addresses, so they work from any folder of any static
   host. `--site-dir` stores them beside the data each time the coordinator
   starts. A page fetches what it shows again every 15 seconds; the page
@@ -492,16 +499,16 @@ PostgreSQL are doing, and what is wrong.
   as silent.
 - **Export.** With `--otlp-url http://collector:4318` the coordinator also
   posts every sample, and what each worker last said, to
-  `<url>/v1/metrics` as OTLP over HTTP in JSON, for a metrics backend that
-  keeps long history, answers queries and raises alerts. The metrics are
+  `<url>/v1/metrics` as OTLP over HTTP in JSON. This is for a metrics
+  backend, which is a separate service such as Prometheus with Grafana
+  that the system neither includes nor needs: it is of use for free-form
+  queries and for history beyond 30 days. The metrics are
   gauges named `ros2ci.*`; a worker's carry its number, pool and token
   name. `CI_OTLP_AUTHORIZATION`, if set, is sent as the `Authorization`
   header. A backend that fails is reported once in the coordinator's log
   and delays nothing else.
-- **Not done:** a history for each worker (the site has the system's;
-  the metrics backend has every worker's); processor use on Linux beyond
-  the load average; memory and load on macOS; alerts sent anywhere by the
-  coordinator itself.
+- **Not done:** processor use on Linux beyond the load average; memory
+  and load on macOS.
 
 Health was tested on 2026-12-08 on one machine, with a real worker, the
 site read in Firefox from the local store, and an OpenTelemetry Collector
@@ -517,9 +524,112 @@ The collector took every export, and served the same numbers on as
 Prometheus metrics. A worker that was killed while it ran a job and
 started again took the place of its entry, and the job went back to the
 queue. A job submitted for a pool with no worker was listed as a problem
-after a minute. The scale test was not run again with health on: a
-worker's sample adds one small write to the database every 10 seconds
-for each worker.
+after a minute.
+
+### Alerts and history
+
+The coordinator tells a webhook when something is wrong, and keeps a
+history of each worker's machine and 30 days of history of everything.
+
+- **Alerts.** Give `--alert-url <url>`, once for each receiver. When a
+  problem of the list above has stood for `--alert-after-seconds`
+  (default 60) the coordinator posts one JSON document to each address;
+  when it has been gone for `--alert-clear-after-seconds` (default 60) it
+  posts another. A problem that comes and goes within the delay sends
+  nothing. A problem that still stands is announced again every
+  `--alert-remind-seconds` (default 86400; 0 for never). Nothing about
+  the receiver is assumed but that it takes an HTTP `POST` and answers
+  with a status from 200 to 299; a chat service that wants its own
+  message format needs a small adapter in front of it.
+- **The document:**
+
+  ```
+  {"version": 1, "id": 41, "event": "appeared", "at": "2026-12-09T01:09:00Z",
+   "site": "https://builds.example/",
+   "problem": {"id": "worker/52b7c4cee24fcbef/disk:/work", "about": "worker",
+               "worker_id": 7, "since": "2026-12-09T01:08:00Z",
+               "text": "Worker 7 (builder, pool release): the disk that holds /work is 98% full, with 2.0 GB left"},
+   "open": [ ...every problem that has been announced and not cleared, in the same form... ]}
+  ```
+
+  `event` is `appeared`, `cleared`, `reminder`, `alive` or `test`; the
+  last two have no `problem`. A problem's `id` stays the same for as long
+  as it stands, while the numbers in its text change, and a worker's
+  stays the same when the worker starts again. `open` lets a receiver
+  that missed a message put itself right from the next one. `site` is
+  what `--site-url` gives. The `X-Ros2ci-Event` header repeats the event.
+- **Proof of origin.** If `CI_ALERT_AUTHORIZATION` is set, it is sent as
+  the `Authorization` header. If `CI_ALERT_SECRET` is set, the
+  `X-Ros2ci-Signature` header holds `sha256=` and the HMAC-SHA256 of the
+  body under that secret, in hexadecimal.
+- **Delivery.** The problems that stand and the messages not yet
+  delivered are kept in the database, and a change is written together
+  with its messages. A restart of the coordinator neither loses a message
+  nor sends one again. A message that fails is tried again after 10
+  seconds, then 20, 40 and so on up to an hour, for a day; a webhook's
+  messages are delivered in order. A receiver can still see a message
+  twice if its answer is lost on the way: the `id` tells. A webhook that
+  has failed three times in a row is itself a problem, shown on the System
+  page and sent to the other webhooks. Only the host of a webhook is ever
+  shown or logged, because its address may hold a secret.
+- **A stopped coordinator** cannot say so. With `--alert-alive-seconds <n>`
+  it posts an `alive` event that often, so that the receiver can raise the
+  alarm when they stop. These are not kept or sent again.
+- **One more problem:** the site has not been published for five minutes.
+  The site cannot show this one, so it is only ever an alert.
+- **`ci-admin alerts`** lists the problems and what waits for each
+  webhook. **`ci-admin test-alert`** sends a `test` event to every webhook
+  now and says how each answered.
+- **History of each worker.** The coordinator keeps a sample of each
+  worker's machine with each of its own, for a day: load, processors in
+  use, memory available, and the space left on each watched disk. The
+  name of a worker on the Workers page leads to a page with these as
+  charts. The history is kept by machine, so it goes on when a worker
+  starts again. It is published every `--machine-history-seconds`
+  (default 300), each machine at its own moment in that time, so the
+  page of a worker is up to five minutes behind.
+- **30 days.** When an hour is over, the lowest, the mean and the highest
+  of each number in it are kept, for the system and for each machine, for
+  30 days. The System page and the worker pages have a choice between the
+  last day and the last 30 days.
+- **Not done:** mail, chat or pager messages sent directly; alerts about
+  single jobs or packages; a silent worker is dropped from the list after
+  an hour, and its problem is then announced as cleared although the
+  worker has not come back; the histories of machines that are gone are
+  never removed from the store.
+
+Tested on 2026-12-08 on one machine with default settings, a real worker
+and a receiver that checked the signature of every message:
+
+| What happened | What the webhook got |
+|---|---|
+| The disk a worker watches was filled | `appeared` after 70 s |
+| The disk was cleared | `cleared` after 61 to 71 s |
+| The worker was killed | `appeared` after 90 s: 30 s of silence and the delay |
+| The worker was started again | `cleared` after 58 s |
+| The webhook answered 503 while the disk filled | Tries at 0, 10, 30 and 70 s; listed as a problem on the System page after the third |
+| The coordinator was restarted while the message waited, then the webhook came back | The message once, 30 s after the webhook was back |
+| The store could not be reached from the start | `appeared` after 360 s: five minutes without a step published, and the delay |
+
+The scale test's full build of 10,000 jobs was run twice with 200
+stand-in workers and the publisher on. In one run the workers said
+nothing of their machines; in the other each said how its machine was
+doing every 10 seconds, as a real worker does, which also turns on the
+history of each machine:
+
+| | Workers say nothing | Workers report health |
+|---|---|---|
+| Full build | 650 s | 473 s |
+| Coordinator | 147 s of processor time, 210 MB at its largest | 133 s, 216 MB |
+| Samples of the system | One every 60 s, none late | One every 60 s, none late |
+| Samples of machines kept | None | 2,626 of 202 machines in 13 minutes |
+| Histories written to the store | | 202 every five minutes, 12 to 30 in any 30 s |
+
+The run with health was the faster one, so the difference between the
+two is the machine's, which was short of memory, and not a cost of
+health: none could be measured. At 200 workers the histories are 58,000
+writes to the store a day, each of about 70 kB once a day of samples is
+kept. What that costs at a hosted store has not been checked.
 
 ## Testing
 
@@ -690,6 +800,8 @@ compared with each other.
 | Garage 2.1.0 as the store that is published to | Tested |
 | The site in Firefox, from that store | Looked at by hand; no automatic tests |
 | OpenTelemetry Collector 0.115.1 as the metrics backend | Tested |
+| Alerts to a webhook over plain HTTP | Tested, with a receiver written for the test |
+| Alerts to a webhook over HTTPS, and to any real service | Not tested |
 | Health sampling on Linux | Tested |
 | Health sampling on Windows, through PowerShell | Not run on Windows; only the reading of its output is tested |
 

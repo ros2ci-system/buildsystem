@@ -100,6 +100,8 @@ impl Coordinator {
             .env("CI_PUBLISH_ACCESS_KEY", "test-key")
             .env("CI_PUBLISH_SECRET_KEY", "test-secret")
             .env("CI_OTLP_AUTHORIZATION", "Bearer test-metrics")
+            .env("CI_ALERT_AUTHORIZATION", "Bearer test-alerts")
+            .env("CI_ALERT_SECRET", "test-alert-secret")
             .arg("--data-dir")
             .arg(&self.data_dir)
             .arg("--worker-listen")
@@ -3713,4 +3715,466 @@ fn a_worker_that_starts_again_gives_up_the_job_it_had() {
     let (action, _) = c.report(&two, (second, 1), 0, b"still here");
     assert_eq!(action, "continue");
     drop(again);
+}
+
+/// What a webhook was sent: the headers that matter and the body.
+#[derive(Clone)]
+struct Alerted {
+    event: String,
+    signature: String,
+    authorization: String,
+    body: Vec<u8>,
+}
+
+impl Alerted {
+    fn json(&self) -> Value {
+        ci_json::parse_bytes(&self.body).unwrap()
+    }
+}
+
+/// Stands in for whatever takes alerts. While `down` is set it answers
+/// 503 and counts what it refused.
+struct Webhook {
+    url: String,
+    received: Arc<Mutex<Vec<Alerted>>>,
+    down: Arc<AtomicBool>,
+    refused: Arc<AtomicU32>,
+}
+
+impl Webhook {
+    fn start() -> Webhook {
+        use ci_http::server::Response;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let webhook = Webhook {
+            url: format!(
+                "http://127.0.0.1:{}/hook/secret-part",
+                listener.local_addr().unwrap().port()
+            ),
+            received: Arc::default(),
+            down: Arc::default(),
+            refused: Arc::default(),
+        };
+        let (received, down, refused) = (
+            Arc::clone(&webhook.received),
+            Arc::clone(&webhook.down),
+            Arc::clone(&webhook.refused),
+        );
+        thread::spawn(move || {
+            ci_http::server::serve(listener, 2, Ok, move |request| {
+                let Ok(Some(body)) = request.body_bytes(1 << 20) else {
+                    return Response::text(400, "no body");
+                };
+                if request.method != "POST"
+                    || request.path != "/hook/secret-part"
+                    || request.header("content-type") != Some("application/json")
+                {
+                    return Response::text(400, "not an alert");
+                }
+                if down.load(Ordering::SeqCst) {
+                    refused.fetch_add(1, Ordering::SeqCst);
+                    return Response::text(503, "down for now");
+                }
+                let header = |name: &str| request.header(name).unwrap_or("").to_string();
+                received.lock().unwrap().push(Alerted {
+                    event: header("x-ros2ci-event"),
+                    signature: header("x-ros2ci-signature"),
+                    authorization: header("authorization"),
+                    body,
+                });
+                Response::text(200, "taken")
+            })
+        });
+        webhook
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|alerted| alerted.event.clone())
+            .collect()
+    }
+
+    /// Waits until `count` messages have been taken and returns them.
+    fn wait_for(&self, count: usize, what: &str) -> Vec<Alerted> {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            let received = self.received.lock().unwrap().clone();
+            if received.len() >= count {
+                return received;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the webhook never got {what}; it has {:?}",
+                self.events()
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// A worker's Claim that says how its machine is doing.
+fn machine_health(free: i64) -> Value {
+    Value::object([(
+        "health",
+        Value::object([
+            ("cpus", Value::Int(8)),
+            ("load1", Value::Float(1.25)),
+            ("memory_total_bytes", Value::Int(16_000_000_000)),
+            ("memory_available_bytes", Value::Int(8_000_000_000)),
+            (
+                "disks",
+                Value::Array(vec![Value::object([
+                    ("path", Value::from("/work")),
+                    ("total_bytes", Value::Int(100_000_000_000)),
+                    ("free_bytes", Value::Int(free)),
+                ])]),
+            ),
+        ]),
+    )])
+}
+
+/// Registers a worker that names itself, and returns its number and
+/// its session.
+fn register_named(c: &Coordinator, identity: &str) -> (i64, String) {
+    let (status, reply) = c.admin(
+        "POST",
+        "/admin/v1/worker-tokens",
+        Some(Value::object([
+            ("name", Value::from("builder")),
+            ("pool", Value::from("release")),
+        ])),
+    );
+    assert_eq!(status, 201, "{reply:?}");
+    let enrolment = reply.get("token").unwrap().as_str().unwrap().to_string();
+    let (status, reply) = c.worker(
+        "/worker/v1/register",
+        &enrolment,
+        Value::object([
+            ("protocol_version", Value::Int(1)),
+            ("os", Value::from("linux")),
+            ("arch", Value::from("amd64")),
+            ("identity", Value::from(identity)),
+        ]),
+    );
+    assert_eq!(status, 200, "{reply:?}");
+    (
+        reply.get("worker_id").unwrap().as_i64().unwrap(),
+        str_of(&reply, "session_token").to_string(),
+    )
+}
+
+const FULL: i64 = 2_000_000_000;
+const ROOMY: i64 = 60_000_000_000;
+
+#[test]
+fn a_webhook_is_told_of_a_problem_once_and_of_its_end_once() {
+    let webhook = Webhook::start();
+    let Some(c) = Coordinator::start(&[
+        "--alert-url",
+        &webhook.url,
+        "--alert-after-seconds",
+        "2",
+        "--alert-clear-after-seconds",
+        "2",
+        "--alert-remind-seconds",
+        "5",
+        "--site-url",
+        "https://site.example/",
+        "--health-interval-seconds",
+        "1",
+    ]) else {
+        return;
+    };
+    let (worker_id, session) = register_named(&c, "worker-one");
+    let say = |free: i64| {
+        let (status, _) = c.worker("/worker/v1/claim", &session, machine_health(free));
+        assert_eq!(status, 200);
+    };
+
+    // The disk fills: after two seconds the webhook is told.
+    say(FULL);
+    let said = Instant::now();
+    let received = webhook.wait_for(1, "the full disk");
+    assert!(said.elapsed() >= Duration::from_secs(1), "told too soon");
+    let first = &received[0];
+    assert_eq!(first.event, "appeared");
+    assert_eq!(first.authorization, "Bearer test-alerts");
+    assert_eq!(
+        first.signature,
+        format!(
+            "sha256={}",
+            hex_encode(&ci_crypto::hmac_sha256(b"test-alert-secret", &first.body))
+        )
+    );
+    let document = first.json();
+    assert_eq!(document.get("version").unwrap().as_i64(), Some(1));
+    assert!(document.get("id").unwrap().as_i64().unwrap() > 0);
+    assert_eq!(str_of(&document, "event"), "appeared");
+    assert_eq!(str_of(&document, "site"), "https://site.example/");
+    let problem = document.get("problem").unwrap();
+    let id = str_of(problem, "id").to_string();
+    assert!(
+        id.starts_with("worker/") && id.ends_with("/disk:/work"),
+        "{id}"
+    );
+    assert_eq!(str_of(problem, "about"), "worker");
+    assert_eq!(problem.get("worker_id").unwrap().as_i64(), Some(worker_id));
+    assert_eq!(
+        str_of(problem, "text"),
+        format!(
+            "Worker {worker_id} (builder, pool release): the disk that holds /work is 98% full, \
+             with 2.0 GB left"
+        )
+    );
+    assert!(str_of(problem, "since").ends_with('Z'));
+    let open = document.get("open").unwrap().as_array().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(str_of(&open[0], "id"), id);
+
+    // It still stands five seconds on: the webhook is told again.
+    let received = webhook.wait_for(2, "a reminder");
+    assert_eq!(received[1].event, "reminder");
+    assert_eq!(str_of(received[1].json().get("problem").unwrap(), "id"), id);
+
+    // The disk is cleared: after two seconds the webhook is told, once.
+    say(ROOMY);
+    let received = webhook.wait_for(3, "the end of the problem");
+    assert_eq!(received[2].event, "cleared");
+    let document = received[2].json();
+    assert_eq!(str_of(document.get("problem").unwrap(), "id"), id);
+    assert!(document.get("open").unwrap().as_array().unwrap().is_empty());
+
+    // A disk that fills and is cleared within the delay says nothing.
+    say(FULL);
+    thread::sleep(Duration::from_millis(500));
+    say(ROOMY);
+    thread::sleep(Duration::from_secs(6));
+    assert_eq!(webhook.events(), ["appeared", "reminder", "cleared"]);
+
+    // An administrator can try the webhook out, and see what waits.
+    let (status, reply) = c.admin("POST", "/admin/v1/alerts/test", None);
+    assert_eq!(status, 200, "{reply:?}");
+    let tried = reply.get("webhooks").unwrap().as_array().unwrap();
+    assert_eq!(tried.len(), 1);
+    assert_eq!(tried[0].get("delivered"), Some(&Value::Bool(true)));
+    // The address of a webhook may hold a secret: only its host is said.
+    assert!(!reply.to_json().contains("secret-part"), "{reply:?}");
+    assert_eq!(webhook.events().last().map(String::as_str), Some("test"));
+    let (status, reply) = c.admin("GET", "/admin/v1/alerts", None);
+    assert_eq!(status, 200, "{reply:?}");
+    assert!(!reply.to_json().contains("secret-part"), "{reply:?}");
+    let listed = reply.get("webhooks").unwrap().as_array().unwrap();
+    assert_eq!(listed[0].get("messages_waiting").unwrap().as_i64(), Some(0));
+    assert!(reply
+        .get("problems")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_webhook_that_was_down_gets_each_message_once_and_a_restart_repeats_nothing() {
+    let webhook = Webhook::start();
+    webhook.down.store(true, Ordering::SeqCst);
+    let Some(mut c) = Coordinator::start(&[
+        "--alert-url",
+        &webhook.url,
+        "--alert-after-seconds",
+        "1",
+        "--alert-clear-after-seconds",
+        "1",
+        "--alert-remind-seconds",
+        "0",
+        "--health-interval-seconds",
+        "1",
+    ]) else {
+        return;
+    };
+    let (_, session) = register_named(&c, "worker-one");
+    let say = |c: &Coordinator, free: i64| {
+        let (status, _) = c.worker("/worker/v1/claim", &session, machine_health(free));
+        assert_eq!(status, 200);
+    };
+
+    // The disk fills while the webhook is down: the message waits.
+    say(&c, FULL);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while webhook.refused.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the webhook was never tried");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let (status, reply) = c.admin("GET", "/admin/v1/alerts", None);
+    assert_eq!(status, 200, "{reply:?}");
+    let listed = reply.get("webhooks").unwrap().as_array().unwrap();
+    assert_eq!(listed[0].get("messages_waiting").unwrap().as_i64(), Some(1));
+    assert_eq!(str_of(&listed[0], "last_error"), "it answered 503");
+
+    // The coordinator is stopped and started; then the webhook is back.
+    // The message that waited arrives, once.
+    c.restart();
+    say(&c, FULL);
+    webhook.down.store(false, Ordering::SeqCst);
+    let received = webhook.wait_for(1, "the message that waited");
+    assert_eq!(received[0].event, "appeared");
+    let first_number = received[0].json().get("id").unwrap().as_i64().unwrap();
+
+    // Another restart, with the problem still standing, says nothing new.
+    c.restart();
+    say(&c, FULL);
+    thread::sleep(Duration::from_secs(4));
+    assert_eq!(webhook.events(), ["appeared"]);
+
+    say(&c, ROOMY);
+    let received = webhook.wait_for(2, "the end of the problem");
+    assert_eq!(received[1].event, "cleared");
+    assert!(received[1].json().get("id").unwrap().as_i64().unwrap() > first_number);
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(webhook.events(), ["appeared", "cleared"]);
+}
+
+#[test]
+fn the_history_of_each_machine_is_kept_and_published() {
+    let store = Store::start();
+    let Some(mut c) = Coordinator::start(&[
+        "--publish-url",
+        &store.url,
+        PUBLISH_OFTEN[0],
+        PUBLISH_OFTEN[1],
+        "--health-interval-seconds",
+        "1",
+        "--machine-history-seconds",
+        "2",
+    ]) else {
+        return;
+    };
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let (worker_id, session) = register_named(&c, "worker-one");
+    let say = |c: &Coordinator, free: i64| {
+        let (status, _) = c.worker("/worker/v1/claim", &session, machine_health(free));
+        assert_eq!(status, 200);
+    };
+    say(&c, ROOMY);
+    let machine = store.wait_for("the worker with the name of its machine", |store| {
+        let workers = store.json("data/workers.json")?;
+        let worker = workers.get("workers")?.as_array()?.first()?.clone();
+        (worker.get("worker_id")?.as_i64() == Some(worker_id))
+            .then(|| str_of(&worker, "machine").to_string())
+    });
+    assert_eq!(machine.len(), 16);
+    assert!(machine.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    // A day of samples, one for each sample the coordinator takes.
+    let day = store.wait_for("a few samples of the machine", |store| {
+        let day = store.json(&format!("data/machines/{machine}/day.json"))?;
+        (day.get("rows")?.as_array()?.len() >= 3).then_some(day)
+    });
+    assert_eq!(str_of(&day, "name"), "builder");
+    assert_eq!(str_of(&day, "pool"), "release");
+    assert_eq!(day.get("interval_seconds").unwrap().as_i64(), Some(1));
+    assert_eq!(
+        day.get("columns").unwrap().to_json(),
+        r#"["at","load1","cpu_percent","memory_available_bytes","disk_free_bytes:/work"]"#
+    );
+    let row = day.get("rows").unwrap().as_array().unwrap()[0]
+        .as_array()
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        Value::Array(row[1..].to_vec()).to_json(),
+        "[1.25,null,8000000000,60000000000]"
+    );
+    // A new registration of the same worker keeps the same history.
+    let month_key = format!("data/machines/{machine}/month.json");
+    let month = store.wait_for("the 30 days of the machine", |store| store.json(&month_key));
+    assert!(month.get("rows").unwrap().as_array().unwrap().is_empty());
+    let system = store.wait_for("the 30 days of the system", |store| {
+        store.json("data/health-month.json")
+    });
+    assert!(system.get("rows").unwrap().as_array().unwrap().is_empty());
+
+    // The hour before this one is summarized once it is over. Samples
+    // from that hour are put in by hand, as if the coordinator had run
+    // then, and it is started again.
+    let unix = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+    if unix() % 3600 > 3560 {
+        thread::sleep(Duration::from_secs(45));
+    }
+    c.stop();
+    let hour = unix() / 3600 * 3600 - 3600;
+    if started < hour + 3600 {
+        // The hour turned while this test ran, so the hour before this
+        // one holds its own samples too, and the numbers below would not
+        // be the only ones in it.
+        eprintln!("skipped the summary of an hour: the hour turned during the test");
+        return;
+    }
+    let config = ci_postgres::Config::parse(&c.database_url).unwrap();
+    let mut connection = ci_postgres::Connection::connect(&config).unwrap();
+    for (minute, queued, load, free) in [(1, 4, 0.5, 400), (2, 8, 1.5, 200)] {
+        let at = hour + minute * 60;
+        connection
+            .execute(
+                "INSERT INTO health_samples (at, sample) VALUES (to_timestamp($1::bigint), $2)",
+                &[
+                    at.into(),
+                    format!("[{at},{queued},0,1,0,{load},1000,2000,3000,4000,2,0.5,0]")
+                        .as_str()
+                        .into(),
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO machine_samples (machine, at, sample) VALUES ($1, $2, $3)",
+                &[
+                    machine.as_str().into(),
+                    at.into(),
+                    format!(r#"[{load},null,500,[["/work",{free}]]]"#)
+                        .as_str()
+                        .into(),
+                ],
+            )
+            .unwrap();
+    }
+    drop(connection);
+    c.process = Some(c.spawn());
+    c.wait_until_listening();
+    say(&c, ROOMY);
+    let system = store.wait_for("the hour of the system", |store| {
+        let system = store.json("data/health-month.json")?;
+        (!system.get("rows")?.as_array()?.is_empty()).then_some(system)
+    });
+    assert_eq!(system.get("interval_seconds").unwrap().as_i64(), Some(3600));
+    assert_eq!(system.get("columns").unwrap().as_array().unwrap().len(), 13);
+    assert_eq!(
+        system.get("rows").unwrap().to_json(),
+        format!(
+            "[[{hour},[4,6,8],[0,0,0],[1,1,1],[0,0,0],[0.5,1,1.5],[1000,1000,1000],\
+             [2000,2000,2000],[3000,3000,3000],[4000,4000,4000],[2,2,2],[0.5,0.5,0.5],[0,0,0]]]"
+        )
+    );
+    let month = store.wait_for("the hour of the machine", |store| {
+        let month = store.json(&month_key)?;
+        (!month.get("rows")?.as_array()?.is_empty()).then_some(month)
+    });
+    assert_eq!(month.get("interval_seconds").unwrap().as_i64(), Some(3600));
+    assert_eq!(
+        month.get("columns").unwrap().to_json(),
+        r#"["at","load1","cpu_percent","memory_available_bytes","disk_free_bytes:/work"]"#
+    );
+    assert_eq!(
+        month.get("rows").unwrap().to_json(),
+        format!("[[{hour},[0.5,1,1.5],null,[500,500,500],[200,300,400]]]")
+    );
 }

@@ -10,8 +10,11 @@
 //! - `data/heartbeat.json`: written at the end of every step, so that a
 //!   reader can tell a quiet system from a stopped one.
 //! - `data/overview.json`, `data/jobs.json`, `data/workers.json`,
-//!   `data/health.json` and `data/distributions/<name>.json`: written
-//!   when they change.
+//!   `data/health.json`, `data/health-month.json` and
+//!   `data/distributions/<name>.json`: written when they change.
+//! - `data/machines/<name>/day.json` and `.../month.json`: the history
+//!   of the machine of each worker, written every few minutes and every
+//!   hour.
 //! - `data/jobs/<id>.json`: one record for each job that has started.
 //! - `logs/<id>/<attempt>/<n>.txt`: the job's log in pieces of
 //!   [`LOG_SEGMENT`] bytes. A full piece never changes; the last one is
@@ -33,6 +36,7 @@ use ci_json::Value;
 use ci_protocol::job::{JobDescription, JobKind};
 use ci_s3::{Client, Utc};
 
+use super::health::ShownWorker;
 use super::Coordinator;
 use crate::db::{ListedJob, PublishedJob, UnpublishedJob};
 
@@ -55,6 +59,11 @@ const CACHE_CHANGING: &str = "max-age=5";
 const CACHE_SETTLED: &str = "max-age=300";
 const CACHE_FOREVER: &str = "max-age=31536000, immutable";
 const CACHE_SITE: &str = "max-age=60";
+const CACHE_HISTORY: &str = "max-age=60";
+
+/// How many machines have their history published in one step, so that
+/// a step after a start does not take long.
+const MACHINES_A_STEP: usize = 20;
 
 const JSON: &str = "application/json";
 const TEXT: &str = "text/plain; charset=utf-8";
@@ -68,6 +77,11 @@ pub struct Publisher {
     /// stops reading more after this long, to bring the documents up to
     /// date before it goes on.
     pub interval: Duration,
+    /// How often the history of each machine is published.
+    pub machine_interval: Duration,
+    /// For each machine: when its day was last published, and the hour
+    /// its month was last published up to.
+    machines: Mutex<HashMap<String, (Instant, i64)>>,
 }
 
 /// What a step did.
@@ -81,12 +95,24 @@ pub struct Done {
 }
 
 impl Publisher {
-    pub fn new(client: Client, interval: Duration) -> Publisher {
+    pub fn new(client: Client, interval: Duration, machine_interval: Duration) -> Publisher {
         Publisher {
             client,
             stored: Mutex::new(HashMap::new()),
             interval,
+            machine_interval,
+            machines: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Stores a document of history, with the time it is written.
+    fn history(&self, key: &str, mut value: Value, done: &mut Done) -> Result<(), String> {
+        stamp(&mut value);
+        let body = value.to_json();
+        self.client.put(key, JSON, CACHE_HISTORY, body.as_bytes())?;
+        done.objects += 1;
+        done.bytes += body.len();
+        Ok(())
     }
 
     /// Stores a document if it differs from what was stored last,
@@ -348,7 +374,11 @@ impl Coordinator {
                 ("registered_at", Value::from(worker.registered_at.as_str())),
                 ("last_seen_at", Value::from(worker.last_seen_at.as_str())),
                 ("health", one.health.clone().unwrap_or(Value::Null)),
-                ("problems", Value::strings(&one.problems)),
+                (
+                    "problems",
+                    Value::strings(one.problems.iter().map(|(_, text)| text)),
+                ),
+                ("machine", Value::from(one.machine.as_str())),
             ]));
         }
         publisher.document(
@@ -368,9 +398,16 @@ impl Coordinator {
         let problem_count = problems.len() as i64;
         publisher.document(
             "data/health.json",
-            self.health_document(problems),
+            self.health_document(&problems),
             &mut done,
         )?;
+
+        publisher.document(
+            "data/health-month.json",
+            self.health_hours_document(),
+            &mut done,
+        )?;
+        self.publish_machines(publisher, &shown, &mut done)?;
 
         let mut distributions = Vec::new();
         if let Some((name, summary, whole)) = self.distribution_documents()? {
@@ -419,6 +456,88 @@ impl Coordinator {
         done.objects += 1;
         done.bytes += body.len();
         Ok(done)
+    }
+
+    /// Publishes the history of the machines whose turn it is: the day
+    /// every [`Publisher::machine_interval`], and the 30 days when an
+    /// hour has been added.
+    fn publish_machines(
+        &self,
+        publisher: &Publisher,
+        shown: &[ShownWorker<'_>],
+        done: &mut Done,
+    ) -> Result<(), String> {
+        let err = |e: ci_postgres::Error| e.to_string();
+        let hour = self.machine_hour_done();
+        let now = Instant::now();
+        let mut published = 0;
+        for one in shown {
+            if published >= MACHINES_A_STEP {
+                break;
+            }
+            let before = publisher
+                .machines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&one.machine)
+                .copied();
+            let day_due = before.is_none_or(|(at, _)| now >= at + publisher.machine_interval);
+            let month_due = before.is_none_or(|(_, up_to)| up_to < hour);
+            if !day_due && !month_due {
+                continue;
+            }
+            let worker = one.worker;
+            let about = |history: Value| {
+                let mut members = vec![
+                    ("machine".to_string(), Value::from(one.machine.as_str())),
+                    ("name".to_string(), Value::from(worker.token_name.as_str())),
+                    ("pool".to_string(), Value::from(worker.pool.as_str())),
+                    ("os".to_string(), Value::from(worker.os.as_str())),
+                    ("arch".to_string(), Value::from(worker.arch.as_str())),
+                ];
+                if let Value::Object(history) = history {
+                    members.extend(history);
+                }
+                Value::Object(members)
+            };
+            let folder = format!("data/machines/{}", one.machine);
+            let mut day_at = before.map(|(at, _)| at);
+            if day_due {
+                let rows = self.db.machine_samples(&one.machine).map_err(err)?;
+                publisher.history(
+                    &format!("{folder}/day.json"),
+                    about(super::health::machine_history(
+                        self.health.interval.as_secs() as i64,
+                        &rows,
+                    )),
+                    done,
+                )?;
+                // Machines first seen together are spread over the
+                // interval from then on, by their names.
+                let spread = if before.is_none() {
+                    let part = u64::from_str_radix(&one.machine[..4], 16).unwrap_or(0);
+                    publisher.machine_interval.mul_f64(part as f64 / 65536.0)
+                } else {
+                    Duration::ZERO
+                };
+                day_at = Some(now.checked_sub(spread).unwrap_or(now));
+            }
+            if month_due {
+                let rows = self.db.machine_hours(&one.machine).map_err(err)?;
+                publisher.history(
+                    &format!("{folder}/month.json"),
+                    about(super::health::machine_history(3600, &rows)),
+                    done,
+                )?;
+            }
+            publisher
+                .machines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(one.machine.clone(), (day_at.unwrap_or(now), hour));
+            published += 1;
+        }
+        Ok(())
     }
 
     /// Publishes jobs, several at once. Returns those that were

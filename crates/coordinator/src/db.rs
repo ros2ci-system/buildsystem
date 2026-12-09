@@ -322,6 +322,47 @@ const MIGRATIONS: &[&str] = &[
         at timestamptz PRIMARY KEY,
         sample text NOT NULL
     );",
+    // 12: alerts and longer history. The problems that stand are kept,
+    // with the messages about them that have yet to reach a webhook, so
+    // that a restart neither loses a message nor repeats one. Each
+    // worker's machine gets a day of samples, and the system and each
+    // machine get a summary of each hour. Times are seconds since 1970.
+    "CREATE TABLE problems (
+        key text PRIMARY KEY,
+        about text NOT NULL,
+        worker_id bigint,
+        text text NOT NULL,
+        first_seen bigint NOT NULL,
+        last_seen bigint NOT NULL,
+        announced_at bigint,
+        reminded_at bigint
+    );
+    CREATE TABLE alert_messages (
+        id bigserial PRIMARY KEY,
+        webhook text NOT NULL,
+        body text NOT NULL,
+        created_at bigint NOT NULL,
+        next_try_at bigint NOT NULL,
+        tries bigint NOT NULL DEFAULT 0,
+        error text NOT NULL DEFAULT ''
+    );
+    CREATE TABLE health_hours (
+        hour bigint PRIMARY KEY,
+        sample text NOT NULL
+    );
+    CREATE TABLE machine_samples (
+        machine text NOT NULL,
+        at bigint NOT NULL,
+        sample text NOT NULL,
+        PRIMARY KEY (machine, at)
+    );
+    CREATE INDEX machine_samples_at ON machine_samples (at);
+    CREATE TABLE machine_hours (
+        machine text NOT NULL,
+        hour bigint NOT NULL,
+        sample text NOT NULL,
+        PRIMARY KEY (machine, hour)
+    );",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -435,6 +476,49 @@ pub struct WorkerStatus {
     /// What it last said about its machine, as JSON, and how long ago.
     pub health: Option<String>,
     pub health_seconds: Option<i64>,
+    /// What the worker calls itself, which stays the same when it
+    /// starts again. Empty for a worker that does not say.
+    pub identity: String,
+}
+
+/// A problem that stands, or stood until a moment ago. Times are
+/// seconds since 1970.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProblemRow {
+    pub key: String,
+    pub about: String,
+    pub worker_id: Option<i64>,
+    pub text: String,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    /// When a message said that it appeared, if one has.
+    pub announced_at: Option<i64>,
+    pub reminded_at: Option<i64>,
+}
+
+/// What a look at the problems changes, all at once.
+#[derive(Debug, Default, PartialEq)]
+pub struct AlertChanges {
+    /// Problems seen now: key, about, worker, text.
+    pub seen: Vec<(String, String, Option<i64>, String)>,
+    /// Problems that are over.
+    pub gone: Vec<String>,
+    pub announced: Vec<String>,
+    pub reminded: Vec<String>,
+    /// Messages to send: the webhook and the body.
+    pub messages: Vec<(String, String)>,
+}
+
+/// A message that has yet to reach its webhook.
+#[derive(Debug, Clone)]
+pub struct AlertMessage {
+    pub id: i64,
+    pub webhook: String,
+    pub body: String,
+    pub created_at: i64,
+    pub next_try_at: i64,
+    pub tries: i64,
+    pub error: String,
 }
 
 /// Jobs that wait for one kind of worker.
@@ -2183,6 +2267,239 @@ impl Db {
         })
     }
 
+    /// Keeps the summary of an hour of the system, and forgets those
+    /// older than `kept` seconds.
+    pub fn add_health_hour(&self, hour: i64, sample: &str, kept: i64) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO health_hours (hour, sample) VALUES ($1, $2)
+                 ON CONFLICT (hour) DO NOTHING",
+                &[hour.into(), sample.into()],
+            )?;
+            c.execute(
+                "DELETE FROM health_hours WHERE hour < $1",
+                &[(hour - kept).into()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The summaries of the hours kept, oldest first.
+    pub fn health_hours(&self) -> Result<Vec<String>, Error> {
+        self.with(|c| {
+            c.query("SELECT sample FROM health_hours ORDER BY hour", &[])?
+                .iter()
+                .map(|row| Ok(row.text(0)?.to_string()))
+                .collect()
+        })
+    }
+
+    /// Keeps one sample of each machine, given as a JSON array of
+    /// `[machine, sample]` pairs, and forgets samples older than `kept`
+    /// seconds.
+    pub fn add_machine_samples(&self, at: i64, pairs: &str, kept: i64) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO machine_samples (machine, at, sample)
+                 SELECT pair->>0, $1, pair->>1 FROM json_array_elements($2::json) pair
+                 ON CONFLICT (machine, at) DO NOTHING",
+                &[at.into(), pairs.into()],
+            )?;
+            c.execute(
+                "DELETE FROM machine_samples WHERE at < $1",
+                &[(at - kept).into()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The samples of one machine, oldest first: when, and the sample.
+    pub fn machine_samples(&self, machine: &str) -> Result<Vec<(i64, String)>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT at, sample FROM machine_samples WHERE machine = $1 ORDER BY at",
+                &[machine.into()],
+            )?
+            .iter()
+            .map(|row| Ok((row.int(0)?, row.text(1)?.to_string())))
+            .collect()
+        })
+    }
+
+    /// The samples of every machine from `from` until before `until`:
+    /// the machine and the sample, a machine's together.
+    pub fn machine_samples_between(
+        &self,
+        from: i64,
+        until: i64,
+    ) -> Result<Vec<(String, String)>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT machine, sample FROM machine_samples
+                 WHERE at >= $1 AND at < $2 ORDER BY machine, at",
+                &[from.into(), until.into()],
+            )?
+            .iter()
+            .map(|row| Ok((row.text(0)?.to_string(), row.text(1)?.to_string())))
+            .collect()
+        })
+    }
+
+    /// Keeps the summary of an hour of each machine, given as a JSON
+    /// array of `[machine, sample]` pairs, and forgets those older than
+    /// `kept` seconds.
+    pub fn add_machine_hours(&self, hour: i64, pairs: &str, kept: i64) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO machine_hours (machine, hour, sample)
+                 SELECT pair->>0, $1, pair->>1 FROM json_array_elements($2::json) pair
+                 ON CONFLICT (machine, hour) DO NOTHING",
+                &[hour.into(), pairs.into()],
+            )?;
+            c.execute(
+                "DELETE FROM machine_hours WHERE hour < $1",
+                &[(hour - kept).into()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The summaries of the hours of one machine, oldest first.
+    pub fn machine_hours(&self, machine: &str) -> Result<Vec<(i64, String)>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT hour, sample FROM machine_hours WHERE machine = $1 ORDER BY hour",
+                &[machine.into()],
+            )?
+            .iter()
+            .map(|row| Ok((row.int(0)?, row.text(1)?.to_string())))
+            .collect()
+        })
+    }
+
+    /// The problems that stand or stood until a moment ago.
+    pub fn problem_rows(&self) -> Result<Vec<ProblemRow>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT key, about, worker_id, text, first_seen, last_seen,
+                        announced_at, reminded_at
+                 FROM problems ORDER BY first_seen, key",
+                &[],
+            )?
+            .iter()
+            .map(|row| {
+                Ok(ProblemRow {
+                    key: row.text(0)?.to_string(),
+                    about: row.text(1)?.to_string(),
+                    worker_id: row.opt_int(2)?,
+                    text: row.text(3)?.to_string(),
+                    first_seen: row.int(4)?,
+                    last_seen: row.int(5)?,
+                    announced_at: row.opt_int(6)?,
+                    reminded_at: row.opt_int(7)?,
+                })
+            })
+            .collect()
+        })
+    }
+
+    /// Writes what a look at the problems changed, with the messages
+    /// that follow from it, in one transaction: a message is queued if
+    /// and only if the change it tells of is kept.
+    pub fn apply_alert_changes(&self, now: i64, changes: &AlertChanges) -> Result<(), Error> {
+        self.with(|c| {
+            c.transaction(|c| {
+                for (key, about, worker_id, text) in &changes.seen {
+                    c.execute(
+                        "INSERT INTO problems (key, about, worker_id, text, first_seen, last_seen)
+                         VALUES ($1, $2, $3, $4, $5, $5)
+                         ON CONFLICT (key) DO UPDATE
+                         SET about = $2, worker_id = $3, text = $4, last_seen = $5",
+                        &[
+                            key.into(),
+                            about.into(),
+                            (*worker_id).into(),
+                            text.into(),
+                            now.into(),
+                        ],
+                    )?;
+                }
+                for key in &changes.gone {
+                    c.execute("DELETE FROM problems WHERE key = $1", &[key.into()])?;
+                }
+                for key in &changes.announced {
+                    c.execute(
+                        "UPDATE problems SET announced_at = $2 WHERE key = $1",
+                        &[key.into(), now.into()],
+                    )?;
+                }
+                for key in &changes.reminded {
+                    c.execute(
+                        "UPDATE problems SET reminded_at = $2 WHERE key = $1",
+                        &[key.into(), now.into()],
+                    )?;
+                }
+                for (webhook, body) in &changes.messages {
+                    c.execute(
+                        "INSERT INTO alert_messages (webhook, body, created_at, next_try_at)
+                         VALUES ($1, $2, $3, $3)",
+                        &[webhook.into(), body.into(), now.into()],
+                    )?;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    /// The messages that have yet to reach their webhooks, oldest first.
+    pub fn alert_messages(&self) -> Result<Vec<AlertMessage>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT id, webhook, body, created_at, next_try_at, tries, error
+                 FROM alert_messages ORDER BY id LIMIT 1000",
+                &[],
+            )?
+            .iter()
+            .map(|row| {
+                Ok(AlertMessage {
+                    id: row.int(0)?,
+                    webhook: row.text(1)?.to_string(),
+                    body: row.text(2)?.to_string(),
+                    created_at: row.int(3)?,
+                    next_try_at: row.int(4)?,
+                    tries: row.int(5)?,
+                    error: row.text(6)?.to_string(),
+                })
+            })
+            .collect()
+        })
+    }
+
+    /// Forgets a message: it was delivered, or given up on.
+    pub fn drop_alert_message(&self, id: i64) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute("DELETE FROM alert_messages WHERE id = $1", &[id.into()])?;
+            Ok(())
+        })
+    }
+
+    /// Notes that a message could not be delivered, and when to try again.
+    pub fn alert_message_failed(
+        &self,
+        id: i64,
+        next_try_at: i64,
+        error: &str,
+    ) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE alert_messages SET tries = tries + 1, next_try_at = $2, error = $3
+                 WHERE id = $1",
+                &[id.into(), next_try_at.into(), error.into()],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Marks a worker as draining: it is given no more jobs, and is told
     /// to shut down the next time it asks for one. Returns `false` when
     /// there is no such worker. Draining a worker twice is not an error.
@@ -2208,7 +2525,8 @@ impl Db {
                              WHERE j.state = 'running' AND j.worker_id = w.id),
                             extract(epoch FROM now() - w.last_seen_at)::bigint,
                             w.replaced, w.health,
-                            extract(epoch FROM now() - w.health_at)::bigint
+                            extract(epoch FROM now() - w.health_at)::bigint,
+                            w.identity
                      FROM workers w JOIN worker_tokens t ON t.id = w.token_id
                      WHERE NOT t.revoked
                      ORDER BY w.id DESC"
@@ -2232,6 +2550,7 @@ impl Db {
                     replaced: row.bool(11)?,
                     health: row.get(12).map(str::to_string),
                     health_seconds: row.opt_int(13)?,
+                    identity: row.text(14)?.to_string(),
                 })
             })
             .collect()

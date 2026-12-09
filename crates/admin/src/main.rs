@@ -34,6 +34,12 @@ Commands:
       Stops a worker cleanly. It finishes the job it is running, takes no
       more, and exits with status 0. A worker that is started
       again registers as a new worker and takes jobs as usual.
+  alerts
+      Lists the problems the coordinator knows of and whether each has
+      been announced, and for each alert webhook how many messages wait.
+  test-alert
+      Sends a test event to every alert webhook now and says how each
+      answered. The exit status is 1 if any did not take it.
   create-admin-token --name <text>
       Issues another admin token and prints it. Give each person or
       service its own, so that the coordinator's log says who did what.
@@ -518,6 +524,88 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                 );
             }
             Ok(ExitCode::SUCCESS)
+        }
+        "alerts" => {
+            let (options, positional) = parse_args(args, &[])?;
+            only_options(&options, &[])?;
+            if !positional.is_empty() {
+                return Err(format!("unexpected argument {:?}", positional[0]));
+            }
+            let reply = admin.json("GET", "/admin/v1/alerts", None)?;
+            let list = |key: &str| reply.get(key).and_then(Value::as_array).unwrap_or(&[]);
+            let number = |value: &Value, key: &str| value.get(key).and_then(Value::as_i64);
+            println!(
+                "A problem is announced after {} seconds and cleared after {} seconds.",
+                number(&reply, "announce_after_seconds").unwrap_or(0),
+                number(&reply, "clear_after_seconds").unwrap_or(0)
+            );
+            if list("webhooks").is_empty() {
+                println!("No alert webhook is set: nobody is told.");
+            }
+            for webhook in list("webhooks") {
+                let text = |key: &str| webhook.get(key).and_then(Value::as_str).unwrap_or("");
+                match number(webhook, "messages_waiting").unwrap_or(0) {
+                    0 => println!("webhook at {}: nothing waits", text("host")),
+                    waiting => println!(
+                        "webhook at {}: {waiting} message(s) wait, the oldest for {} seconds; last error: {}",
+                        text("host"),
+                        number(webhook, "oldest_waiting_seconds").unwrap_or(0),
+                        text("last_error")
+                    ),
+                }
+            }
+            if list("problems").is_empty() {
+                println!("No problems.");
+            }
+            for problem in list("problems") {
+                let text = |key: &str| problem.get(key).and_then(Value::as_str).unwrap_or("");
+                println!(
+                    "{}  since {}  {}{}\n    {}",
+                    text("id"),
+                    text("since"),
+                    match problem.get("announced_at").and_then(Value::as_str) {
+                        Some(at) => format!("announced {at}"),
+                        None => "not announced yet".to_string(),
+                    },
+                    if problem.get("standing") == Some(&Value::Bool(true)) {
+                        ""
+                    } else {
+                        ", no longer seen"
+                    },
+                    text("text")
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "test-alert" => {
+            let (options, positional) = parse_args(args, &[])?;
+            only_options(&options, &[])?;
+            if !positional.is_empty() {
+                return Err(format!("unexpected argument {:?}", positional[0]));
+            }
+            let reply = admin.json("POST", "/admin/v1/alerts/test", None)?;
+            let webhooks = reply
+                .get("webhooks")
+                .and_then(Value::as_array)
+                .unwrap_or(&[]);
+            if webhooks.is_empty() {
+                return Err("the coordinator has no alert webhook; give it --alert-url".to_string());
+            }
+            let mut failed = false;
+            for webhook in webhooks {
+                let text = |key: &str| webhook.get(key).and_then(Value::as_str).unwrap_or("");
+                if webhook.get("delivered") == Some(&Value::Bool(true)) {
+                    println!("webhook at {}: took the test event", text("host"));
+                } else {
+                    failed = true;
+                    println!("webhook at {}: {}", text("host"), text("error"));
+                }
+            }
+            Ok(if failed {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            })
         }
         "drain-worker" => {
             let (options, positional) = parse_args(args, &[])?;

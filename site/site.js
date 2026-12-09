@@ -528,7 +528,9 @@ async function workers() {
       : (health.cpu_percent !== null && health.cpu_percent !== undefined ? `${Math.round(health.cpu_percent)}%` : '');
     const problems = worker.problems || [];
     return el('tr', {},
-      el('td', { text: worker.name }),
+      el('td', {}, worker.machine
+        ? el('a', { href: `worker.html?machine=${encodeURIComponent(worker.machine)}`, text: worker.name })
+        : worker.name),
       el('td', { class: 'n', text: String(worker.worker_id) }),
       el('td', { text: worker.pool }),
       el('td', { text: `${worker.os}/${worker.arch}` }),
@@ -550,7 +552,7 @@ async function workers() {
         el('th', { scope: 'col', class: 'n', text: 'Load' }), el('th', { scope: 'col', class: 'n', text: 'Memory available' }),
         'Disks', 'Last call', 'Problems'], rows)
         : el('p', { class: 'note', text: 'No worker has called in the last hour.' }),
-      el('p', { class: 'note', text: `A worker is shown as silent when it has not called for ${silentAfter} seconds, and is dropped from the list after an hour. A worker that starts again takes the place of its earlier entry. Load is the load average over a minute beside the number of processors, or the share of the processors in use where the system has no load average.` })),
+      el('p', { class: 'note', text: `A worker is shown as silent when it has not called for ${silentAfter} seconds, and is dropped from the list after an hour. A worker that starts again takes the place of its earlier entry. Load is the load average over a minute beside the number of processors, or the share of the processors in use where the system has no load average. The name of a worker leads to the history of its machine.` })),
   ];
 }
 
@@ -570,62 +572,125 @@ function clock(seconds) {
   return new Date(seconds * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
-/** One measure over the day: a line from zero, the newest value in words,
- * and the value under the pointer. `points` are [time, value] pairs. */
-function chart(title, points, format, interval) {
+/** A time some days back: the date and the hour. */
+function dayClock(seconds) {
+  return new Date(seconds * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+/** One measure over time: a line from zero, the newest value in words,
+ * and the value under the pointer. `points` are [time, value] pairs. A
+ * value may also be the lowest, the mean and the highest of a stretch
+ * of time: the line is then the mean, over a band from lowest to highest.
+ * `time` puts a time in words. */
+function chart(title, points, format, interval, time = clock) {
   const W = 300;
   const H = 72;
-  const known = points.filter((point) => point[1] !== null && point[1] !== undefined);
+  const known = points
+    .filter((point) => point[1] !== null && point[1] !== undefined)
+    .map(([at, value]) => (Array.isArray(value)
+      ? { at, value: value[1], low: value[0], high: value[2], band: true }
+      : { at, value, low: value, high: value, band: false }));
+  const told = (point) => (point.band && point.low !== point.high
+    ? `${format(point.value)} (${format(point.low)} to ${format(point.high)})` : format(point.value));
   const figure = el('figure', { class: 'panel chart' });
   const latest = known.length ? known[known.length - 1] : null;
   figure.append(el('figcaption', {},
     el('span', { class: 'label', text: title }),
-    el('span', { class: 'value', text: latest ? format(latest[1]) : 'no samples' })));
+    el('span', { class: 'value', text: latest ? format(latest.value) : 'no samples' })));
   if (known.length < 2) return figure;
-  const first = known[0][0];
-  const last = Math.max(latest[0], first + 1);
-  const top = Math.max(...known.map((point) => point[1])) || 1;
-  const x = (time) => ((time - first) / (last - first)) * W;
+  const first = known[0].at;
+  const last = Math.max(latest.at, first + 1);
+  const top = Math.max(...known.map((point) => point.high)) || 1;
+  const x = (at) => ((at - first) / (last - first)) * W;
   const y = (value) => H - 1 - (value / top) * (H - 6);
   // A gap in the samples, when the coordinator was stopped, is a gap in the line.
-  let path = '';
+  const runs = [];
   let before = null;
-  for (const [time, value] of known) {
-    path += `${before !== null && time - before <= interval * 3 ? 'L' : 'M'}${x(time).toFixed(1)} ${y(value).toFixed(1)}`;
-    before = time;
+  for (const point of known) {
+    if (before === null || point.at - before > interval * 3) runs.push([]);
+    runs[runs.length - 1].push(point);
+    before = point.at;
   }
+  const spot = (at, value) => `${x(at).toFixed(1)} ${y(value).toFixed(1)}`;
   const plot = svg('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', role: 'img',
-    'aria-label': `${title}: now ${format(latest[1])}, at most ${format(top)} since ${clock(first)}` });
+    'aria-label': `${title}: now ${format(latest.value)}, at most ${format(top)} since ${time(first)}` });
   plot.append(svg('line', { class: 'base', x1: 0, x2: W, y1: H - 1, y2: H - 1 }));
-  plot.append(svg('path', { class: 'line', d: path }));
+  if (known.some((point) => point.band)) {
+    plot.append(svg('path', { class: 'band', d: runs.map((run) =>
+      `M${run.map((point) => spot(point.at, point.high)).join('L')}L${run.slice().reverse().map((point) => spot(point.at, point.low)).join('L')}Z`).join('') }));
+  }
+  plot.append(svg('path', { class: 'line', d: runs.map((run) => `M${run.map((point) => spot(point.at, point.value)).join('L')}`).join('') }));
   const cross = svg('line', { class: 'cross', y1: 0, y2: H, x1: 0, x2: 0, visibility: 'hidden' });
   plot.append(cross);
-  const told = el('span', { class: 'told quiet', text: `0 to ${format(top)}` });
-  const rest = told.textContent;
+  const under = el('span', { class: 'told quiet', text: `0 to ${format(top)}` });
+  const rest = under.textContent;
   const point = (event) => {
     const box = plot.getBoundingClientRect();
-    const time = first + ((event.clientX - box.left) / box.width) * (last - first);
+    const at = first + ((event.clientX - box.left) / box.width) * (last - first);
     let near = known[0];
-    for (const candidate of known) if (Math.abs(candidate[0] - time) < Math.abs(near[0] - time)) near = candidate;
-    cross.setAttribute('x1', x(near[0]));
-    cross.setAttribute('x2', x(near[0]));
+    for (const candidate of known) if (Math.abs(candidate.at - at) < Math.abs(near.at - at)) near = candidate;
+    cross.setAttribute('x1', x(near.at));
+    cross.setAttribute('x2', x(near.at));
     cross.setAttribute('visibility', 'visible');
-    told.textContent = `${clock(near[0])}: ${format(near[1])}`;
+    under.textContent = `${time(near.at)}: ${told(near)}`;
   };
   plot.addEventListener('pointermove', point);
   plot.addEventListener('pointerdown', point);
-  plot.addEventListener('pointerleave', () => { cross.setAttribute('visibility', 'hidden'); told.textContent = rest; });
+  plot.addEventListener('pointerleave', () => { cross.setAttribute('visibility', 'hidden'); under.textContent = rest; });
   figure.append(plot, el('div', { class: 'axis quiet' },
-    el('span', { text: clock(first) }), told, el('span', { text: clock(latest[0]) })));
+    el('span', { text: time(first) }), under, el('span', { text: time(latest.at) })));
   return figure;
 }
 
-const systemView = { numbers: false };
+/** The choice between the last day and the last 30 days. */
+function rangeButtons(view) {
+  return filterButtons('History', [['day', 'Last day'], ['month', 'Last 30 days']],
+    view.range, (value) => { view.range = value; refresh(); });
+}
+
+/** The mean of what a cell of history holds: a number, or the lowest,
+ * the mean and the highest. */
+function middle(value) {
+  return Array.isArray(value) ? value[1] : value;
+}
+
+/** The numbers of a history as a table, newest first: one row for each
+ * hour of a day of samples, or the mean of each day of 30 days of hours.
+ * `measures` are [title, index of the column, format]. */
+function historyTable(view, rows, measures, month) {
+  const groups = new Map();
+  for (const row of rows) {
+    const date = new Date(row[0] * 1000);
+    const key = month ? date.toDateString() : Math.floor(row[0] / 3600);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  const lines = [...groups.values()].reverse().map((group) => el('tr', {},
+    el('td', {}, month
+      ? new Date(group[0][0] * 1000).toLocaleDateString([], { month: 'short', day: 'numeric' })
+      : when(new Date(group[group.length - 1][0] * 1000).toISOString())),
+    measures.map(([, index, format]) => {
+      // A day is the mean of its hours; an hour is its newest sample.
+      const values = (month ? group : group.slice(-1)).map((row) => middle(row[index]))
+        .filter((value) => value !== null && value !== undefined);
+      return el('td', { class: 'n', text: values.length ? format(values.reduce((a, b) => a + b, 0) / values.length) : '' });
+    })));
+  const details = el('details', { class: 'panel', open: view.numbers },
+    el('summary', { text: month ? 'The numbers, the mean of each day' : 'The numbers, one row for each hour' }),
+    table(['Time', ...measures.map(([title]) => el('th', { scope: 'col', class: 'n', text: title }))], lines));
+  details.addEventListener('toggle', () => { view.numbers = details.open; });
+  return details;
+}
+
+const systemView = { numbers: false, range: 'day' };
 
 async function system() {
   const fetched = await fetchJson('data/health.json');
   if (!fetched) return [el('h1', { text: 'System' }), el('p', { class: 'note', text: 'Nothing is published yet.' })];
-  const { problems, current, history } = fetched.value;
+  const { problems, current } = fetched.value;
+  const month = systemView.range === 'month';
+  const monthly = month ? await fetchJson('data/health-month.json') : null;
+  const history = monthly ? monthly.value : fetched.value.history;
   const parts = [el('h1', { text: 'System' })];
   parts.push(el('section', { class: 'panel', 'aria-label': 'Problems' },
     el('div', { class: 'head' }, el('h2', { text: 'Problems' }),
@@ -659,7 +724,7 @@ async function system() {
       fact('Workers', `${count(current.workers.online)} online, ${count(current.workers.silent)} silent`),
       fact('Jobs waiting to be published', count(current.publisher.jobs_waiting))))));
   parts.push(el('p', { class: 'note' }, 'Sampled ', when(new Date(current.at * 1000).toISOString()),
-    `, and every ${span(history.interval_seconds)}. The problems above are worked out each time the state is published.`));
+    `, and every ${span(fetched.value.history.interval_seconds)}. The problems above are worked out each time the state is published.`));
 
   const column = (name) => history.columns.indexOf(name);
   const series = (name) => history.rows.map((row) => [row[0], row[column(name)]]);
@@ -678,28 +743,95 @@ async function system() {
     ['Database answer time', 'database_round_trip_ms', (n) => `${n.toFixed(1)} ms`],
     ['Jobs waiting to be published', 'jobs_waiting_to_publish', whole],
   ];
-  parts.push(el('h2', { text: 'The last day' }),
-    el('section', { class: 'charts', 'aria-label': 'The last day' },
-      charts.map(([title, name, format]) => chart(title, series(name), format, history.interval_seconds))));
-
-  // The same numbers as a table: one row for each hour, newest first.
-  const hourly = [];
-  let hour = null;
-  for (let i = history.rows.length - 1; i >= 0; i -= 1) {
-    const at = Math.floor(history.rows[i][0] / 3600);
-    if (at !== hour) { hourly.push(history.rows[i]); hour = at; }
+  parts.push(el('div', { class: 'head' }, el('h2', { text: month ? 'The last 30 days' : 'The last day' }),
+    el('div', { class: 'right' }, rangeButtons(systemView))));
+  if (month) {
+    parts.push(el('p', { class: 'note', text: history.rows.length
+      ? 'Each point is an hour: the line is the mean of the hour, over a band from its lowest to its highest sample.'
+      : 'No hour has been summarized yet. The first appears when the hour the coordinator started in is over.' }));
   }
-  const details = el('details', { class: 'panel', open: systemView.numbers },
-    el('summary', { text: 'The numbers, one row for each hour' }),
-    table(['Time', ...charts.map(([title]) => el('th', { scope: 'col', class: 'n', text: title }))],
-      hourly.map((row) => el('tr', {},
-        el('td', {}, when(new Date(row[0] * 1000).toISOString())),
-        charts.map(([, name, format]) => {
-          const value = row[column(name)];
-          return el('td', { class: 'n', text: value === null || value === undefined ? '' : format(value) });
-        })))));
-  details.addEventListener('toggle', () => { systemView.numbers = details.open; });
-  parts.push(details);
+  parts.push(el('section', { class: 'charts', 'aria-label': month ? 'The last 30 days' : 'The last day' },
+    charts.map(([title, name, format]) => chart(title, series(name), format, history.interval_seconds, month ? dayClock : clock))));
+  parts.push(historyTable(systemView, history.rows,
+    charts.map(([title, name, format]) => [title, column(name), format]), month));
+  return parts;
+}
+
+// ---------------------------------------------------------------------
+// The page of one worker's machine
+// ---------------------------------------------------------------------
+
+const workerView = { numbers: false, range: 'day' };
+
+async function worker() {
+  const machine = query.get('machine');
+  if (!machine || !/^[0-9a-f]{16}$/.test(machine)) {
+    return [el('h1', { text: 'Worker' }), el('p', { class: 'note', text: 'The address names no worker.' })];
+  }
+  const month = workerView.range === 'month';
+  const [list, fetched] = await Promise.all([
+    fetchJson('data/workers.json'),
+    fetchJson(`data/machines/${machine}/${month ? 'month' : 'day'}.json`),
+  ]);
+  const now = list ? list.value.workers.find((entry) => entry.machine === machine) : null;
+  if (!fetched && !now) {
+    return [el('h1', { text: 'Worker' }), el('p', { class: 'note', text: 'Nothing is published about this worker.' })];
+  }
+  const about = now || fetched.value;
+  document.title = `Worker ${about.name}`;
+  const parts = [el('div', { class: 'head' }, el('h1', { text: about.name }),
+    now ? statePill(now.state) : pill('not listed', 'idle'),
+    el('span', { class: 'quiet', text: `pool ${about.pool}, ${about.os}/${about.arch}${now ? `, worker ${now.worker_id}` : ''}` }),
+    el('a', { class: 'right', href: 'workers.html', text: 'All workers' }))];
+  if (now) {
+    const health = now.health || {};
+    const fact = (label, value) => [el('dt', { text: label }), el('dd', {}, value)];
+    const problems = now.problems || [];
+    parts.push(el('section', { class: 'tiles', 'aria-label': 'Now' },
+      el('div', { class: 'panel' }, el('h2', { text: 'Now' }), el('dl', {},
+        fact('Job', now.job_id ? jobLink(now.job_id) : 'none'),
+        fact('Last call', when(now.last_seen_at)),
+        fact('Registered', when(now.registered_at)))),
+      el('div', { class: 'panel' }, el('h2', { text: 'Its machine' }), el('dl', {},
+        fact('Load', health.load1 !== null && health.load1 !== undefined ? `${health.load1.toFixed(2)}${health.cpus ? ` on ${health.cpus} processors` : ''}`
+          : (health.cpu_percent !== null && health.cpu_percent !== undefined ? `${Math.round(health.cpu_percent)}% of the processors` : 'not known')),
+        fact('Memory available', health.memory_total_bytes ? `${bytes(health.memory_available_bytes)} of ${bytes(health.memory_total_bytes)}` : 'not known'),
+        fact('Disks', (health.disks || []).length ? (health.disks || []).map((disk) => el('div', {},
+          el('span', { class: 'mono', text: disk.path }), ` ${fullPercent(disk)}% full, ${bytes(disk.free_bytes)} left`)) : 'not known'))),
+      el('div', { class: 'panel', 'aria-label': 'Problems' },
+        el('div', { class: 'head' }, el('h2', { text: 'Problems' }),
+          problems.length ? pill(plural(problems.length, 'problem', 'problems'), 'bad') : pill('None', 'ok')),
+        problems.length ? el('ul', { class: 'problems' }, problems.map((text) => el('li', { text })))
+          : el('p', { class: 'note', text: 'Nothing is wrong with this worker, as far as it is measured.' }))));
+  } else {
+    parts.push(el('p', { class: 'note', text: 'This worker is not in the list of workers: it has not called for an hour, or it was stopped. What follows is the last history published for it.' }));
+  }
+  parts.push(el('div', { class: 'head' }, el('h2', { text: month ? 'The last 30 days' : 'The last day' }),
+    el('div', { class: 'right' }, rangeButtons(workerView))));
+  if (!fetched || !fetched.value.rows.length) {
+    parts.push(el('p', { class: 'note', text: month
+      ? 'No hour has been summarized for this worker yet. The first appears when an hour in which it called is over.'
+      : 'No history is published for this worker yet.' }));
+    return parts;
+  }
+  const history = fetched.value;
+  const measures = [];
+  history.columns.forEach((name, index) => {
+    if (name === 'load1') measures.push(['Load', index, (n) => n.toFixed(2)]);
+    else if (name === 'cpu_percent') measures.push(['Processors in use', index, (n) => `${Math.round(n)}%`]);
+    else if (name === 'memory_available_bytes') measures.push(['Memory available', index, bytes]);
+    else if (name.startsWith('disk_free_bytes:')) measures.push([`Disk left on ${name.slice('disk_free_bytes:'.length)}`, index, bytes]);
+  });
+  // A measure this machine never gave has no chart.
+  const given = measures.filter(([, index]) => history.rows.some((row) => row[index] !== null && row[index] !== undefined));
+  parts.push(el('p', { class: 'note' }, month
+    ? 'Each point is an hour: the line is the mean of the hour, over a band from its lowest to its highest sample. '
+    : `One sample every ${span(history.interval_seconds)}. `,
+  'Written ', when(history.written_at), '; the history is written every few minutes, so it is behind what is shown above.'));
+  parts.push(el('section', { class: 'charts', 'aria-label': month ? 'The last 30 days' : 'The last day' },
+    given.map(([title, index, format]) => chart(title, history.rows.map((row) => [row[0], row[index]]), format,
+      history.interval_seconds, month ? dayClock : clock))));
+  parts.push(historyTable(workerView, history.rows, given, month));
   return parts;
 }
 
@@ -707,7 +839,7 @@ async function system() {
 // Drawing and refreshing
 // ---------------------------------------------------------------------
 
-const pages = { index: home, distribution, jobs, job, workers, system };
+const pages = { index: home, distribution, jobs, job, workers, system, worker };
 let drawing = false;
 let refreshSeconds = ['system', 'workers'].includes(document.body.dataset.page) ? HEALTH_REFRESH_SECONDS : REFRESH_SECONDS;
 let timer = null;

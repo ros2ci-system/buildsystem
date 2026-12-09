@@ -77,6 +77,30 @@ option, so that the password does not show in the process list.
                              /v1/metrics, as http://collector:4318. If the
                              CI_OTLP_AUTHORIZATION environment variable is
                              set, it is sent as the Authorization header.
+  --alert-url <url>          Tell this webhook when something is wrong and
+                             when it is right again: an HTTP POST of one
+                             JSON document. May be given more than once.
+                             If the CI_ALERT_AUTHORIZATION environment
+                             variable is set, it is sent as the
+                             Authorization header. If CI_ALERT_SECRET is
+                             set, the X-Ros2ci-Signature header holds
+                             sha256= and the HMAC-SHA256 of the body under
+                             that secret, in hexadecimal.
+  --alert-after-seconds <n>  How long a problem stands before it is
+                             announced. Default 60.
+  --alert-clear-after-seconds <n>
+                             How long a problem is gone before it is
+                             announced as cleared. Default 60.
+  --alert-remind-seconds <n> How often a problem that still stands is
+                             announced again; 0 for never. Default 86400.
+  --alert-alive-seconds <n>  Also send an alive event this often, so that
+                             the receiver can tell when the coordinator
+                             has stopped; 0 for never. Default 0.
+  --site-url <url>           The public address of the site, sent with
+                             every alert.
+  --machine-history-seconds <n>
+                             How often the history of each worker's
+                             machine is published. Default 300.
   --lease-seconds <n>        How long a job stays claimed without a Report.
                              Default 60.
   --report-interval-seconds <n>
@@ -110,6 +134,11 @@ struct Options {
     site_dir: Option<PathBuf>,
     health_interval: u64,
     otlp_url: Option<String>,
+    alert_urls: Vec<String>,
+    /// after, clear after, remind, alive
+    alert_numbers: [i64; 4],
+    site_url: Option<String>,
+    machine_history: u64,
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
@@ -129,6 +158,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut site_dir = None;
     let mut health_interval = 60;
     let mut otlp_url = None;
+    let mut alert_urls = Vec::new();
+    let mut alert_numbers = [60i64, 60, 86400, 0];
+    let mut site_url = None;
+    let mut machine_history = 300;
     // lease, report interval, claim interval, max failures, backoff
     let mut numbers = [60i64, 10, 3, 3, 30];
     let mut iter = args.iter();
@@ -144,7 +177,20 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 .filter(|n| *n > 0)
                 .ok_or_else(|| format!("{arg} needs a positive whole number"))
         };
+        let or_zero = |text: String| {
+            text.parse::<i64>()
+                .ok()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| format!("{arg} needs a whole number that is not negative"))
+        };
         match arg.as_str() {
+            "--alert-url" => alert_urls.push(value()?),
+            "--alert-after-seconds" => alert_numbers[0] = or_zero(value()?)?,
+            "--alert-clear-after-seconds" => alert_numbers[1] = or_zero(value()?)?,
+            "--alert-remind-seconds" => alert_numbers[2] = or_zero(value()?)?,
+            "--alert-alive-seconds" => alert_numbers[3] = or_zero(value()?)?,
+            "--site-url" => site_url = Some(value()?),
+            "--machine-history-seconds" => machine_history = number(value()?)? as u64,
             "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
             "--worker-listen" => worker_listen = value()?,
             "--admin-listen" => admin_listen = value()?,
@@ -195,6 +241,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         site_dir,
         health_interval,
         otlp_url,
+        alert_urls,
+        alert_numbers,
+        site_url,
+        machine_history,
         settings_numbers: numbers,
     })
 }
@@ -265,6 +315,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Some(api::publish::Publisher::new(
                 client,
                 Duration::from_secs(options.publish_interval),
+                Duration::from_secs(options.machine_history),
             ))
         }
         None => None,
@@ -282,8 +333,23 @@ fn run(args: &[String]) -> Result<(), String> {
         None => None,
     };
 
+    let [alert_after, alert_clear_after, alert_remind, alert_alive] = options.alert_numbers;
+    let alerts = api::alerts::Alerts::new(
+        &forges,
+        &options.alert_urls,
+        alert_after,
+        alert_clear_after,
+        alert_remind,
+        alert_alive,
+        options.site_url.clone(),
+        std::env::var("CI_ALERT_AUTHORIZATION").ok(),
+        std::env::var("CI_ALERT_SECRET").ok(),
+    )
+    .map_err(|e| format!("--alert-url: {e}"))?;
+
     let [lease, report, claim, max_failures, backoff] = options.settings_numbers;
     let coordinator = Arc::new(Coordinator {
+        alerts,
         health: api::health::Health::new(
             options.data_dir.clone(),
             Duration::from_secs(options.health_interval),
@@ -432,6 +498,30 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         });
     }
+    {
+        // The problems are kept whether or not anyone is told of them.
+        let coordinator = Arc::clone(&coordinator);
+        let interval = coordinator.alerts.step_interval();
+        for webhook in &coordinator.alerts.webhooks {
+            eprintln!("alerts go to the webhook at {}", webhook.host);
+        }
+        thread::spawn(move || {
+            let mut last_error = String::new();
+            loop {
+                let started = std::time::Instant::now();
+                match coordinator.alert_step() {
+                    Ok(()) => last_error.clear(),
+                    // The same trouble at every step is said once.
+                    Err(message) if message != last_error => {
+                        eprintln!("alerts: {message}");
+                        last_error = message;
+                    }
+                    Err(_) => {}
+                }
+                thread::sleep(interval.saturating_sub(started.elapsed()));
+            }
+        });
+    }
     if coordinator.publisher.is_some() {
         let coordinator = Arc::clone(&coordinator);
         let interval = Duration::from_secs(options.publish_interval);
@@ -439,7 +529,23 @@ fn run(args: &[String]) -> Result<(), String> {
             let mut last_error = String::new();
             loop {
                 let started = std::time::Instant::now();
-                match coordinator.publish_step() {
+                let result = coordinator.publish_step();
+                match &result {
+                    Ok(_) => coordinator.health.published_at.store(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs() as i64),
+                        std::sync::atomic::Ordering::Relaxed,
+                    ),
+                    Err(message) => {
+                        *coordinator
+                            .health
+                            .publish_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = message.clone();
+                    }
+                }
+                match result {
                     Ok(done) => {
                         if !last_error.is_empty() {
                             eprintln!("publisher: publishing again");

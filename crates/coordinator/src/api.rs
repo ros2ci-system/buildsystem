@@ -26,6 +26,7 @@ use ci_protocol::{
 
 use crate::db::{self, Artifact, Db, Requeue, Worker};
 
+pub mod alerts;
 mod archive;
 pub mod health;
 pub mod publish;
@@ -74,6 +75,8 @@ pub struct Coordinator {
     pub publisher: Option<publish::Publisher>,
     /// How the coordinator, PostgreSQL and the workers are doing.
     pub health: health::Health,
+    /// Whom to tell when something is wrong, and how soon.
+    pub alerts: alerts::Alerts,
 }
 
 /// An error reply: a status and a message for the caller.
@@ -627,6 +630,8 @@ impl Coordinator {
                 eprintln!("admin {admin:?}: draining worker {id}");
                 Ok(json_ok(Value::object([("draining", Value::Bool(true))])))
             }
+            ("GET", ["admin", "v1", "alerts"]) => self.alert_status(),
+            ("POST", ["admin", "v1", "alerts", "test"]) => self.alert_test(&admin, request),
             ("GET", ["admin", "v1", "files"]) => self.list_stored_files(),
             ("PUT", ["admin", "v1", "files", name]) => self.put_stored_file(&admin, name, request),
             ("DELETE", ["admin", "v1", "files", name]) => {
