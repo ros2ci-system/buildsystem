@@ -80,6 +80,20 @@ fn index_part(format: Format, path: &str) -> (u8, &'static str) {
     }
 }
 
+/// The order the parts of an index are stored in. The tops come last,
+/// and the files of one top one after the other: a top and its
+/// signature are two objects, and a client that reads one of them
+/// before the change and the other after it refuses the index, so no
+/// other object is stored between them.
+fn store_order(format: Format, path: &str) -> (u8, String, u8) {
+    let (place, _) = index_part(format, path);
+    if place < 2 {
+        return (place, path.to_string(), 0);
+    }
+    let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
+    (2, directory.to_string(), place)
+}
+
 fn content_type(path: &str) -> &'static str {
     let name = path.rsplit('/').next().unwrap_or(path);
     match name.rsplit_once('.').map_or("", |(_, extension)| extension) {
@@ -301,7 +315,7 @@ impl Coordinator {
         let mut index = Vec::new();
         index_files(&stage_root, "", &mut index)
             .map_err(|e| format!("cannot read {}: {e}", stage_root.display()))?;
-        index.sort_by_key(|path| (index_part(repository.format, path).0, path.clone()));
+        index.sort_by_key(|path| store_order(repository.format, path));
         for path in &index {
             let file_path = stage_root.join(path);
             let body = fs::read(&file_path)
@@ -367,7 +381,7 @@ mod tests {
             "dists/resolute/Release",
             "dists/resolute/main/binary-amd64/by-hash/SHA256/00ff",
         ];
-        apt.sort_by_key(|path| (index_part(Format::Apt, path).0, path.to_string()));
+        apt.sort_by_key(|path| store_order(Format::Apt, path));
         assert_eq!(
             apt,
             [
@@ -381,16 +395,21 @@ mod tests {
         );
         let mut rpm = vec![
             "x86_64/repodata/repomd.xml",
+            "SRPMS/repodata/repomd.xml",
             "x86_64/repodata/repomd.xml.asc",
+            "SRPMS/repodata/repomd.xml.asc",
             "x86_64/repodata/00ff-primary.xml",
             "key.asc",
         ];
-        rpm.sort_by_key(|path| (index_part(Format::Rpm, path).0, path.to_string()));
+        rpm.sort_by_key(|path| store_order(Format::Rpm, path));
         assert_eq!(
             rpm,
             [
                 "x86_64/repodata/00ff-primary.xml",
                 "key.asc",
+                // Each signature directly before what it signs.
+                "SRPMS/repodata/repomd.xml.asc",
+                "SRPMS/repodata/repomd.xml",
                 "x86_64/repodata/repomd.xml.asc",
                 "x86_64/repodata/repomd.xml",
             ]

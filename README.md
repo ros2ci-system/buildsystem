@@ -323,6 +323,7 @@ the lines for apt and for dnf.
   the signed top. Until the top is replaced a client sees the stage as it
   was, and everything the old top names is still there. From then on it
   sees the new one, and everything that names is there already.
+  A top and its signature are stored one directly after the other.
 - **What is removed, and when.** After the top is replaced. A part of the
   index that the disk no longer holds is removed from the store too: the
   disk keeps superseded parts for an hour. A package file is removed an
@@ -352,7 +353,9 @@ the lines for apt and for dnf.
   that reads one of a pair before a change and the other after it finds
   that the signature does not fit, refuses the index, and has to ask
   again. This is so for any RPM repository that changes while it is read,
-  on disk as well; the stages people install from change seldom.
+  on disk as well; the stages people install from change seldom. The
+  job scripts in the configuration try `dnf` again when it fails, which
+  is what a build that reads a busy building stage needs.
 - **`--repo-listen` is unchanged.** It serves the same stages from the
   disk and can be used beside the store or without it.
 
@@ -369,6 +372,10 @@ server in front of it where a CDN would be (2026-12-09):
 | Builds that a stage stopped listing, in that run | 3,281 files a stage, kept in the store for the hour and still answered |
 | The full build at scale without and with every stage stored | 225 s and 256 s |
 | The pairs signed apart | 2 of 31,752 reads did not fit in the real run, 8 of 10,395 at scale |
+| Real dnf on AlmaLinux 10 reading the building stage at scale through a full build and a rebuild of everything, from the store and from `--repo-listen` in turn | From the store 3 of 1,490 reads failed, and each passed when tried again at once; from the disk none of 1,490 |
+| The same after each signature was stored directly before its file, where before all signatures of a repository went first | None of 1,777 reads failed from the store, none from the disk |
+| Real apt on Ubuntu 26.04 in the same two runs | None of 9,151 reads failed from the store, none from the disk |
+| The lines the Distribution page shows, run word for word in fresh Ubuntu 26.04 and AlmaLinux 10 containers | Both repositories read; a package installed with dnf |
 
 Not tested: a real CDN, a store
 other than Garage, a store far away, and repositories of real size (the

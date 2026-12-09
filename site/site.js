@@ -467,7 +467,7 @@ function readingPanel(distribution, redraw) {
         + `    | sudo tee /etc/apt/sources.list.d/${name}.list\nsudo apt-get update`
       : `sudo tee /etc/yum.repos.d/${name}.repo <<EOF\n[${name}]\nname=${name}\nbaseurl=${address}/\\$basearch\n`
         + `repo_gpgcheck=1\ngpgcheck=0\ngpgkey=${address}/key.asc\nEOF`;
-    blocks.push(el('div', { class: 'stack' },
+    blocks.push(el('div', { class: 'reading-block' },
       el('p', { class: 'note-plain' }, el('span', { class: 'mono', text: name }),
         ` (${target.read_as.format === 'apt' ? 'apt' : 'dnf'})`),
       el('pre', { class: 'console short', text })));
@@ -475,7 +475,7 @@ function readingPanel(distribution, redraw) {
   return el('details', { class: 'panel', open: reading.open ? '' : null,
     on: { toggle: (event) => { reading.open = event.target.open; } } },
   el('summary', { text: 'Read these repositories with apt or dnf' }),
-  el('div', { class: 'filters' }, el('span', { class: 'label', text: 'Stage' }),
+  el('div', { class: 'reading' }, el('div', { class: 'filters' }, el('span', { class: 'label', text: 'Stage' }),
     stages.map((name) => el('button', {
       type: 'button', class: 'round', 'aria-pressed': String(name === stage), text: name,
       on: { click: () => { reading.stage = name; reading.open = true; redraw(); } },
@@ -484,7 +484,7 @@ function readingPanel(distribution, redraw) {
     : stage === 'testing' ? 'Testing lists the last consistent set of builds that passed the health gate.'
       : 'Building lists every build as soon as it is published. It is for package builds; sets of packages in it need not fit together.' }),
   blocks,
-  el('p', { class: 'note', text: 'The index of each repository is signed; the packages are not signed one by one. dnf is set up accordingly.' }));
+  el('p', { class: 'note', text: 'The index of each repository is signed; the packages are not signed one by one. dnf is set up accordingly.' })));
 }
 
 const TARGET_HEADINGS = ['Target',

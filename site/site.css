@@ -215,3 +215,5 @@ button.choice[aria-pressed="true"] { background: var(--picked); color: var(--tex
 .panel > button { align-self: flex-start; }
 .filters.together { flex-wrap: nowrap; }
 [hidden] { display: none !important; }
+.reading { display: flex; flex-direction: column; gap: 12px; }
+.reading-block { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
