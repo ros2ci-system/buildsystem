@@ -17,7 +17,7 @@ use ci_json::Value;
 use ci_protocol::{JobDescription, Outcome};
 
 use super::repositories::place;
-use super::{int_field, is_label, json_ok, read_json, reject, str_field, Coordinator, Reject};
+use super::{did, int_field, is_label, json_ok, read_json, reject, str_field, Coordinator, Reject};
 use crate::db::{ArchivedRelease, Worker};
 
 /// What a source archive job calls the tarball and its description.
@@ -251,7 +251,10 @@ impl Coordinator {
                 if record != existing.record {
                     self.db
                         .complete_archive_record(rosdistro, repository, version, &record)?;
-                    eprintln!("admin {admin:?}: updated the record of {repository} {version}");
+                    did(
+                        admin,
+                        format_args!("updated the record of {repository} {version}"),
+                    );
                 }
                 return Ok(Response::json(200, record));
             }
@@ -297,9 +300,12 @@ impl Coordinator {
             .to_json(),
         };
         self.db.archive_release(&release, job_id, job.attempt)?;
-        eprintln!(
-            "admin {admin:?}: archived {repository} {version} of {rosdistro} from commit {commit} as {}",
-            tarball.sha256
+        did(
+            admin,
+            format_args!(
+                "archived {repository} {version} of {rosdistro} from commit {commit} as {}",
+                tarball.sha256
+            ),
         );
         Ok(Response::json(201, release.record))
     }

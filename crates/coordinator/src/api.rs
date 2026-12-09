@@ -29,7 +29,7 @@ use crate::db::{self, AdminToken, Artifact, Db, JobOrigin, Requeue, Worker};
 
 pub mod alerts;
 mod archive;
-mod control;
+pub mod control;
 pub mod health;
 pub mod publish;
 mod reconciler;
@@ -56,6 +56,11 @@ pub struct Settings {
     /// How many of the last records of main keep their builds stored,
     /// so that main can be set back to them.
     pub main_records_kept: i64,
+    /// The origin of the site, which alone may call the admin API from
+    /// a browser.
+    pub site_origin: Option<String>,
+    /// The address of the admin API as the site's visitors reach it.
+    pub api_url: Option<String>,
 }
 
 pub struct Coordinator {
@@ -83,6 +88,19 @@ pub struct Coordinator {
 
 /// An error reply: a status and a message for the caller.
 struct Reject(u16, String);
+
+thread_local! {
+    /// What the call this thread is answering has done, in words.
+    static DONE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Says in the log what a caller of the admin API did, and keeps it for
+/// the record of the call.
+fn did(who: &str, what: std::fmt::Arguments<'_>) {
+    let what = what.to_string();
+    eprintln!("admin {who:?}: {what}");
+    DONE.with(|done| done.borrow_mut().push(what));
+}
 
 impl From<DbError> for Reject {
     fn from(e: DbError) -> Reject {
@@ -590,7 +608,42 @@ impl Coordinator {
     // -----------------------------------------------------------------
 
     pub fn handle_admin(&self, request: &mut Request<'_>) -> Response {
-        to_response(self.route_admin(request))
+        // A page of the site calls from another origin, and a browser
+        // lets it only if the answer names that origin. No other origin
+        // is ever named.
+        let origin = request
+            .header("origin")
+            .filter(|origin| self.settings.site_origin.as_deref() == Some(*origin))
+            .map(str::to_string);
+        let mut response = if request.method == "OPTIONS" {
+            // What a browser asks before the call itself. It carries no
+            // token, so from anywhere but the site it is one more call
+            // without one.
+            match &origin {
+                Some(_) => {
+                    let mut response = Response::empty(204);
+                    response.headers = vec![
+                        ("Access-Control-Allow-Methods", "GET, POST".to_string()),
+                        (
+                            "Access-Control-Allow-Headers",
+                            "authorization, content-type".to_string(),
+                        ),
+                        ("Access-Control-Max-Age", "600".to_string()),
+                    ];
+                    response
+                }
+                None => to_response(Err(reject(401, "a token is required"))),
+            }
+        } else {
+            to_response(self.route_admin(request))
+        };
+        if let Some(origin) = origin {
+            response
+                .headers
+                .push(("Access-Control-Allow-Origin", origin));
+        }
+        response.headers.push(("Vary", "Origin".to_string()));
+        response
     }
 
     fn route_admin(&self, request: &mut Request<'_>) -> Result<Response, Reject> {
@@ -618,6 +671,7 @@ impl Coordinator {
 
         let path = request.path.clone();
         let method = request.method.clone();
+        DONE.with(|done| done.borrow_mut().clear());
         let result = control::check(class, control::needed(&method, &path_segments(&path)))
             .and_then(|()| self.route_admin_call(&caller, class, &path, request));
         // Who did what. A plain read is not kept.
@@ -626,7 +680,11 @@ impl Coordinator {
                 Ok(response) => response.status,
                 Err(Reject(status, _)) => *status,
             };
-            if let Err(e) = self.db.record_admin_call(&caller, &method, &path, status) {
+            let action = DONE.with(|done| done.borrow_mut().join("; "));
+            if let Err(e) = self
+                .db
+                .record_admin_call(&caller, &method, &path, status, &action)
+            {
                 eprintln!("error: recording a call of the admin API: {e}");
             }
         }
@@ -684,7 +742,7 @@ impl Coordinator {
                 if !self.db.revoke_admin_token(id)? {
                     return Err(reject(404, "no such token"));
                 }
-                eprintln!("admin {admin:?}: revoked admin token {id}");
+                did(admin, format_args!("revoked admin token {id}"));
                 Ok(json_ok(Value::object([("revoked", Value::Bool(true))])))
             }
             ("POST", ["admin", "v1", "worker-tokens"]) => self.create_worker_token(admin, request),
@@ -693,7 +751,7 @@ impl Coordinator {
                 if !self.db.revoke_worker_token(id)? {
                     return Err(reject(404, "no such token"));
                 }
-                eprintln!("admin {admin:?}: revoked worker token {id}");
+                did(admin, format_args!("revoked worker token {id}"));
                 Ok(json_ok(Value::object([("revoked", Value::Bool(true))])))
             }
             ("GET", ["admin", "v1", "workers"]) => self.list_workers(),
@@ -704,7 +762,7 @@ impl Coordinator {
                 if !self.db.drain_worker(id)? {
                     return Err(reject(404, "no such worker"));
                 }
-                eprintln!("admin {admin:?}: draining worker {id}");
+                did(admin, format_args!("draining worker {id}"));
                 Ok(json_ok(Value::object([("draining", Value::Bool(true))])))
             }
             ("GET", ["admin", "v1", "alerts"]) => self.alert_status(),
@@ -716,7 +774,7 @@ impl Coordinator {
                     return Err(reject(404, "no such stored file"));
                 }
                 let _ = fs::remove_file(self.stored_file_path(name));
-                eprintln!("admin {admin:?}: deleted stored file {name}");
+                did(admin, format_args!("deleted stored file {name}"));
                 Ok(json_ok(Value::object([("deleted", Value::Bool(true))])))
             }
             ("POST", ["admin", "v1", "jobs"]) => self.submit_job(caller, request),
@@ -806,9 +864,9 @@ impl Coordinator {
             &pools,
             &templates,
         )?;
-        eprintln!(
-            "admin {admin:?}: created {} token {id}: {name}",
-            class.as_str()
+        did(
+            admin,
+            format_args!("created {} token {id}: {name}", class.as_str()),
         );
         Ok(Response::json(
             201,
@@ -839,7 +897,10 @@ impl Coordinator {
         let id = self
             .db
             .create_worker_token(name, pool, &token_hash(&token))?;
-        eprintln!("admin {admin:?}: created worker token {id} for pool {pool}: {name}");
+        did(
+            admin,
+            format_args!("created worker token {id} for pool {pool}: {name}"),
+        );
         Ok(Response::json(
             201,
             Value::object([
@@ -950,10 +1011,13 @@ impl Coordinator {
         };
         let private = request.query.split('&').any(|part| part == "private=true");
         self.db.put_stored_file(&stored, private)?;
-        eprintln!(
-            "admin {admin:?}: stored file {name} ({size} bytes, sha256 {}){}",
-            stored.sha256,
-            if private { ", private" } else { "" }
+        did(
+            admin,
+            format_args!(
+                "stored file {name} ({size} bytes, sha256 {}){}",
+                stored.sha256,
+                if private { ", private" } else { "" }
+            ),
         );
         Ok(json_ok(Value::object([
             ("private", Value::Bool(private)),
@@ -992,7 +1056,10 @@ impl Coordinator {
                 ..JobOrigin::default()
             },
         )?;
-        eprintln!("admin {admin:?}: submitted job {id}: pool {pool}, {os}/{arch}");
+        did(
+            admin,
+            format_args!("submitted job {id}: pool {pool}, {os}/{arch}"),
+        );
         Ok(Response::json(
             201,
             Value::object([("job_id", Value::Int(id))]).to_json(),
@@ -1111,7 +1178,10 @@ impl Coordinator {
         if !self.db.cancel_job(job_id)? {
             return Err(reject(404, "no such job"));
         }
-        eprintln!("admin {admin:?}: requested cancellation of job {job_id}");
+        did(
+            admin,
+            format_args!("requested cancellation of job {job_id}"),
+        );
         self.job_status(job_id)
     }
 

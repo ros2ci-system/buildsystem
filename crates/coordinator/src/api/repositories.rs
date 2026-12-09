@@ -29,7 +29,7 @@ use ci_protocol::Outcome;
 
 use ci_crypto::{hex_encode, sha256};
 
-use super::{int_field, is_label, json_ok, read_json, reject, str_field, Coordinator, Reject};
+use super::{did, int_field, is_label, json_ok, read_json, reject, str_field, Coordinator, Reject};
 use crate::db::{PublishedBuild, StageChange};
 use crate::repo::{self, Build, Format, Repository, Stage};
 
@@ -343,9 +343,9 @@ impl Coordinator {
         // An empty repository is a valid one: clients can use each of
         // its stages at once.
         self.write_repository(&repository)?;
-        eprintln!(
-            "admin {admin:?}: created {} repository {name}",
-            format.as_str()
+        did(
+            admin,
+            format_args!("created {} repository {name}", format.as_str()),
         );
         Ok(Response::json(
             201,
@@ -414,7 +414,10 @@ impl Coordinator {
             return Err(reject(400, "\"package\" or \"version\" is malformed"));
         }
         let revision = self.db.allocate_revision(name, package, version)?;
-        eprintln!("admin {admin:?}: {name}: {package} {version} gets revision {revision}");
+        did(
+            admin,
+            format_args!("{name}: {package} {version} gets revision {revision}"),
+        );
         Ok(json_ok(Value::object([
             ("revision", Value::Int(revision)),
             (
@@ -609,9 +612,12 @@ impl Coordinator {
             built_against.as_deref(),
             &planned,
         )?;
-        eprintln!(
-            "admin {admin:?}: {name}: published {package} {version} revision {revision} for {} from job {job_id}",
+        did(
+            admin,
+            format_args!(
+            "{name}: published {package} {version} revision {revision} for {} from job {job_id}",
             job.arch
+        ),
         );
         Ok(json_ok(Value::object([
             ("package", Value::from(package)),
@@ -774,14 +780,17 @@ impl Coordinator {
             &changes,
             Some(&repositories),
         )?;
-        eprintln!(
-            "admin {admin:?}: {} main of {rosdistro}{}: {summary}; record {id}",
-            if record.is_some() {
-                "set back"
-            } else {
-                "promoted"
-            },
-            record.map_or(String::new(), |to| format!(" to record {to}")),
+        did(
+            admin,
+            format_args!(
+                "{} main of {rosdistro}{}: {summary}; record {id}",
+                if record.is_some() {
+                    "set back"
+                } else {
+                    "promoted"
+                },
+                record.map_or(String::new(), |to| format!(" to record {to}")),
+            ),
         );
         for repository in &repositories {
             self.write_repository(&self.load_repository(repository)?)?;

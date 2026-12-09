@@ -46,7 +46,7 @@ use ci_json::Value;
 use ci_protocol::Outcome;
 
 use super::repositories::{build_list, difference, Place as StagePlace};
-use super::{json_ok, read_json, reject, str_field, Coordinator, Reject};
+use super::{did, json_ok, read_json, reject, str_field, Coordinator, Reject};
 use crate::db::{ArchivedRelease, Db, Intake, JobStatus, PackageBuild, TargetStage, Use};
 use crate::gitrefs;
 use crate::repo::Stage;
@@ -1479,13 +1479,16 @@ impl Coordinator {
             }
         }
         self.db.set_reconciler_config(&body.to_json())?;
-        eprintln!(
-            "admin {admin:?}: configured the reconciler: {} from {} branch {}, {} targets{}",
-            config.rosdistro,
-            config.rosdistro_repository,
-            config.rosdistro_branch,
-            config.targets.len(),
-            if config.enabled { "" } else { ", switched off" }
+        did(
+            admin,
+            format_args!(
+                "configured the reconciler: {} from {} branch {}, {} targets{}",
+                config.rosdistro,
+                config.rosdistro_repository,
+                config.rosdistro_branch,
+                config.targets.len(),
+                if config.enabled { "" } else { ", switched off" }
+            ),
         );
         Ok(json_ok(Value::object([("configured", Value::Bool(true))])))
     }
@@ -1774,7 +1777,10 @@ impl Coordinator {
         if changed == 0 {
             return Err(reject(404, "no published build of that package"));
         }
-        eprintln!("admin {admin:?}: asked for a rebuild of {package} on {changed} target(s)");
+        did(
+            admin,
+            format_args!("asked for a rebuild of {package} on {changed} target(s)"),
+        );
         Ok(json_ok(Value::object([(
             "targets",
             Value::Int(changed as i64),
@@ -1837,9 +1843,12 @@ impl Coordinator {
             if held { admin } else { "" },
             if held { reason } else { "" },
         )?;
-        eprintln!(
-            "admin {admin:?}: {} the testing stage of {target}",
-            if held { "holds" } else { "no longer holds" }
+        did(
+            admin,
+            format_args!(
+                "{} the testing stage of {target}",
+                if held { "holds" } else { "no longer holds" }
+            ),
         );
         Ok(json_ok(Value::object([("held", Value::Bool(held))])))
     }
@@ -1848,7 +1857,10 @@ impl Coordinator {
     /// its commit in again even if it is the one it last looked at.
     pub(super) fn retry_intake(&self, admin: &str) -> Result<Response, Reject> {
         self.db.ask_for_intake()?;
-        eprintln!("admin {admin:?}: asked the reconciler to take the rosdistro in again");
+        did(
+            admin,
+            format_args!("asked the reconciler to take the rosdistro in again"),
+        );
         Ok(json_ok(Value::object([("asked", Value::Bool(true))])))
     }
 }

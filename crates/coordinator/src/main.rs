@@ -109,7 +109,14 @@ option, so that the password does not show in the process list.
                              the receiver can tell when the coordinator
                              has stopped; 0 for never. Default 0.
   --site-url <url>           The public address of the site, sent with
-                             every alert.
+                             every alert. Pages from this address, and from
+                             no other, may call the admin API from a
+                             browser.
+  --api-url <url>            The address of the admin API as the site's
+                             visitors reach it, as https://api.example.org.
+                             It is published for the site, whose controls
+                             send their calls there. Without it the site
+                             has no controls.
   --machine-history-seconds <n>
                              How often the history of each worker's
                              machine is published. Default 300.
@@ -159,6 +166,7 @@ struct Options {
     /// after, clear after, remind, alive
     alert_numbers: [i64; 4],
     site_url: Option<String>,
+    api_url: Option<String>,
     machine_history: u64,
 }
 
@@ -187,6 +195,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut alert_urls = Vec::new();
     let mut alert_numbers = [60i64, 60, 86400, 0];
     let mut site_url = None;
+    let mut api_url = None;
     let mut machine_history = 300;
     // lease, report interval, claim interval, max failures, backoff
     let mut numbers = [60i64, 10, 3, 3, 30];
@@ -216,6 +225,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--alert-remind-seconds" => alert_numbers[2] = or_zero(value()?)?,
             "--alert-alive-seconds" => alert_numbers[3] = or_zero(value()?)?,
             "--site-url" => site_url = Some(value()?),
+            "--api-url" => api_url = Some(value()?),
             "--machine-history-seconds" => machine_history = number(value()?)? as u64,
             "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
             "--worker-listen" => worker_listen = value()?,
@@ -285,6 +295,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         alert_urls,
         alert_numbers,
         site_url,
+        api_url,
         machine_history,
         settings_numbers: numbers,
     })
@@ -396,6 +407,27 @@ fn run(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| format!("--alert-url: {e}"))?;
 
+    let site_origin =
+        match &options.site_url {
+            Some(url) => Some(api::control::origin_of(url).ok_or_else(|| {
+                format!("--site-url: {url:?} is not an http:// or https:// address")
+            })?),
+            None => None,
+        };
+    let api_url = match &options.api_url {
+        Some(url) => {
+            ci_net::Url::parse(url).map_err(|e| format!("--api-url: {e}"))?;
+            if options.site_url.is_none() {
+                return Err(
+                    "--api-url needs --site-url: only pages of the site may call \
+                            the admin API from a browser"
+                        .to_string(),
+                );
+            }
+            Some(url.trim_end_matches('/').to_string())
+        }
+        None => None,
+    };
     let [lease, report, claim, max_failures, backoff] = options.settings_numbers;
     let coordinator = Arc::new(Coordinator {
         alerts,
@@ -420,6 +452,8 @@ fn run(args: &[String]) -> Result<(), String> {
             retry_backoff_seconds: backoff,
             max_artifact_bytes: 16 * 1024 * 1024 * 1024,
             main_records_kept: options.main_records_kept,
+            site_origin,
+            api_url,
         },
     });
 

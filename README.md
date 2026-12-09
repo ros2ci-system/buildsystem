@@ -413,6 +413,8 @@ ci-coordinator ... --publish-url https://store.example/bucket/folder \
   | `data/distributions/<name>.json` | Every package on every target: state, versions in building, testing and main, why | When it changes |
   | `data/jobs.json` | Every running job, the next 100 queued and the last 200 finished | When it changes |
   | `data/workers.json` | Workers that called in the last hour, with what each says of its machine and what is wrong with it | When it changes |
+  | `data/site.json` | The address the site's controls send their calls to (`--api-url`) | When it changes |
+  | `data/calls.json` | The last 100 things done with a token: when, which token, its class, and what, in words | When it changes |
   | `data/health.json` | What is wrong, the newest sample of the coordinator and PostgreSQL, and a day of samples | When it changes |
   | `data/health-month.json` | 30 days of the same numbers: the lowest, mean and highest of each hour | When it changes, which is each hour |
   | `data/machines/<name>/day.json` | A day of samples of one worker's machine | Every `--machine-history-seconds` (default 300) |
@@ -430,8 +432,8 @@ ci-coordinator ... --publish-url https://store.example/bucket/folder \
   loses none of it. Given a `--publish-url` it has not published to
   before, the coordinator publishes every job again.
 - **The pages** are `index.html`, `distribution.html?name=<name>`,
-  `jobs.html`, `job.html?id=<id>`, `workers.html`, `worker.html?machine=<name>` and
-  `system.html`. They are plain files
+  `jobs.html`, `job.html?id=<id>`, `workers.html`, `worker.html?machine=<name>`,
+  `system.html` and `submit.html`. They are plain files
   with relative addresses, so they work from any folder of any static
   host. `--site-dir` stores them beside the data each time the coordinator
   starts. A page fetches what it shows again every 15 seconds; the page
@@ -444,10 +446,10 @@ ci-coordinator ... --publish-url https://store.example/bucket/folder \
   A job's whole description is not
   published. The log of a job that reads a private stored file is not
   published either; the job's page says so.
-- **Not done:** who asked for a job; artifacts and test results (the page
-  lists artifact names and sizes only); starting or controlling anything
-  from the site; removing what was published for
-  jobs that no longer exist.
+- **Not done:** artifacts and test results (the page lists artifact
+  names and sizes only); removing what was published for jobs that no
+  longer exist. If the database is replaced and the store is not, pages
+  of jobs from before stay until a job of the same number is published.
 
 For development, a store in a container is enough. With Garage:
 
@@ -737,8 +739,6 @@ anything else is looked at.
   - Each minute in which connections were closed this way, the
     coordinator's log says how many.
 - **Not done:**
-  - The site has no forms yet, and the API does not yet allow calls from
-    the site's origin; both are the next milestone.
   - Behind a proxy every call comes from the proxy's address, so the
     limits would treat all callers as one. The coordinator does not read
     a forwarded address.
@@ -747,6 +747,72 @@ anything else is looked at.
   - The worker API has none of these limits.
   - The record of calls is never trimmed.
   - A token does not expire.
+
+#### Control from the site
+
+With `--api-url <address>` and `--site-url <address>` the site has
+controls. The first is the admin API as visitors reach it, which the
+coordinator publishes in `data/site.json`; the second is where the site
+is, and pages from there, and from nowhere else, may call the admin API
+from a browser.
+
+- **Where the controls are.**
+
+  | Page | Controls | Token |
+  |---|---|---|
+  | Submit | Start a job from a template | Submitter |
+  | Job | Cancel; run again | Submitter, for its own jobs |
+  | Workers | Drain, disconnect and reconnect a worker; pause and resume a pool | Operator |
+  | Distribution | Hold and release testing on a target; take the rosdistro in again; rebuild a package and what depends on it | Operator |
+  | Distribution | Promote testing to main; set main back to an earlier record. The difference is shown first | Admin |
+  | System | None. It lists who did what | |
+
+- **Asking.** The buttons are there for everyone. A button opens a panel
+  that says what will happen and asks for a token; nothing is sent until
+  it is confirmed. A token of too low a class is told so without a call.
+- **The token** is kept in the browser tab, in its session storage, until
+  the tab is closed or "Forget token" is pressed, and the top bar says
+  which token the tab holds. It is sent in the `Authorization` header to
+  the address in `data/site.json` and nowhere else. Reading the site
+  sends no token and makes no call to the coordinator.
+- **Other origins.** The coordinator names the site's origin, and only
+  that, in its answers, so a browser lets no page from elsewhere read an
+  answer or send a token. What a browser asks before a call (`OPTIONS`)
+  is answered for the site's origin and is otherwise one more call
+  without a token.
+- **Who did what** is published in words, with the token's name and
+  class, for the last 100 things done; the System page lists them, from
+  the site or from a terminal. Refused calls are not published;
+  `ci-admin calls` lists those too. The Job page says which token asked
+  for a job, from which template, and which job it runs again.
+- **Not done:**
+  - Storing templates and issuing tokens from the site; both are for
+    `ci-admin`.
+  - The Submit page lists templates only after a token is given.
+  - The pages of a job that is queued and not started show only a Cancel
+    button, because nothing is published about such a job.
+  - Automatic triggers from git refs.
+
+Tested on 2026-12-09 with Firefox 161.0, driven by a script, against the
+scale test's distribution of 200 packages with 32 stand-in workers. The
+site was read through a server that wrote down every request it was
+sent. 34 checks, all passed:
+
+| What was done in the browser | Result |
+|---|---|
+| A control confirmed with no token, and with a token the coordinator does not know | Nothing sent; refused with 401; nothing changed |
+| An operator's control with a submitter's token, and the promotion of main with an operator's | Refused in the page, without a call |
+| Start a job from a template; cancel it while queued; run a finished one again | Each done, and recorded against the submitter's token |
+| A submitter cancelling a job that is not its own | Refused by the coordinator |
+| Pause and resume a pool; drain, disconnect and reconnect a worker | Each done |
+| Hold and release testing; take the rosdistro in again; rebuild a package | Each done |
+| Promote main; promote again after the rebuild; set main back to the first record | The difference was shown first each time; each done |
+| Who did what on the System page | Listed with the three tokens' names |
+| The 219 requests the site's host was sent | All `GET`; none carried an `Authorization` header or a token |
+
+Not tested: any browser but Firefox; the controls with the admin API on
+TLS (the lab used plain HTTP on this machine); a phone-sized window; the
+dark colours of the new parts.
 
 Tested on 2026-12-09. The scale test's full build of 10,000 jobs was run
 with 200 stand-in workers that report health, the publisher on and the
@@ -948,7 +1014,7 @@ compared with each other.
 | Docker on Windows 11, Windows containers with process isolation | Tested |
 | PostgreSQL 17 | Tested |
 | Garage 2.1.0 as the store that is published to | Tested |
-| The site in Firefox, from that store | Looked at by hand; no automatic tests |
+| The site in Firefox, from that store | Looked at by hand; the controls are tested by a script that drives Firefox, which is not in this repository |
 | OpenTelemetry Collector 0.115.1 as the metrics backend | Tested |
 | Alerts to a webhook over plain HTTP and over HTTPS | Tested, with a receiver written for the test |
 | Alerts to any real service | Not tested |

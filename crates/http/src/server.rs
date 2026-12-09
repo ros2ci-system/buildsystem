@@ -87,6 +87,9 @@ pub struct Response {
     pub status: u16,
     pub content_type: &'static str,
     pub body: ResponseBody,
+    /// More headers to send. A value must hold no line break; one that
+    /// does is not sent.
+    pub headers: Vec<(&'static str, String)>,
 }
 
 impl Response {
@@ -95,6 +98,7 @@ impl Response {
             status,
             content_type,
             body: ResponseBody::Bytes(body.into()),
+            headers: Vec::new(),
         }
     }
 
@@ -115,6 +119,7 @@ impl Response {
             status: 200,
             content_type,
             body: ResponseBody::File(file, len),
+            headers: Vec::new(),
         }
     }
 }
@@ -335,6 +340,14 @@ fn write_response(stream: &mut impl Write, response: Response) -> io::Result<()>
         head.push_str("Content-Type: ");
         head.push_str(response.content_type);
         head.push_str("\r\n");
+    }
+    for (name, value) in &response.headers {
+        if !value.bytes().any(|b| b == b'\r' || b == b'\n') {
+            head.push_str(name);
+            head.push_str(": ");
+            head.push_str(value);
+            head.push_str("\r\n");
+        }
     }
     // Nothing served here should be interpreted or framed by a browser.
     head.push_str("X-Content-Type-Options: nosniff\r\n\r\n");

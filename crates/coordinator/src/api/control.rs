@@ -15,7 +15,7 @@
 use ci_http::server::{Request, Response};
 use ci_json::Value;
 
-use super::{is_label, json_ok, read_json, reject, str_field, Coordinator, Reject};
+use super::{did, is_label, json_ok, read_json, reject, str_field, Coordinator, Reject};
 use crate::db::{AdminToken, JobOrigin};
 
 /// The classes of token, least first.
@@ -460,6 +460,7 @@ impl Coordinator {
                             ("method", Value::from(call.method)),
                             ("path", Value::from(call.path)),
                             ("status", Value::Int(call.status)),
+                            ("action", Value::from(call.action)),
                         ])
                     })
                     .collect(),
@@ -567,7 +568,7 @@ impl Coordinator {
             .map_err(|m| Reject(400, m))?;
         self.check_description(&job)?;
         self.db.put_template(name, &document.to_json())?;
-        eprintln!("admin {admin:?}: stored template {name}");
+        did(admin, format_args!("stored template {name}"));
         Ok(json_ok(template.listing(name)))
     }
 
@@ -575,7 +576,7 @@ impl Coordinator {
         if !self.db.delete_template(name)? {
             return Err(reject(404, "no such template"));
         }
-        eprintln!("admin {admin:?}: deleted template {name}");
+        did(admin, format_args!("deleted template {name}"));
         Ok(json_ok(Value::object([("deleted", Value::Bool(true))])))
     }
 
@@ -625,9 +626,12 @@ impl Coordinator {
                 ..JobOrigin::default()
             },
         )?;
-        eprintln!(
-            "{} {:?}: started job {id} from template {name}: pool {pool}, {}/{}",
-            caller.class, caller.name, template.os, template.arch
+        did(
+            &caller.name,
+            format_args!(
+                "started job {id} from template {name}: pool {pool}, {}/{}",
+                template.os, template.arch
+            ),
         );
         Ok(Response::json(
             201,
@@ -688,9 +692,9 @@ impl Coordinator {
                 by_reconciler: false,
             },
         )?;
-        eprintln!(
-            "{} {:?}: started job {id}, which runs job {job_id} again",
-            caller.class, caller.name
+        did(
+            &caller.name,
+            format_args!("started job {id}, which runs job {job_id} again"),
         );
         Ok(Response::json(
             201,
@@ -708,10 +712,11 @@ impl Coordinator {
             .disconnect_worker(id)?
             .ok_or_else(|| reject(404, "no such worker"))?;
         match job {
-            Some(job) => eprintln!(
-                "admin {admin:?}: disconnected worker {id}; job {job} goes back to the queue"
+            Some(job) => did(
+                admin,
+                format_args!("disconnected worker {id}; job {job} goes back to the queue"),
             ),
-            None => eprintln!("admin {admin:?}: disconnected worker {id}"),
+            None => did(admin, format_args!("disconnected worker {id}")),
         }
         Ok(json_ok(Value::object([
             ("disconnected", Value::Bool(true)),
@@ -726,7 +731,7 @@ impl Coordinator {
         if !self.db.reconnect_worker(id)? {
             return Err(reject(404, "no such disconnected worker"));
         }
-        eprintln!("admin {admin:?}: worker {id} may register again");
+        did(admin, format_args!("worker {id} may register again"));
         Ok(json_ok(Value::object([(
             "disconnected",
             Value::Bool(false),
@@ -780,16 +785,33 @@ impl Coordinator {
         }
         if pause {
             if self.db.pause_pool(pool, admin)? {
-                eprintln!("admin {admin:?}: paused pool {pool}");
+                did(admin, format_args!("paused pool {pool}"));
             }
         } else if self.db.resume_pool(pool)? {
-            eprintln!("admin {admin:?}: pool {pool} goes on");
+            did(admin, format_args!("pool {pool} goes on"));
         }
         Ok(json_ok(Value::object([
             ("pool", Value::from(pool)),
             ("paused", Value::Bool(pause)),
         ])))
     }
+}
+
+/// The origin of an address, as a browser states it: the scheme, the
+/// host in lower case, and the port unless it is the scheme's own.
+pub fn origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let default = match scheme {
+        "http" => ":80",
+        "https" => ":443",
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    if authority.is_empty() || authority.contains('@') || authority.contains(char::is_whitespace) {
+        return None;
+    }
+    let authority = authority.strip_suffix(default).unwrap_or(&authority);
+    Some(format!("{scheme}://{authority}"))
 }
 
 pub(super) fn token_json(token: &AdminToken) -> Value {
@@ -1025,6 +1047,31 @@ mod tests {
             error(&with(r#","parameters":[{"name":"a","type":"regex"}]"#)),
             "parameter \"a\" has the unknown type \"regex\"; the types are text, bool, int and choice"
         );
+    }
+
+    #[test]
+    fn the_origin_of_an_address() {
+        let origin = |url: &str| origin_of(url);
+        assert_eq!(
+            origin("https://Build.Example.org/site/index.html").as_deref(),
+            Some("https://build.example.org")
+        );
+        assert_eq!(
+            origin("https://build.example.org:443/").as_deref(),
+            Some("https://build.example.org")
+        );
+        assert_eq!(
+            origin("http://site.web.garage.localhost:3902/m20/").as_deref(),
+            Some("http://site.web.garage.localhost:3902")
+        );
+        assert_eq!(origin("http://host:80").as_deref(), Some("http://host"));
+        assert_eq!(
+            origin("https://host:80").as_deref(),
+            Some("https://host:80")
+        );
+        assert_eq!(origin("ftp://host/"), None);
+        assert_eq!(origin("https://user@host/"), None);
+        assert_eq!(origin("host/path"), None);
     }
 
     #[test]

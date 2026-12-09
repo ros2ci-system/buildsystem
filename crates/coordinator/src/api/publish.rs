@@ -390,7 +390,60 @@ impl Coordinator {
                     Value::Int(self.worker_silent_seconds()),
                 ),
                 ("workers", Value::Array(workers)),
+                (
+                    "paused_pools",
+                    Value::Array(
+                        self.db
+                            .paused_pools()
+                            .map_err(err)?
+                            .into_iter()
+                            .map(|(pool, by, at)| {
+                                Value::object([
+                                    ("pool", Value::from(pool)),
+                                    ("by", Value::from(by)),
+                                    ("at", Value::from(at)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
             ]),
+            &mut done,
+        )?;
+
+        // Where the controls of the site send their calls, and who did
+        // what through them.
+        publisher.document(
+            "data/site.json",
+            Value::object([(
+                "api_url",
+                self.settings
+                    .api_url
+                    .as_deref()
+                    .map_or(Value::Null, Value::from),
+            )]),
+            &mut done,
+        )?;
+        publisher.document(
+            "data/calls.json",
+            Value::object([(
+                "calls",
+                Value::Array(
+                    self.db
+                        .admin_actions(100)
+                        .map_err(err)?
+                        .into_iter()
+                        .map(|call| {
+                            Value::object([
+                                ("at", Value::from(call.at)),
+                                ("token", Value::from(call.token_name)),
+                                ("class", Value::from(call.class)),
+                                ("action", Value::from(call.action)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            )]),
             &mut done,
         )?;
 
@@ -670,6 +723,17 @@ impl Coordinator {
             ("started_at", optional(&status.started_at)),
             ("finished_at", optional(&status.finished_at)),
             ("worker", optional(&job.worker)),
+            (
+                "submitted_by",
+                status.origin.submitted_by.map_or(Value::Null, Value::Int),
+            ),
+            ("submitted_by_name", optional(&status.submitted_by_name)),
+            ("template", Value::from(status.origin.template.as_str())),
+            (
+                "rerun_of",
+                status.origin.rerun_of.map_or(Value::Null, Value::Int),
+            ),
+            ("by_reconciler", Value::Bool(status.origin.by_reconciler)),
             ("summary", summary),
             (
                 "log",

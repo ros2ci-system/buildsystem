@@ -1,10 +1,16 @@
 // Copyright 2026 The ros2ci authors
 // SPDX-License-Identifier: Apache-2.0
 
-// The site reads what the coordinator publishes and nothing else: every
-// address below is relative to this file, so the site works from any
-// folder of any static host. Everything read is shown as text, never as
-// markup, because job logs and names come from outside.
+// The site reads what the coordinator publishes: every address it reads
+// is relative to this file, so the site works from any folder of any
+// static host. Everything read is shown as text, never as markup, because
+// job logs and names come from outside.
+//
+// The controls are the one exception to reading only. They call the
+// coordinator's admin API, at the address the coordinator publishes in
+// data/site.json, with a token the visitor pastes. The token is kept in
+// this browser tab and is sent to that address and nowhere else: see
+// call() below, which is the only place it is used.
 
 'use strict';
 
@@ -146,6 +152,222 @@ function jobLink(id) {
 }
 
 // ---------------------------------------------------------------------
+// Control: calls to the coordinator with a token
+// ---------------------------------------------------------------------
+
+const TOKEN_KEY = 'ros2ci-token';
+const ME_KEY = 'ros2ci-me';
+const CLASSES = ['submitter', 'operator', 'admin'];
+const ARTICLES = { submitter: 'a submitter', operator: 'an operator', admin: 'an admin' };
+const TOKEN_NOTE = 'The token stays in this browser tab and is sent only to the coordinator.';
+
+// `api` is where the coordinator takes calls, or null when the site has
+// no controls. `panel` is what is being asked, `node` its element, which
+// outlives each redrawing of the page, and `done` what was done last.
+const control = { api: undefined, panel: null, node: null, done: null };
+
+/** What the tab remembers; nothing when the browser keeps no storage. */
+function remembered(key) {
+  try { return sessionStorage.getItem(key) || ''; } catch (error) { return ''; }
+}
+
+function remember(key, value) {
+  try {
+    if (value) sessionStorage.setItem(key, value); else sessionStorage.removeItem(key);
+  } catch (error) { /* The token is then asked for each time. */ }
+}
+
+/** Who the held token is, as the coordinator said: null when none is held. */
+function me() {
+  try { return JSON.parse(remembered(ME_KEY)) || null; } catch (error) { return null; }
+}
+
+function forgetToken() {
+  remember(TOKEN_KEY, '');
+  remember(ME_KEY, '');
+  showToken();
+}
+
+/** Shows in the top bar whether this tab holds a token. */
+function showToken() {
+  const top = document.querySelector('.top');
+  let chip = document.getElementById('token');
+  const who = me();
+  if (!who) {
+    if (chip) chip.remove();
+    return;
+  }
+  if (!chip) {
+    chip = el('span', { id: 'token', class: 'token' });
+    top.insertBefore(chip, document.getElementById('updated'));
+  }
+  chip.replaceChildren(
+    el('span', { text: `Token ${who.name}, ${who.class}` }),
+    el('button', { type: 'button', class: 'small', text: 'Forget token', on: { click: () => { forgetToken(); redrawAll(); } } }));
+}
+
+/** Calls the coordinator. This is the only place the token is used, and
+ * the coordinator's address the only place it is sent. */
+async function call(token, method, path, body) {
+  let response;
+  try {
+    response = await fetch(control.api + path, {
+      method,
+      cache: 'no-store',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      headers: body === undefined
+        ? { Authorization: `Bearer ${token}` }
+        : { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (error) {
+    throw new Error('The coordinator could not be reached. After several calls from one address without a valid token, it does not answer that address for a minute.');
+  }
+  let value = null;
+  try { value = await response.json(); } catch (error) { /* No JSON: the status says enough. */ }
+  if (response.status === 401) {
+    forgetToken();
+    throw new Error('The coordinator does not know this token.');
+  }
+  if (!response.ok) throw new Error((value && value.error) || `The coordinator answered ${response.status}.`);
+  return value;
+}
+
+/** Asks the coordinator whose token this is, and keeps both in the tab. */
+async function checkToken(token) {
+  if (!token) throw new Error('Paste a token.');
+  const who = await call(token, 'GET', '/admin/v1/whoami');
+  remember(TOKEN_KEY, token);
+  remember(ME_KEY, JSON.stringify(who));
+  showToken();
+  return who;
+}
+
+/** Draws every page again, also the ones that keep what they drew. */
+function redrawAll() {
+  distributionView.written = null;
+  submitView.drawn = false;
+  refresh();
+}
+
+function button(text, kind, click) {
+  return el('button', { type: 'button', class: kind, text, on: { click } });
+}
+
+/** A labelled field of a form. `field` has name, label, type (text,
+ * number, bool or choice), value, choices and help. Returns the element
+ * and a function that reads it. */
+function formField(field, id) {
+  let input;
+  if (field.type === 'bool') {
+    input = el('input', { id, type: 'checkbox', checked: field.value === true });
+  } else if (field.type === 'choice') {
+    input = el('select', { id }, field.choices.map((choice) =>
+      el('option', { value: choice, selected: choice === field.value, text: choice })));
+  } else {
+    input = el('input', {
+      id, type: field.type === 'number' ? 'number' : (field.type === 'secret' ? 'password' : 'text'),
+      autocomplete: 'off', value: field.value === undefined || field.value === null ? '' : String(field.value),
+    });
+  }
+  const read = () => {
+    if (field.type === 'bool') return input.checked;
+    if (field.type === 'number') return input.value.trim() === '' ? null : Number(input.value);
+    return input.value;
+  };
+  const node = el('div', { class: field.type === 'bool' ? 'field check' : 'field' },
+    el('label', { for: id, text: field.label }), input,
+    field.help ? el('span', { class: 'quiet', text: field.help }) : null);
+  return { node, read, input };
+}
+
+/** Opens the panel that asks before something is done. `ask` has:
+ * title, text, need (the class of token it takes), confirm (the words
+ * on the button), fields, and run(token, values), which makes the call
+ * and returns what to say when it is done: text or an element. run may
+ * instead return { more, confirm, run } to show something first and ask
+ * once more. */
+function ask(spec) {
+  control.done = null;
+  control.panel = spec;
+  const who = me();
+  const fields = (spec.fields || []).map((field, index) => ({ field, ...formField(field, `ask-${index}`) }));
+  const tokenField = who ? null : formField({ type: 'secret', label: `${spec.need[0].toUpperCase()}${spec.need.slice(1)} token` }, 'ask-token');
+  const more = el('div', {});
+  const trouble = el('p', { class: 'trouble', role: 'alert', hidden: true });
+  let run = spec.run;
+  const confirm = button(spec.confirm, 'primary', async () => {
+    trouble.hidden = true;
+    confirm.disabled = true;
+    try {
+      const token = who ? remembered(TOKEN_KEY) : tokenField.read().trim();
+      const caller = who || await checkToken(token);
+      if (CLASSES.indexOf(caller.class) < CLASSES.indexOf(spec.need)) {
+        throw new Error(`This needs ${ARTICLES[spec.need]} token; this is ${ARTICLES[caller.class]} token.`);
+      }
+      const values = {};
+      for (const { field, read } of fields) values[field.name] = read();
+      const result = await run(token, values);
+      if (result && result.run) {
+        // Something to look at first, and one more question.
+        more.replaceChildren(result.more);
+        confirm.textContent = result.confirm;
+        run = result.run;
+        for (const { input } of fields) input.disabled = true;
+        if (tokenField) tokenField.node.hidden = true;
+        return;
+      }
+      control.done = result || 'Done.';
+      control.panel = null;
+      control.node = null;
+      redrawAll();
+    } catch (error) {
+      trouble.textContent = error.message;
+      trouble.hidden = false;
+      // A token the coordinator does not know is asked for again.
+      if (!me() && who) { control.node = null; ask(spec); control.node.querySelector('.trouble').textContent = error.message; control.node.querySelector('.trouble').hidden = false; }
+    } finally {
+      confirm.disabled = false;
+    }
+  });
+  control.node = el('section', { class: 'panel confirm', 'aria-label': 'Confirm' },
+    el('h2', { text: spec.title }),
+    spec.text ? el('p', { class: 'note-plain', text: spec.text }) : null,
+    more,
+    el('div', { class: 'form' }, fields.map(({ node }) => node), tokenField ? tokenField.node : null),
+    who ? el('p', { class: 'quiet', text: `With token ${who.name}, ${who.class}.` }) : null,
+    el('div', { class: 'filters' }, confirm,
+      button('Never mind', '', () => { control.panel = null; control.node = null; redrawAll(); })),
+    trouble,
+    el('p', { class: 'quiet', text: `${TOKEN_NOTE} Without a valid token the coordinator answers 401.` }));
+  redrawAll();
+  setTimeout(() => {
+    const first = control.node && control.node.querySelector('input:not([disabled]), select');
+    (first || confirm).focus();
+  }, 0);
+}
+
+/** The panel that asks, or what was done last: for each page to show
+ * below its heading. */
+function controlParts() {
+  if (control.node) return [control.node];
+  if (control.done) {
+    return [el('p', { class: 'done', role: 'status' }, control.done,
+      ' The pages show it within 15 seconds.')];
+  }
+  return [];
+}
+
+/** Text with each job it names made a link. */
+function withJobLinks(text) {
+  return String(text).split(/(\bjob \d+)/).map((part) => {
+    const found = /^job (\d+)$/.exec(part);
+    return found ? ['job ', jobLink(found[1])] : part;
+  });
+}
+
+// ---------------------------------------------------------------------
 // The heartbeat: how old what is shown is
 // ---------------------------------------------------------------------
 
@@ -190,14 +412,35 @@ function jobRows(jobs) {
 
 const JOB_HEADINGS = ['Job', 'What', 'Platform', 'Pool', 'State', 'Worker', 'Started', 'Took'];
 
-function targetRows(distribution) {
+function targetRows(distribution, controls) {
   return distribution.targets.map((target) => {
     const counts = target.counts || {};
     const number = (state, kind) => el('td', { class: `n ${counts[state] ? kind : ''}`, text: count(counts[state]) });
     return el('tr', {},
       el('td', {}, el('a', { href: `distribution.html?name=${encodeURIComponent(distribution.name)}`, text: target.name })),
       number('up_to_date', ''), number('building', 'busy'), number('queued', ''), number('failed', 'bad'), number('blocked', ''),
-      el('td', { class: 'wrap', text: target.testing.status || 'not promoted yet' }));
+      el('td', { class: 'wrap', text: target.testing.status || 'not promoted yet' }),
+      controls ? el('td', {}, target.testing.held
+        ? button('Release testing', 'small', () => ask({
+          title: `Release testing on ${target.name}`,
+          text: 'Testing follows the builds of this target again.',
+          need: 'operator', confirm: 'Release testing',
+          run: async (token) => {
+            await call(token, 'POST', `/admin/v1/reconciler/targets/${encodeURIComponent(target.name)}/hold`, { held: false });
+            return `Testing on ${target.name} is released.`;
+          },
+        }))
+        : button('Hold testing', 'small', () => ask({
+          title: `Hold testing on ${target.name}`,
+          text: 'Nothing is promoted to the testing stage of this target until it is released. Builds go on.',
+          need: 'operator', confirm: 'Hold testing',
+          fields: [{ name: 'reason', label: 'Why', type: 'text', help: 'Shown beside the target.' }],
+          run: async (token, values) => {
+            await call(token, 'POST', `/admin/v1/reconciler/targets/${encodeURIComponent(target.name)}/hold`,
+              { held: true, reason: values.reason.trim() });
+            return `Testing on ${target.name} is held.`;
+          },
+        }))) : null);
   });
 }
 
@@ -292,15 +535,66 @@ async function distribution() {
     })),
     entries.map((entry) => el('td', {}, entry ? statePill(entry[0]) : ''))));
 
+  const difference = (reply) => el('div', {},
+    table(['Target', ...['Added', 'Updated', 'Removed'].map((text) => el('th', { scope: 'col', class: 'n', text }))],
+      reply.targets.map((target) => el('tr', {}, el('td', { text: target.target }),
+        [target.added, target.updated, target.removed].map((lines) => el('td', { class: 'n', text: count(lines.length) }))))),
+    el('p', { class: 'note-plain', text: reply.changes
+      ? 'Main changes on every target together. If testing or main changes before you confirm, the request is refused and the difference must be looked at again.'
+      : 'Nothing would change: main already lists exactly that.' }));
+  const promote = (title, text, fields, to) => ask({
+    title, text, need: 'admin', confirm: 'Show what would change', fields,
+    run: async (token, values) => {
+      const target = to ? { to: values.record } : {};
+      if (to && !Number.isInteger(values.record)) throw new Error('Give the number of a record of main.');
+      const shown = await call(token, 'POST', '/admin/v1/promotions', target);
+      return {
+        more: difference(shown),
+        confirm: to ? 'Set main back' : 'Promote main',
+        run: async () => {
+          const reply = await call(token, 'POST', '/admin/v1/promotions', { ...target, mark: shown.mark });
+          return `Main of ${d.name} ${to ? `set back to record ${values.record}` : 'promoted'}: record ${reply.record}.`;
+        },
+      };
+    },
+  });
+  const controls = control.api ? el('div', { class: 'filters' },
+    button('Take rosdistro in again', '', () => ask({
+      title: 'Take the rosdistro in again now',
+      text: 'The reconciler reads the rosdistro again, even if its commit has not changed, and builds what is missing.',
+      need: 'operator', confirm: 'Take in',
+      run: async (token) => {
+        await call(token, 'POST', '/admin/v1/reconciler/intake', {});
+        return 'The reconciler is taking the rosdistro in again.';
+      },
+    })),
+    button('Set main back', '', () => promote('Set main back to an earlier record',
+      'Main lists again what it listed at that record, on every target. The builds of the last records of main are kept for this.',
+      [{ name: 'record', label: 'Record of main', type: 'number', help: d.main ? `Main is at record ${d.main.record} now.` : '' }], true)),
+    button('Promote testing to main', 'primary', () => promote('Promote testing to main',
+      'Main will list what testing lists now, on every target. The difference is shown before anything changes.', [], false))) : null;
   const parts = [
     distributionHead(d, el('h1', { text: d.name })),
-    el('section', { class: 'panel' }, el('h2', { text: 'Targets' }), table(TARGET_HEADINGS, targetRows(d))),
+    controls,
+    ...controlParts(),
+    el('section', { class: 'panel' }, el('h2', { text: 'Targets' }),
+      table(control.api ? [...TARGET_HEADINGS, 'Control'] : TARGET_HEADINGS, targetRows(d, control.api))),
   ];
   if (picked) {
     const stage = (value, before) => (value === 1 ? before : value);
     parts.push(el('section', { class: 'panel' },
       el('div', { class: 'head' }, el('h2', { text: picked[0] }),
-        el('button', { type: 'button', class: 'right', text: 'Close', on: { click: () => { view.picked = null; redraw(); } } })),
+        el('div', { class: 'filters right' },
+          control.api ? button('Rebuild this package', '', () => ask({
+            title: `Rebuild ${picked[0]} and everything that depends on it, on all targets`,
+            text: 'The package is built again on every target, and then each package that depends on it, in order.',
+            need: 'operator', confirm: 'Rebuild',
+            run: async (token) => {
+              const reply = await call(token, 'POST', '/admin/v1/reconciler/rebuild', { package: picked[0] });
+              return `Rebuild of ${picked[0]} asked for on ${plural(reply.targets, 'target', 'targets')}.`;
+            },
+          })) : null,
+          button('Close', '', () => { view.picked = null; redraw(); }))),
       table(['Target', 'State', 'Release', 'In building', 'In testing', 'In main', 'Why', 'Last job'],
         picked[1].map((entry, index) => {
           if (!entry) return el('tr', {}, el('td', { text: d.targets[index].name }), el('td', { class: 'quiet', colspan: '7', text: 'not built for this target' }));
@@ -428,6 +722,18 @@ async function wholeLog(record) {
 
 const jobView = { pre: null };
 
+function cancelButton(id) {
+  return button('Cancel', 'danger', () => ask({
+    title: `Cancel job ${id}`,
+    text: 'A queued job never starts. A running job is stopped at its worker\'s next report, within seconds.',
+    need: 'submitter', confirm: 'Cancel the job',
+    run: async (token) => {
+      await call(token, 'POST', `/admin/v1/jobs/${id}/cancel`);
+      return `Cancellation of job ${id} asked for.`;
+    },
+  }));
+}
+
 async function job() {
   const id = query.get('id');
   if (!id || !/^[0-9]+$/.test(id)) return [el('h1', { text: 'Job' }), el('p', { class: 'note', text: 'The address names no job.' })];
@@ -435,7 +741,10 @@ async function job() {
   if (!fetched) {
     const list = await fetchJson('data/jobs.json');
     const queued = list && list.value.queued.find((entry) => String(entry.job_id) === id);
-    return [el('h1', { text: `Job ${id}` }), el('p', { class: 'note', text: queued
+    return [el('div', { class: 'head' }, el('h1', { text: `Job ${id}` }),
+      control.api ? el('div', { class: 'filters right' }, cancelButton(id)) : null),
+    ...controlParts(),
+    el('p', { class: 'note', text: queued
       ? `This job is queued: ${jobTitle(queued.summary)}. Its page appears when a worker takes it.`
       : 'Nothing is published about this job. It may be queued and not started, or it may not exist.' })];
   }
@@ -464,11 +773,27 @@ async function job() {
   });
   const parts = [
     el('div', { class: 'head' }, el('h1', { text: `Job ${r.job_id}` }), statePill(jobState(r)),
-      el('span', { class: 'quiet', text: `${jobTitle(r.summary)} on ${r.os}/${r.arch}` })),
+      el('span', { class: 'quiet', text: `${jobTitle(r.summary)} on ${r.os}/${r.arch}` }),
+      control.api ? el('div', { class: 'filters right' },
+        r.state !== 'finished' && !r.cancel_requested ? cancelButton(r.job_id) : null,
+        r.by_reconciler ? null : button('Run again', '', () => ask({
+          title: `Run job ${r.job_id} again`,
+          text: 'A new job is queued that is the same as this one. This one is not touched.',
+          need: 'submitter', confirm: 'Run again',
+          run: async (token) => {
+            const reply = await call(token, 'POST', `/admin/v1/jobs/${r.job_id}/rerun`);
+            return el('span', {}, 'Queued as job ', jobLink(reply.job_id), '.');
+          },
+        }))) : null),
+    ...controlParts(),
     el('div', { class: 'columns' },
       el('div', { class: 'side' },
         el('section', { class: 'panel' }, el('h2', { text: 'Details' }), el('dl', {},
           detail('Pool', r.pool),
+          detail('Asked for by', r.by_reconciler ? 'the reconciler'
+            : (r.submitted_by_name ? `token ${r.submitted_by_name}` : 'not recorded')),
+          r.template ? detail('Template', r.template) : null,
+          r.rerun_of ? detail('Runs again', jobLink(r.rerun_of)) : null,
           detail('Worker', r.worker || 'none yet'),
           detail('Attempt', `${r.attempt}${r.infrastructure_failures ? `, after ${plural(r.infrastructure_failures, 'infrastructure failure', 'infrastructure failures')}` : ''}`),
           detail('Queued', when(r.created_at)),
@@ -515,6 +840,41 @@ function fullPercent(disk) {
   return disk.total_bytes > 0 ? 100 - Math.floor((disk.free_bytes * 100) / disk.total_bytes) : 0;
 }
 
+function workerControls(worker) {
+  const name = `${worker.name}, number ${worker.worker_id}`;
+  const path = `/admin/v1/workers/${worker.worker_id}`;
+  if (worker.state === 'disconnected') {
+    return [button('Reconnect', 'small', () => ask({
+      title: `Reconnect ${name}`, text: 'The worker may register again and take jobs. Its program has to be started again on its machine.',
+      need: 'operator', confirm: 'Reconnect',
+      run: async (token) => {
+        await call(token, 'POST', `${path}/reconnect`);
+        return `Worker ${worker.worker_id} may register again.`;
+      },
+    }))];
+  }
+  return [
+    worker.state === 'draining' ? null : button('Drain', 'small', () => ask({
+      title: `Drain ${name}`, text: `It ${worker.job_id ? `finishes job ${worker.job_id}, ` : ''}takes no more jobs, and its worker program exits.`,
+      need: 'operator', confirm: 'Drain',
+      run: async (token) => {
+        await call(token, 'POST', `${path}/drain`);
+        return `Worker ${worker.worker_id} is draining.`;
+      },
+    })),
+    button('Disconnect', 'small danger', () => ask({
+      title: `Disconnect ${name}`,
+      text: `It is refused on its next call${worker.job_id ? ` and job ${worker.job_id} goes back to the queue at once` : '; it is running no job'}. A worker program that is still alive stops the job and exits. Nothing else is done to the machine: if the program hangs, the build keeps running until someone deals with the machine.`,
+      need: 'operator', confirm: 'Disconnect',
+      run: async (token) => {
+        const reply = await call(token, 'POST', `${path}/disconnect`);
+        return reply.job_id ? `Worker ${worker.worker_id} disconnected; job ${reply.job_id} is back in the queue.`
+          : `Worker ${worker.worker_id} disconnected.`;
+      },
+    })),
+  ];
+}
+
 async function workers() {
   const fetched = await fetchJson('data/workers.json');
   if (!fetched) return [el('h1', { text: 'Workers' }), el('p', { class: 'note', text: 'Nothing is published yet.' })];
@@ -528,29 +888,60 @@ async function workers() {
       : (health.cpu_percent !== null && health.cpu_percent !== undefined ? `${Math.round(health.cpu_percent)}%` : '');
     const problems = worker.problems || [];
     return el('tr', {},
-      el('td', {}, worker.machine
+      el('td', {}, el('div', {}, worker.machine
         ? el('a', { href: `worker.html?machine=${encodeURIComponent(worker.machine)}`, text: worker.name })
         : worker.name),
-      el('td', { class: 'n', text: String(worker.worker_id) }),
-      el('td', { text: worker.pool }),
-      el('td', { text: `${worker.os}/${worker.arch}` }),
+      el('div', { class: 'quiet', text: `number ${worker.worker_id}` })),
+      el('td', {}, el('div', { text: worker.pool }), el('div', { class: 'quiet', text: `${worker.os}/${worker.arch}` })),
       el('td', {}, statePill(worker.state)),
       el('td', {}, jobLink(worker.job_id)),
-      el('td', { class: 'n', text: busy }),
-      el('td', { class: 'n', text: health.memory_total_bytes ? `${bytes(health.memory_available_bytes)} of ${bytes(health.memory_total_bytes)}` : '' }),
+      el('td', { class: 'n' }, el('div', { text: busy }),
+        el('div', { class: 'quiet', text: health.memory_total_bytes ? `${bytes(health.memory_available_bytes)} of ${bytes(health.memory_total_bytes)}` : '' })),
       el('td', { class: 'wrap' }, disks.map((disk) => el('div', {},
         el('span', { class: 'mono', text: disk.path }), ` ${fullPercent(disk)}% full, ${bytes(disk.free_bytes)} left`))),
       el('td', { class: worker.state === 'silent' ? 'bad' : '', text: `${span((written - Date.parse(worker.last_seen_at)) / 1000)} before` }),
-      el('td', { class: problems.length ? 'bad wrap' : 'wrap', text: problems.join('; ') }));
+      el('td', { class: problems.length ? 'bad wrap' : '', text: problems.join('; ') }),
+      control.api ? el('td', {}, el('div', { class: 'filters together' }, workerControls(worker))) : null);
+  });
+  const paused = new Map((fetched.value.paused_pools || []).map((pool) => [pool.pool, pool]));
+  const pools = new Map([...paused.keys()].map((pool) => [pool, []]));
+  for (const worker of list) pools.set(worker.pool, [...(pools.get(worker.pool) || []), worker]);
+  const cards = [...pools.keys()].sort().map((pool) => {
+    const members = pools.get(pool);
+    const pause = paused.get(pool);
+    const running = members.filter((worker) => worker.state === 'running').length;
+    return el('div', { class: 'panel' },
+      el('div', { class: 'head' }, el('h2', { text: pool }), pill(pause ? 'paused' : 'open', pause ? 'idle' : 'ok')),
+      el('span', { class: 'quiet', text: `${plural(members.length, 'worker', 'workers')}, ${count(running)} running${pause ? `; paused ${when(pause.at)} by ${pause.by}` : ''}` }),
+      control.api ? (pause
+        ? button('Resume pool', '', () => ask({
+          title: `Resume pool ${pool}`, text: `Workers in ${pool} are given jobs again.`,
+          need: 'operator', confirm: 'Resume pool',
+          run: async (token) => {
+            await call(token, 'POST', `/admin/v1/pools/${encodeURIComponent(pool)}/resume`);
+            return `Pool ${pool} resumed.`;
+          },
+        }))
+        : button('Pause pool', '', () => ask({
+          title: `Pause pool ${pool}`,
+          text: `Workers in ${pool} finish what they are running and are given nothing new until the pool is resumed. Queued jobs stay queued.`,
+          need: 'operator', confirm: 'Pause pool',
+          run: async (token) => {
+            await call(token, 'POST', `/admin/v1/pools/${encodeURIComponent(pool)}/pause`);
+            return `Pool ${pool} paused.`;
+          },
+        }))) : null);
   });
   const silentAfter = fetched.value.silent_after_seconds || 30;
   return [
     el('div', { class: 'head' }, el('h1', { text: 'Workers' }),
       el('span', { class: 'quiet', text: plural(list.length, 'worker', 'workers') })),
+    cards.length ? el('section', { class: 'tiles', 'aria-label': 'Pools' }, cards) : null,
+    ...controlParts(),
     el('section', { class: 'panel' },
-      rows.length ? table(['Name', el('th', { scope: 'col', class: 'n', text: 'Number' }), 'Pool', 'Platform', 'State', 'Job',
-        el('th', { scope: 'col', class: 'n', text: 'Load' }), el('th', { scope: 'col', class: 'n', text: 'Memory available' }),
-        'Disks', 'Last call', 'Problems'], rows)
+      rows.length ? table(['Worker', 'Pool and platform', 'State', 'Job',
+        el('th', { scope: 'col', class: 'n', text: 'Load, memory available' }),
+        'Disks', 'Last call', 'Problems', ...(control.api ? ['Control'] : [])], rows)
         : el('p', { class: 'note', text: 'No worker has called in the last hour.' }),
       el('p', { class: 'note', text: `A worker is shown as silent when it has not called for ${silentAfter} seconds, and stays in the list, as a problem, until it calls again, is drained, or its token is revoked. A worker that starts again takes the place of its earlier entry. Load is the load average over a minute beside the number of processors, or the share of the processors in use where the system has no load average. The name of a worker leads to the history of its machine.` })),
   ];
@@ -754,6 +1145,16 @@ async function system() {
     charts.map(([title, name, format]) => chart(title, series(name), format, history.interval_seconds, month ? dayClock : clock))));
   parts.push(historyTable(systemView, history.rows,
     charts.map(([title, name, format]) => [title, column(name), format]), month));
+  const calls = await fetchJson('data/calls.json');
+  if (calls) {
+    const sentence = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+    parts.push(el('section', { class: 'panel' }, el('h2', { text: 'Who did what' }),
+      calls.value.calls.length ? table(['When', 'Token', 'Class', 'Action'], calls.value.calls.map((one) => el('tr', {},
+        el('td', {}, when(one.at)), el('td', { text: one.token }), el('td', { text: one.class }),
+        el('td', { class: 'wrap' }, withJobLinks(sentence(one.action))))))
+        : el('p', { class: 'note', text: 'Nothing has been done through the coordinator\'s control address yet.' }),
+      el('p', { class: 'note', text: 'The last 100 things done with a token, from this site or from a terminal. Calls that were refused are not listed here.' })));
+  }
   return parts;
 }
 
@@ -839,7 +1240,129 @@ async function worker() {
 // Drawing and refreshing
 // ---------------------------------------------------------------------
 
-const pages = { index: home, distribution, jobs, job, workers, system, worker };
+// ---------------------------------------------------------------------
+// The Submit page
+// ---------------------------------------------------------------------
+
+// What the page holds between drawings: the templates the token may use,
+// the one picked, what was typed, and what was said last.
+const submitView = { drawn: false, templates: null, picked: null, values: {}, pool: null, token: '', trouble: '', sent: null, busy: false };
+
+async function submit() {
+  const view = submitView;
+  // What is typed must not be wiped by the page drawing itself again.
+  if (view.drawn) return null;
+  view.drawn = true;
+  const redraw = () => { view.drawn = false; refresh(); };
+  const head = el('div', { class: 'head' }, el('h1', { text: 'Start a job' }),
+    el('span', { class: 'quiet', text: 'needs a token; reading this site does not' }));
+  if (!control.api) {
+    return [head, el('p', { class: 'note', text: 'This site has no controls: the coordinator has published no address to send them to.' })];
+  }
+  const who = me();
+  const attempt = async (work) => {
+    view.trouble = '';
+    view.busy = true;
+    try { await work(); } catch (error) { view.trouble = error.message; }
+    view.busy = false;
+    redraw();
+  };
+  const load = async () => {
+    view.templates = (await call(remembered(TOKEN_KEY), 'GET', '/admin/v1/templates')).templates;
+    if (!view.templates.some((template) => template.name === view.picked)) view.picked = null;
+  };
+  if (who && view.templates === null && !view.trouble && !view.busy) {
+    attempt(load);
+  }
+  const tokenInput = el('input', {
+    id: 'submit-token', type: 'password', autocomplete: 'off', value: view.token,
+    on: { input: (event) => { view.token = event.target.value; } },
+  });
+  const tokenSection = el('section', { class: 'panel' }, el('h2', { text: '1. Token' }),
+    who
+      ? [el('p', { class: 'said', role: 'status' }, `Token ${who.name}, class ${who.class}. `, who.class === 'submitter'
+        ? `It may start jobs from ${who.templates.includes('*') ? 'every template' : `the templates ${who.templates.join(', ')}`} in ${who.pools.includes('*') ? 'every pool' : `the pools ${who.pools.join(', ')}`}, and cancel or run again its own jobs.`
+        : 'It may start jobs from every template.'),
+      el('div', { class: 'filters' }, button('Forget token', '', () => { forgetToken(); view.templates = null; view.picked = null; view.sent = null; view.trouble = ''; redrawAll(); }))]
+      : el('div', { class: 'form' },
+        el('div', { class: 'field' }, el('label', { for: 'submit-token', text: 'Your token' }), tokenInput),
+        el('div', { class: 'filters' }, button('Check token', '', () => attempt(async () => {
+          await checkToken(view.token.trim());
+          view.token = '';
+          await load();
+        })))),
+    el('p', { class: 'quiet', text: TOKEN_NOTE }));
+  const parts = [head, view.trouble ? el('p', { class: 'trouble', role: 'alert', text: view.trouble }) : null];
+  const sections = [tokenSection];
+  const picked = (view.templates || []).find((template) => template.name === view.picked);
+  if (who && view.templates) {
+    sections.push(el('section', { class: 'panel' }, el('h2', { text: '2. Job template' }),
+      view.templates.length
+        ? el('div', { class: 'choices', role: 'group', 'aria-label': 'Job template' }, view.templates.map((template) =>
+          el('button', {
+            type: 'button', class: 'choice', 'aria-pressed': String(template.name === view.picked),
+            on: { click: () => { view.picked = template.name; view.values = {}; view.pool = null; view.sent = null; redraw(); } },
+          }, el('span', { class: 'name', text: template.name }),
+          el('span', { class: 'quiet', text: `${template.description || 'No description'} (${template.os}/${template.arch})` }))))
+        : el('p', { class: 'note', text: 'There is no template this token may use.' })));
+  }
+  if (picked) {
+    const pools = picked.pools.filter((pool) => who.class !== 'submitter' || who.pools.includes('*') || who.pools.includes(pool));
+    const fields = picked.parameters.map((parameter, index) => {
+      const held = Object.prototype.hasOwnProperty.call(view.values, parameter.name) ? view.values[parameter.name] : parameter.default;
+      const type = { text: 'text', bool: 'bool', int: 'number', choice: 'choice' }[parameter.type];
+      const field = formField({
+        type, label: parameter.name, value: held, choices: parameter.choices,
+        help: [parameter.description, parameter.default === undefined && type !== 'bool' ? 'Required.' : ''].filter(Boolean).join(' '),
+      }, `param-${index}`);
+      const keep = () => { view.values[parameter.name] = field.read(); };
+      field.input.addEventListener('input', keep);
+      field.input.addEventListener('change', keep);
+      return { parameter, type, ...field };
+    });
+    const poolField = pools.length > 1 ? formField({ type: 'choice', label: 'Pool', value: view.pool || pools[0], choices: pools }, 'param-pool') : null;
+    if (poolField) poolField.input.addEventListener('change', () => { view.pool = poolField.read(); });
+    const send = button('Send', 'primary', () => attempt(async () => {
+      view.sent = null;
+      const parameters = {};
+      for (const { parameter, type, read } of fields) {
+        const value = read();
+        // What is left empty takes the template's default, or is asked for.
+        if (type === 'number' && value === null) continue;
+        if (type === 'text' && value === '' && parameter.default === undefined) throw new Error(`Parameter ${parameter.name} is required.`);
+        if (type === 'number' && !Number.isInteger(value)) throw new Error(`Parameter ${parameter.name} must be a whole number.`);
+        parameters[parameter.name] = value;
+      }
+      if (!pools.length) throw new Error('This token may not start jobs in any pool of this template.');
+      const reply = await call(remembered(TOKEN_KEY), 'POST', `/admin/v1/templates/${encodeURIComponent(picked.name)}/jobs`,
+        { pool: poolField ? poolField.read() : pools[0], parameters });
+      view.sent = reply.job_id;
+    }));
+    send.disabled = view.busy;
+    sections.push(el('section', { class: 'panel' }, el('h2', { text: `3. Parameters of ${picked.name}` }),
+      fields.length || poolField ? el('div', { class: 'form grid' }, fields.map(({ node }) => node), poolField ? poolField.node : null)
+        : el('p', { class: 'note', text: 'This template has no parameters.' }),
+      el('div', { class: 'filters' }, send),
+      view.sent ? el('p', { class: 'done', role: 'status' }, 'Queued as job ', jobLink(view.sent),
+        '. Its page follows the console output once a worker takes it.') : null));
+  }
+  const command = picked
+    ? ['ci-admin start', picked.name, ...picked.parameters.map((parameter) => `\\\n  --param ${parameter.name}=...`), '\\\n  --wait'].join(' ')
+    : 'ci-admin start <template> \\\n  --param <name>=<value> \\\n  --wait';
+  parts.push(el('div', { class: 'columns' },
+    el('div', { class: 'wide stack' }, sections),
+    el('div', { class: 'side' },
+      el('section', { class: 'panel' }, el('h2', { text: 'The same from a terminal' }),
+        el('p', { class: 'note-plain', text: 'This form sends one request. A script, or the automation of any forge, can send the same one.' }),
+        el('pre', { class: 'console short', text: command })),
+      el('section', { class: 'panel' }, el('h2', { text: 'Token classes' }),
+        el('p', { class: 'note-plain' }, el('strong', { text: 'Submitter: ' }), 'starts jobs from named templates in named pools; cancels and runs again its own jobs.'),
+        el('p', { class: 'note-plain' }, el('strong', { text: 'Operator: ' }), 'also cancels and runs again any job, rebuilds packages, drains and disconnects workers, pauses pools, holds testing.'),
+        el('p', { class: 'note-plain' }, el('strong', { text: 'Admin: ' }), 'everything, including promoting main and issuing tokens.')))));
+  return parts;
+}
+
+const pages = { index: home, distribution, jobs, job, workers, system, worker, submit };
 let drawing = false;
 let refreshSeconds = ['system', 'workers'].includes(document.body.dataset.page) ? HEALTH_REFRESH_SECONDS : REFRESH_SECONDS;
 let timer = null;
@@ -848,6 +1371,12 @@ async function refresh() {
   if (drawing) return;
   drawing = true;
   try {
+    if (control.api === undefined) {
+      // Where the controls send their calls. Without it there are none.
+      const site = await fetchJson('data/site.json').catch(() => null);
+      const address = site && site.value.api_url;
+      control.api = typeof address === 'string' && /^https?:\/\//.test(address) ? address : null;
+    }
     const parts = await pages[document.body.dataset.page]();
     if (parts) main.replaceChildren(...parts.flat().filter(Boolean));
   } catch (error) {
@@ -860,6 +1389,7 @@ async function refresh() {
   timer = setTimeout(refresh, refreshSeconds * 1000);
 }
 
+showToken();
 for (const link of document.querySelectorAll('.top nav a')) {
   if (link.dataset.nav === document.body.dataset.nav) link.setAttribute('aria-current', 'page');
 }

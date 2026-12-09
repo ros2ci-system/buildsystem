@@ -396,6 +396,8 @@ const MIGRATIONS: &[&str] = &[
         path text NOT NULL,
         status bigint NOT NULL
     );",
+    // 14: what a call of the admin API did, in words, for the site.
+    "ALTER TABLE admin_calls ADD COLUMN action text NOT NULL DEFAULT '';",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -534,6 +536,8 @@ pub struct AdminCall {
     pub method: String,
     pub path: String,
     pub status: i64,
+    /// What it did, in words; empty when it did nothing.
+    pub action: String,
 }
 
 /// A worker as the admin API lists it.
@@ -2214,11 +2218,12 @@ impl Db {
         method: &str,
         path: &str,
         status: u16,
+        action: &str,
     ) -> Result<(), Error> {
         self.with(|c| {
             c.execute(
-                "INSERT INTO admin_calls (token_id, token_name, class, method, path, status)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                "INSERT INTO admin_calls (token_id, token_name, class, method, path, status, action)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
                 &[
                     token.id.into(),
                     (&token.name).into(),
@@ -2226,6 +2231,7 @@ impl Db {
                     method.into(),
                     path.into(),
                     i64::from(status).into(),
+                    action.into(),
                 ],
             )?;
             Ok(())
@@ -2238,7 +2244,7 @@ impl Db {
             c.query(
                 &format!(
                     "SELECT to_char(at AT TIME ZONE 'UTC', {TIMESTAMP}), token_id, token_name,
-                            class, method, path, status
+                            class, method, path, status, action
                      FROM admin_calls ORDER BY id DESC LIMIT $1"
                 ),
                 &[limit.into()],
@@ -2253,6 +2259,37 @@ impl Db {
                     method: row.text(4)?.to_string(),
                     path: row.text(5)?.to_string(),
                     status: row.int(6)?,
+                    action: row.text(7)?.to_string(),
+                })
+            })
+            .collect()
+        })
+    }
+
+    /// The newest calls of the admin API that did something, for the
+    /// site.
+    pub fn admin_actions(&self, limit: i64) -> Result<Vec<AdminCall>, Error> {
+        self.with(|c| {
+            c.query(
+                &format!(
+                    "SELECT to_char(at AT TIME ZONE 'UTC', {TIMESTAMP}), token_id, token_name,
+                            class, method, path, status, action
+                     FROM admin_calls WHERE action <> '' AND status < 300
+                     ORDER BY id DESC LIMIT $1"
+                ),
+                &[limit.into()],
+            )?
+            .iter()
+            .map(|row| {
+                Ok(AdminCall {
+                    at: row.text(0)?.to_string(),
+                    token_id: row.int(1)?,
+                    token_name: row.text(2)?.to_string(),
+                    class: row.text(3)?.to_string(),
+                    method: row.text(4)?.to_string(),
+                    path: row.text(5)?.to_string(),
+                    status: row.int(6)?,
+                    action: row.text(7)?.to_string(),
                 })
             })
             .collect()

@@ -4908,3 +4908,152 @@ fn the_admin_api_speaks_tls_when_given_a_certificate() {
     assert_eq!(call(&other, "https"), None);
     assert_ne!(call(&Connector::plain_only(), "http"), Some(200));
 }
+
+#[test]
+fn only_the_site_may_call_the_admin_api_from_a_browser() {
+    let store = Store::start();
+    let Some(c) = Coordinator::start(&[
+        "--publish-url",
+        &store.url,
+        PUBLISH_OFTEN[0],
+        PUBLISH_OFTEN[1],
+        "--site-url",
+        "https://Build.Example.org/site/",
+        "--api-url",
+        "https://api.example.org/",
+    ]) else {
+        return;
+    };
+    let good = c.admin_token();
+    let site = "https://build.example.org";
+    // The status of a call and the headers a browser decides by.
+    let call = |method: &str, path: &str, origin: Option<&str>, token: Option<&str>| {
+        let url = Url::parse(&format!("{}{path}", c.admin_url)).unwrap();
+        let host = url.host_header();
+        let authorization = token.map(|t| format!("Bearer {t}"));
+        let mut request = Request::new(method, &url.target, &host);
+        if let Some(origin) = origin {
+            request = request.header("Origin", origin);
+        }
+        if let Some(value) = &authorization {
+            request = request.header("Authorization", value);
+        }
+        let response = Connector::plain_only().send(&url, request).unwrap();
+        let header = |name: &str| response.header(name).map(str::to_string);
+        (
+            response.status,
+            header("access-control-allow-origin"),
+            header("access-control-allow-methods"),
+            header("access-control-allow-headers"),
+        )
+    };
+
+    // What a browser asks first, which carries no token.
+    let (status, origin, methods, headers) =
+        call("OPTIONS", "/admin/v1/pools/ci/pause", Some(site), None);
+    assert_eq!(status, 204);
+    assert_eq!(origin.as_deref(), Some(site));
+    assert_eq!(methods.as_deref(), Some("GET, POST"));
+    assert_eq!(headers.as_deref(), Some("authorization, content-type"));
+    // From anywhere else it is a call without a token, and no origin is
+    // named, so a browser lets no page there read anything.
+    for other in [
+        Some("https://evil.example"),
+        Some("https://build.example.org.evil.example"),
+        Some("null"),
+        None,
+    ] {
+        let (status, origin, methods, _) = call("OPTIONS", "/admin/v1/whoami", other, None);
+        assert_eq!(status, 401, "{other:?}");
+        assert_eq!((origin, methods), (None, None), "{other:?}");
+    }
+
+    // The call itself names the site's origin, whatever its answer.
+    let (status, origin, _, _) = call("GET", "/admin/v1/whoami", Some(site), Some(&good));
+    assert_eq!((status, origin.as_deref()), (200, Some(site)));
+    let (status, origin, _, _) = call("GET", "/admin/v1/whoami", Some(site), None);
+    assert_eq!((status, origin.as_deref()), (401, Some(site)));
+    // A call from another origin is answered, as to any program with the
+    // token, but the answer names no origin.
+    let (status, origin, _, _) = call(
+        "GET",
+        "/admin/v1/whoami",
+        Some("https://evil.example"),
+        Some(&good),
+    );
+    assert_eq!((status, origin), (200, None));
+
+    // The site is told where to send its calls.
+    let site_document = store.wait_for("where the site sends its calls", |store| {
+        store.json("data/site.json")
+    });
+    assert_eq!(str_of(&site_document, "api_url"), "https://api.example.org");
+
+    // What is done is published in words, with who did it; what was
+    // refused is not.
+    let (_, operator) = create_token(&c, "an operator", "operator", &[]);
+    assert_eq!(
+        as_token(&c, &operator, "POST", "/admin/v1/pools/ci/pause", None).0,
+        200
+    );
+    assert_eq!(
+        as_token(&c, &operator, "POST", "/admin/v1/promotions", None).0,
+        403
+    );
+    let calls = store.wait_for("who did what", |store| {
+        let document = store.json("data/calls.json")?;
+        let calls = document.get("calls")?.as_array()?.to_vec();
+        calls
+            .iter()
+            .any(|call| str_of(call, "action") == "paused pool ci")
+            .then_some(calls)
+    });
+    assert_eq!(str_of(&calls[0], "action"), "paused pool ci");
+    assert_eq!(str_of(&calls[0], "token"), "an operator");
+    assert_eq!(str_of(&calls[0], "class"), "operator");
+    assert_eq!(
+        str_of(&calls[1], "action"),
+        "created operator token 2: an operator"
+    );
+    assert_eq!(calls.len(), 2);
+    let paused = store.wait_for("the paused pool", |store| {
+        let document = store.json("data/workers.json")?;
+        let pools = document.get("paused_pools")?.as_array()?.to_vec();
+        (!pools.is_empty()).then_some(pools)
+    });
+    assert_eq!(str_of(&paused[0], "pool"), "ci");
+    assert_eq!(str_of(&paused[0], "by"), "an operator");
+
+    // A job's record says who asked for it and from what.
+    assert_eq!(
+        c.admin(
+            "PUT",
+            "/admin/v1/templates/ci",
+            Some(template(&["release"]))
+        )
+        .0,
+        200
+    );
+    let body = Value::object([(
+        "parameters",
+        Value::object([("branch", Value::from("main"))]),
+    )]);
+    let (status, reply) = as_token(
+        &c,
+        &operator,
+        "POST",
+        "/admin/v1/templates/ci/jobs",
+        Some(body),
+    );
+    assert_eq!(status, 201, "{reply:?}");
+    let job_id = reply.get("job_id").unwrap().as_i64().unwrap();
+    let session = c.register("release", "linux", "amd64");
+    assert_eq!(c.claim(&session), Some((job_id, 1)));
+    let record = store.job(job_id, "the running job", |record| {
+        str_of(record, "state") == "running"
+    });
+    assert_eq!(str_of(&record, "submitted_by_name"), "an operator");
+    assert_eq!(str_of(&record, "template"), "ci");
+    assert_eq!(record.get("by_reconciler").unwrap().as_bool(), Some(false));
+    assert!(record.get("rerun_of").unwrap().is_null());
+}

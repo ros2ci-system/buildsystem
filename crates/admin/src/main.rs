@@ -742,7 +742,7 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
             for call in reply.get("calls").and_then(Value::as_array).unwrap_or(&[]) {
                 let text = |key: &str| call.get(key).and_then(Value::as_str).unwrap_or("?");
                 println!(
-                    "{}  {:>3}  {:<6} {}  by {} {} ({})",
+                    "{}  {:>3}  {:<6} {}  by {} {} ({}){}",
                     text("at"),
                     call.get("status").and_then(Value::as_i64).unwrap_or(0),
                     text("method"),
@@ -750,6 +750,10 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                     text("class"),
                     call.get("token_id").and_then(Value::as_i64).unwrap_or(0),
                     text("token_name"),
+                    match text("action") {
+                        "" | "?" => String::new(),
+                        action => format!(": {action}"),
+                    },
                 );
             }
             Ok(ExitCode::SUCCESS)
