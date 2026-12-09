@@ -364,14 +364,13 @@ server in front of it where a CDN would be (2026-12-09):
 | The reconciler built 5 real packages in a chain of 4 levels for Ubuntu 26.04 and for RHEL 10, each build reading the building stage from the store's address | All 10 builds passed |
 | apt on Ubuntu 26.04 and dnf on AlmaLinux 10, set up with the lines the site shows, installing from main at the store's address | 5 and 9 packages installed; apt with another key refused the repository |
 | A reader of all six stages through that run, checking each signed top, every part it names and every package file: 31,752 tops, 109,620 files | No fault; every request answered 200 |
-| The same reader, on a sample of 30 files a stage, at scale: 200 stand-in packages on five targets in three repositories, a full build, a promotion of main, and part of a rebuild of everything; 219 changes of a top, 150,128 requests | No fault; every request answered 200 |
-| Copies inside the store when testing and main took the builds in | 3,400 each time, none uploaded; 1,400 copies in 2.5 s |
+| The same reader, on a sample of 30 files a stage, at scale: 200 stand-in packages on five targets in three repositories, through a full build, a promotion of main, a rebuild of everything, a second promotion and setting main back; 267 changes of a top, 206,367 requests | No fault; every request answered 200 |
+| Copies inside the store when testing and main took the builds in, in that run | 6,681 files uploaded and 13,362 copied; 1,400 copies took 2.5 s |
+| Builds that a stage stopped listing, in that run | 3,281 files a stage, kept in the store for the hour and still answered |
 | The full build at scale without and with every stage stored | 225 s and 256 s |
-| The pairs signed apart, read 31,752 times in the real run | 2 did not fit |
+| The pairs signed apart | 2 of 31,752 reads did not fit in the real run, 8 of 10,395 at scale |
 
-The run at scale was cut short by this machine running out of memory
-part of the way through the rebuild of everything; the second promotion
-and setting main back were not reached. Not tested: a real CDN, a store
+Not tested: a real CDN, a store
 other than Garage, a store far away, and repositories of real size (the
 Rolling repository for Ubuntu is about 46 GB for two architectures, so
 three stored stages of it hold about 140 GB).
