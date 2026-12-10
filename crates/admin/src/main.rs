@@ -15,7 +15,44 @@ use ci_json::Value;
 use ci_net::{Connector, Url};
 use ci_openpgp::SigningKey;
 
+/// Prints as the macro of the same name in the standard library does,
+/// except when whoever read the output has gone away, as in
+/// `ci-admin reconcile-status | head`: then the tool stops quietly, where the
+/// standard macro panics.
+macro_rules! println {
+    () => {
+        $crate::print_out(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::print_out(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+macro_rules! print {
+    ($($arg:tt)*) => {
+        $crate::print_out(format_args!($($arg)*))
+    };
+}
+
 mod release;
+
+/// The exit status of a program that was writing to a pipe nobody reads
+/// any more, as a shell reports it.
+const EXIT_PIPE_CLOSED: i32 = 141;
+
+/// What came of writing to standard output. If the reader has gone away
+/// there is nobody to tell, and the tool ends here.
+fn written<T>(result: io::Result<T>) -> io::Result<T> {
+    if matches!(&result, Err(e) if e.kind() == io::ErrorKind::BrokenPipe) {
+        std::process::exit(EXIT_PIPE_CLOSED);
+    }
+    result
+}
+
+fn print_out(text: std::fmt::Arguments<'_>) {
+    if let Err(e) = written(io::stdout().lock().write_fmt(text)) {
+        panic!("failed printing to stdout: {e}");
+    }
+}
 
 const USAGE: &str = "\
 Usage: ci-admin [--admin-url <url>] [--token-file <file>] [--ca-file <file>]
@@ -331,8 +368,8 @@ impl Admin {
         let skipped = io::copy(&mut (&mut response).take(from), &mut io::sink())
             .map_err(|e| e.to_string())?;
         let mut out = io::stdout().lock();
-        let copied = io::copy(&mut response, &mut out).map_err(|e| e.to_string())?;
-        out.flush().map_err(|e| e.to_string())?;
+        let copied = written(io::copy(&mut response, &mut out)).map_err(|e| e.to_string())?;
+        written(out.flush()).map_err(|e| e.to_string())?;
         Ok(skipped + copied)
     }
 }
@@ -1597,7 +1634,7 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
             }
             if !has("yes") {
                 print!("Change main now? Type yes to go on: ");
-                io::stdout().flush().map_err(|e| e.to_string())?;
+                written(io::stdout().flush()).map_err(|e| e.to_string())?;
                 let mut answer = String::new();
                 io::stdin()
                     .read_line(&mut answer)
