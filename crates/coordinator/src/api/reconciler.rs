@@ -429,6 +429,10 @@ struct Wanted {
     test_depends: Vec<String>,
     /// The groups it is a member of.
     groups: Vec<String>,
+    /// The other packages in the groups it depends on. It is built and
+    /// run with those of them that are built for a target, and is not
+    /// held back by one that is not.
+    group_members: Vec<String>,
     /// How its build differs from the build every package gets, as JSON
     /// by package format, or nothing. For one target it holds only the
     /// settings for the format of that target's packages.
@@ -469,6 +473,36 @@ fn waits_for(target: &Target, wanted: &WantedPackages) -> WantedPackages {
             (name.clone(), package)
         })
         .collect()
+}
+
+/// The packages that are built for a target, each with what it waits for
+/// there and with the build settings for the target's package format,
+/// and the packages that are not built there, each with why.
+///
+/// A package that depends on a group waits for the members of the group
+/// that are built here, and only for those: a member that is not built
+/// for this target does not take the package with it.
+fn built_here(
+    target: &Target,
+    wanted: &WantedPackages,
+    unresolved: &[Unresolved],
+    format: &str,
+) -> (WantedPackages, BTreeMap<String, String>) {
+    let mut wanted = waits_for(target, wanted);
+    settings_for(&mut wanted, format);
+    // What is not built here is set aside before anything is ordered.
+    let not_built = not_built(target, &wanted, unresolved);
+    wanted.retain(|name, _| !not_built.contains_key(name));
+    let here: BTreeSet<String> = wanted.keys().cloned().collect();
+    for package in wanted.values_mut() {
+        let members = std::mem::take(&mut package.group_members);
+        package
+            .depends
+            .extend(members.into_iter().filter(|member| here.contains(member)));
+        package.depends.sort();
+        package.depends.dedup();
+    }
+    (wanted, not_built)
 }
 
 /// Puts packages in an order in which each comes after everything it
@@ -619,9 +653,6 @@ impl Coordinator {
         let Some((commit, wanted, unresolved)) = self.wanted_packages(&config)? else {
             return Ok(());
         };
-        // The same for every job of this step, so it is made once, and
-        // only if a job is queued.
-        let distribution = OnceCell::new();
         let mut done = Done::default();
         // First every target's finished builds are published, then each
         // repository's index is written once, and only then is anything
@@ -657,6 +688,12 @@ impl Coordinator {
         let (mine_indexed, all_indexed) = (Db::thread_use(), self.db.total_use());
         let mut waiting = Vec::new();
         for (target, progress) in config.targets.iter().zip(progress) {
+            // What a target's jobs are told the distribution holds: the
+            // packages built for that target, so that a group has the
+            // members it has there. The same for every job of the target
+            // in this step, so it is made once, and only if a job is
+            // queued.
+            let distribution = OnceCell::new();
             waiting.push(self.queue_builds(
                 &config,
                 target,
@@ -994,6 +1031,9 @@ impl Coordinator {
         let detail = ci_json::parse(&intake.detail).map_err(|e| e.to_string())?;
         let mut wanted = BTreeMap::new();
         let mut keys: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+        // The groups each package depends on, and the members of each group.
+        let mut group_depends: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut members: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let releases: Vec<(&str, &str)> = list(&detail, "releases")
             .iter()
             .map(|release| (word(release, "repository"), word(release, "version")))
@@ -1026,6 +1066,10 @@ impl Coordinator {
                         strings(package, "test_depends"),
                     ),
                 );
+                group_depends.insert(name.clone(), strings(package, "group_depends"));
+                for group in strings(package, "groups") {
+                    members.entry(group).or_default().insert(name.clone());
+                }
                 wanted.insert(
                     name,
                     Wanted {
@@ -1037,6 +1081,7 @@ impl Coordinator {
                         depends: Vec::new(),
                         test_depends: Vec::new(),
                         groups: strings(package, "groups"),
+                        group_members: Vec::new(),
                         build: package.get("build").map(Value::to_json).unwrap_or_default(),
                     },
                 );
@@ -1056,6 +1101,15 @@ impl Coordinator {
             };
             package.depends = among(&keys[name].0);
             package.test_depends = among(&keys[name].1);
+            package.group_members = group_depends[name]
+                .iter()
+                .filter_map(|group| members.get(group))
+                .flatten()
+                .filter(|member| *member != name)
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
         }
         let unresolved = list(&detail, "unsupported")
             .iter()
@@ -1089,11 +1143,8 @@ impl Coordinator {
         done: &mut Done,
     ) -> Result<Progress, String> {
         let err = |e: ci_postgres::Error| e.to_string();
-        let mut wanted = waits_for(target, wanted);
-        settings_for(&mut wanted, &self.package_format(target)?);
-        // What is not built here is set aside before anything is ordered.
-        let not_built = not_built(target, &wanted, unresolved);
-        wanted.retain(|name, _| !not_built.contains_key(name));
+        let (wanted, not_built) =
+            built_here(target, wanted, unresolved, &self.package_format(target)?);
         let building = self
             .db
             .stage_builds(&target.repository, Stage::Building)
@@ -1476,10 +1527,8 @@ impl Coordinator {
         // The health gate counts the distribution's packages, built here
         // or not. The set holds only what is built here.
         let all = wanted.len();
-        let mut wanted = waits_for(target, wanted);
-        settings_for(&mut wanted, &self.package_format(target)?);
-        let not_built = not_built(target, &wanted, unresolved);
-        wanted.retain(|name, _| !not_built.contains_key(name));
+        let (wanted, not_built) =
+            built_here(target, wanted, unresolved, &self.package_format(target)?);
         let wanted = &wanted;
         let mut promoted = false;
         let status = if stage.held {
@@ -2171,6 +2220,7 @@ mod tests {
             depends: depends.iter().map(|d| d.to_string()).collect(),
             test_depends: Vec::new(),
             groups: Vec::new(),
+            group_members: Vec::new(),
             build: String::new(),
         }
     }
@@ -2432,6 +2482,46 @@ mod tests {
             key: key.to_string(),
             test_only,
         }
+    }
+
+    #[test]
+    fn a_package_waits_for_the_members_of_a_group_that_are_built_for_the_target() {
+        let mut wanted = packages(&[
+            ("rmw", &[]),
+            ("fast", &["rmw"]),
+            ("connext", &["rmw"]),
+            ("implementation", &["rmw"]),
+            ("above", &["implementation"]),
+        ]);
+        wanted.get_mut("implementation").unwrap().group_members =
+            vec!["connext".to_string(), "fast".to_string()];
+        wanted.get_mut("implementation").unwrap().build =
+            r#"{"rpm":{"cmake_args":["-DA=ON"]}}"#.to_string();
+        let found = [unresolved("connext", "rti-connext-dds", false)];
+
+        // Where every member is built, it waits for every member.
+        let (here, not_built) = built_here(&target(""), &wanted, &found, "rpm");
+        assert!(not_built.is_empty());
+        assert_eq!(here["implementation"].depends, ["connext", "fast", "rmw"]);
+        assert_eq!(
+            here["implementation"].build,
+            r#"{"rpm":{"cmake_args":["-DA=ON"]}}"#
+        );
+
+        // Where one is not built, it waits for the others and is built
+        // all the same, and so is what depends on it.
+        let lenient = target(r#", "unresolved_keys": "unsupported""#);
+        let (here, not_built) = built_here(&lenient, &wanted, &found, "deb");
+        assert_eq!(not_built.keys().collect::<Vec<_>>(), ["connext"]);
+        assert_eq!(here["implementation"].depends, ["fast", "rmw"]);
+        assert_eq!(here["implementation"].build, "");
+        assert!(here.contains_key("above") && !here.contains_key("connext"));
+        let (order, stuck) = build_order(&here);
+        assert!(stuck.is_empty());
+        let place = |name: &str| order.iter().position(|package| package == name).unwrap();
+        assert!(
+            place("fast") < place("implementation") && place("implementation") < place("above")
+        );
     }
 
     #[test]

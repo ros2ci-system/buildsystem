@@ -65,6 +65,8 @@ fn is_plain_text(text: &str) -> bool {
 /// The package formats a build setting can be for, and the settings.
 pub(super) const BUILD_FORMATS: [&str; 2] = ["deb", "rpm"];
 const BUILD_SETTINGS: [&str; 3] = ["cmake_args", "compiler_flags", "undefine_macros"];
+/// The setting that is not a list of words: groups, each with a member.
+const BUILD_ONE_OF: &str = "run_with_one_of";
 
 /// Whether this is the name of an RPM macro.
 fn is_macro_name(text: &str) -> bool {
@@ -88,8 +90,9 @@ fn is_build_option(text: &str) -> bool {
 
 /// How a package's build differs from the build every package gets, as
 /// the release check or the source archive job described it: by package
-/// format, the arguments for CMake, the flags for the compilers, and for
-/// RPM packages the macros to undefine.
+/// format, the arguments for CMake, the flags for the compilers, for RPM
+/// packages the macros to undefine, and the groups of which one member is
+/// enough where the package runs.
 /// Written again in one order, so that the same settings are the same
 /// text. `None` for a package that has none; an error for settings that
 /// are not understood, since leaving one out would be another build.
@@ -110,10 +113,9 @@ pub(super) fn build_settings(package: &Value) -> Result<Option<Value>, ()> {
             continue;
         };
         let said = said.as_object().ok_or(())?;
-        if said
-            .iter()
-            .any(|(setting, _)| !BUILD_SETTINGS.contains(&setting.as_str()))
-        {
+        if said.iter().any(|(setting, _)| {
+            !BUILD_SETTINGS.contains(&setting.as_str()) && setting != BUILD_ONE_OF
+        }) {
             return Err(());
         }
         let mut settings = Vec::new();
@@ -145,6 +147,29 @@ pub(super) fn build_settings(package: &Value) -> Result<Option<Value>, ()> {
                 .collect::<Result<_, _>>()?;
             if !options.is_empty() {
                 settings.push((setting.to_string(), Value::strings(options)));
+            }
+        }
+        // The groups of which one member is enough where the package
+        // runs, each with the member that is preferred: names, in order.
+        if let Some((_, groups)) = said.iter().find(|(name, _)| name == BUILD_ONE_OF) {
+            let mut groups: Vec<(String, Value)> = groups
+                .as_object()
+                .ok_or(())?
+                .iter()
+                .map(|(group, member)| {
+                    let member = member.as_str().filter(|name| is_ros_name(name)).ok_or(())?;
+                    if !is_ros_name(group) {
+                        return Err(());
+                    }
+                    Ok((group.clone(), Value::from(member)))
+                })
+                .collect::<Result<_, ()>>()?;
+            groups.sort_by(|a, b| a.0.cmp(&b.0));
+            if groups.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(());
+            }
+            if !groups.is_empty() {
+                settings.push((BUILD_ONE_OF.to_string(), Value::Object(groups)));
             }
         }
         if !settings.is_empty() {
@@ -289,13 +314,18 @@ impl Coordinator {
                     .collect()
             };
             // What it needs to build and run, what only its tests need,
-            // and the groups it is a member of.
-            let (depends, test_depends, groups) =
-                (words("depends"), words("test_depends"), words("groups"));
+            // the groups it is a member of, and the groups it depends on.
+            let (depends, test_depends, groups, group_depends) = (
+                words("depends"),
+                words("test_depends"),
+                words("groups"),
+                words("group_depends"),
+            );
             if !depends
                 .iter()
                 .chain(&test_depends)
                 .chain(&groups)
+                .chain(&group_depends)
                 .all(|key| is_plain_text(key))
             {
                 return Err(reject(
@@ -316,6 +346,7 @@ impl Coordinator {
                 ("depends", Value::strings(depends)),
                 ("test_depends", Value::strings(test_depends)),
                 ("groups", Value::strings(groups)),
+                ("group_depends", Value::strings(group_depends)),
             ];
             if let Some(build) = build {
                 members.push(("build", build));
@@ -483,6 +514,14 @@ mod tests {
                 r#"{"rpm":{"undefine_macros":["_annotated_build"]}}"#.to_string()
             ))
         );
+        assert_eq!(
+            kept(r#"{"deb":{"run_with_one_of":{"zz":"b","rmw_implementation_packages":"rmw_fastrtps_cpp"},"cmake_args":["-DA=ON"]}}"#),
+            Ok(Some(
+                r#"{"deb":{"cmake_args":["-DA=ON"],"run_with_one_of":{"rmw_implementation_packages":"rmw_fastrtps_cpp","zz":"b"}}}"#
+                    .to_string()
+            ))
+        );
+        assert_eq!(kept(r#"{"rpm":{"run_with_one_of":{}}}"#), Ok(None));
         // Settings that say nothing are no settings.
         assert_eq!(kept(r#"{}"#), Ok(None));
         assert_eq!(kept(r#"{"deb":{"cmake_args":[]}}"#), Ok(None));
@@ -498,6 +537,11 @@ mod tests {
             r#"{"deb":{"cmake_args":["-DA=\"b\""]}}"#,
             r#"{"deb":{"cmake_args":["--"]}}"#,
             r#"{"deb":{"cmake_args":[1]}}"#,
+            r#"{"deb":{"run_with_one_of":["a=b"]}}"#,
+            r#"{"deb":{"run_with_one_of":{"a":"b c"}}}"#,
+            r#"{"deb":{"run_with_one_of":{"a b":"c"}}}"#,
+            r#"{"deb":{"run_with_one_of":{"a":1}}}"#,
+            r#"{"deb":{"run_with_one_of":{"a":"b","a":"c"}}}"#,
             r#"{"deb":{"undefine_macros":["_annotated_build"]}}"#,
             r#"{"rpm":{"undefine_macros":["_a b"]}}"#,
             r#"{"rpm":{"undefine_macros":["%{x}"]}}"#,

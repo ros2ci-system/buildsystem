@@ -517,8 +517,23 @@ ci-admin rebuild --package rcutils
   address: the pages are HTML and scripts made from a package's source
   by a build job, and a page at the site's address could read the token
   a visitor gave the site.
-- **Not done:** group dependencies (a package that depends on whichever
-  members of a group are built for the target); build settings other
+- **Groups.** A package that depends on a group (`<group_depend>`) is
+  built and run with the members of the group that are built for the
+  target, and waits for them. A member that is not built for a target
+  does not take the package with it. Each target's jobs are told which
+  packages are built for that target, so the packaging finds the same
+  members: bloom's macros for RPM, dyndeb for Debian. Conditions in a
+  manifest are decided with `DISABLE_GROUPS_WORKAROUND` set, so the
+  dependencies a manifest lists for tools that cannot resolve a group
+  do not count. Where it runs, a package requires every member, unless
+  its release says under `build` that one is enough: `run_with_one_of`
+  names such groups, each with the member that is preferred. The
+  package then requires any one member, the preferred one first for
+  Debian and suggested for RPM, and is still built with all of them.
+  `rmw_implementation` needs this, so that installing it does not
+  bring in every RMW. The release check refuses a group the package
+  does not depend on and a preferred member that is not in the group.
+- **Not done:** build settings other
   than those above, such as a dependency a package does not declare
   or a path for the scan of a package's libraries; reporting a failed
   build anywhere but on the site and through alerts; cross-references
