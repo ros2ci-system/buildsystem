@@ -2896,6 +2896,20 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     let summary = &overview.get("distributions").unwrap().as_array().unwrap()[0];
     assert_eq!(str_of(summary, "name"), "rolling");
     assert!(summary.get("packages").is_none(), "the overview is short");
+
+    // A build that waits in the queue is taken out of it when something
+    // it depends on stops being up to date: "high" is queued against the
+    // new "low", and then "low" is to be built once more.
+    rebuild_low();
+    assert_eq!(build("low", "success"), 7);
+    wait_for(&["high queued 6", "low up_to_date 7"]);
+    rebuild_low();
+    wait_for(&["high blocked 6", "low queued 8"]);
+    // The next job is "low", not the build of "high" that was queued
+    // before it; "high" is built after, against that "low".
+    assert_eq!(build("low", "success"), 8);
+    assert_eq!(build("high", "success"), 7);
+    wait_for(&["high up_to_date 7", "low up_to_date 8"]);
     let _ = fs::remove_file(&key_path);
 }
 

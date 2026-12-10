@@ -1392,6 +1392,35 @@ impl Coordinator {
         let mut later = Vec::new();
         for name in &order {
             if unfinished.contains(name) {
+                // A build that waits in the queue was queued when all it
+                // depends on was up to date. If something of that is not
+                // any more, because it is being built again or failed,
+                // the build would be made against what is on its way
+                // out: it is taken out of the queue, and the package
+                // waits as any other behind that dependency does. A
+                // build that a worker has started is left to finish.
+                let behind = wanted[name]
+                    .depends
+                    .iter()
+                    .any(|dep| !up_to_date.contains(dep));
+                let queued = rows
+                    .get(name)
+                    .filter(|row| behind && row.status == "queued");
+                if let Some((before, job_id)) = queued.and_then(|row| Some((row, row.job_id?))) {
+                    if self.db.cancel_queued_job(job_id).map_err(err)? {
+                        let mut row = before.clone();
+                        row.state = "stale".to_string();
+                        row.status = "blocked".to_string();
+                        row.job_id = None;
+                        waiting -= 1;
+                        eprintln!(
+                            "reconciler: {}: took {name} out of the queue, job {job_id}: \
+                             a package it depends on is no longer up to date",
+                            target.name
+                        );
+                        self.save_build(target, Some(before), &row, None, &mut later)?;
+                    }
+                }
                 continue;
             }
             let package = &wanted[name];

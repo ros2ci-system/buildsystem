@@ -3422,6 +3422,21 @@ impl Db {
         })
     }
 
+    /// Takes a job that no worker has started out of the queue, as
+    /// cancelled. Returns `false`, and changes nothing, when the job has
+    /// started or is not there.
+    pub fn cancel_queued_job(&self, job_id: i64) -> Result<bool, Error> {
+        self.with(|c| {
+            let changed = c.execute(
+                "UPDATE jobs SET cancel_requested = true, state = 'finished',
+                    outcome = 'cancelled', finished_at = now()
+                 WHERE id = $1 AND state = 'queued'",
+                &[job_id.into()],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     /// The state of each of the jobs named that exists: `queued`,
     /// `running` or `finished`. One query, however many jobs.
     pub fn job_states(&self, job_ids: &[i64]) -> Result<BTreeMap<i64, String>, Error> {
