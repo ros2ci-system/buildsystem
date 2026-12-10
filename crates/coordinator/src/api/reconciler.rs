@@ -505,6 +505,24 @@ fn built_here(
     (wanted, not_built)
 }
 
+/// Why a package that is in a dependency cycle, or behind one, is blocked.
+const CYCLE_REASON: &str = "it is part of a dependency cycle, or depends on one";
+
+/// Drops the message of a package that is looked at as one that is built
+/// for the target and can be ordered, unless the message is its own.
+///
+/// A package's message is why its last build failed, which stands for as
+/// long as that build is the last. While a package is not built for the
+/// target, or is in a dependency cycle, the message says that instead,
+/// and that reason must not outlive the status it was for: a package
+/// that is only waiting for what it depends on would go on saying it is
+/// not built here.
+fn without_stale_reason(row: &mut PackageBuild) {
+    if row.state != "failed" || row.status == "unsupported" || row.message == CYCLE_REASON {
+        row.message.clear();
+    }
+}
+
 /// Puts packages in an order in which each comes after everything it
 /// depends on. Returns the order and the packages that could not be
 /// placed, which are the ones in or behind a dependency cycle.
@@ -1391,6 +1409,7 @@ impl Coordinator {
                 next_retry_at: None,
                 message: String::new(),
             });
+            without_stale_reason(&mut row);
             let retry_in = None;
 
             // Then decide what the package needs.
@@ -1500,7 +1519,7 @@ impl Coordinator {
                 message: String::new(),
             });
             row.status = "blocked".to_string();
-            row.message = "it is part of a dependency cycle, or depends on one".to_string();
+            row.message = CYCLE_REASON.to_string();
             self.save_build(target, before, &row, None, &mut later)?;
         }
         self.db
@@ -2482,6 +2501,46 @@ mod tests {
             key: key.to_string(),
             test_only,
         }
+    }
+
+    #[test]
+    fn a_reason_for_another_status_does_not_outlive_it() {
+        let row = |state: &str, status: &str, message: &str| {
+            let mut row = PackageBuild {
+                package: "a".to_string(),
+                state: state.to_string(),
+                status: status.to_string(),
+                inputs: String::new(),
+                version: String::new(),
+                revision: 0,
+                job_id: None,
+                attempts: 0,
+                retry_due: true,
+                next_retry_at: None,
+                message: message.to_string(),
+            };
+            without_stale_reason(&mut row);
+            row.message
+        };
+        let not_built = "it depends on b, which is not built for this target";
+        // Why its last build failed stands, whatever its status is now.
+        assert_eq!(
+            row("failed", "failed", "job 7: build_failed"),
+            "job 7: build_failed"
+        );
+        assert_eq!(
+            row("failed", "blocked", "job 7: build_failed"),
+            "job 7: build_failed"
+        );
+        // Why it was not built here, or was held by a cycle, does not.
+        assert_eq!(row("none", "unsupported", not_built), "");
+        assert_eq!(row("published", "unsupported", not_built), "");
+        assert_eq!(row("failed", "unsupported", not_built), "");
+        assert_eq!(row("none", "blocked", CYCLE_REASON), "");
+        assert_eq!(row("failed", "blocked", CYCLE_REASON), "");
+        // Nor does one that an earlier version of this left behind.
+        assert_eq!(row("none", "blocked", not_built), "");
+        assert_eq!(row("published", "up_to_date", not_built), "");
     }
 
     #[test]
