@@ -130,6 +130,12 @@ function jobTitle(summary) {
   return subject ? `${kind}: ${subject}${distro}` : `${kind}${distro}`;
 }
 
+/** The target a job builds for, when its description names one. */
+function jobTarget(summary) {
+  const target = summary && summary.parameters && summary.parameters.target;
+  return typeof target === 'string' ? target : '';
+}
+
 function table(headings, rows) {
   return el('div', { class: 'scroll' },
     el('table', {},
@@ -402,6 +408,7 @@ function jobRows(jobs) {
   return jobs.map((job) => el('tr', {},
     el('td', {}, jobLink(job.job_id)),
     el('td', { class: 'wrap', text: jobTitle(job.summary) }),
+    el('td', { text: jobTarget(job.summary) }),
     el('td', { text: `${job.os}/${job.arch}` }),
     el('td', { text: job.pool }),
     el('td', {}, statePill(jobState(job))),
@@ -410,7 +417,7 @@ function jobRows(jobs) {
     el('td', { text: job.started_at && job.finished_at ? span((Date.parse(job.finished_at) - Date.parse(job.started_at)) / 1000) : '' })));
 }
 
-const JOB_HEADINGS = ['Job', 'What', 'Platform', 'Pool', 'State', 'Worker', 'Started', 'Took'];
+const JOB_HEADINGS = ['Job', 'What', 'Target', 'Platform', 'Pool', 'State', 'Worker', 'Started', 'Took'];
 
 function targetRows(distribution, controls) {
   return distribution.targets.map((target) => {
@@ -841,6 +848,8 @@ async function job() {
     el('div', { class: 'columns' },
       el('div', { class: 'side' },
         el('section', { class: 'panel' }, el('h2', { text: 'Details' }), el('dl', {},
+          jobTarget(r.summary) ? detail('Target', jobTarget(r.summary)) : null,
+          detail('Platform', `${r.os}/${r.arch}`),
           detail('Pool', r.pool),
           detail('Asked for by', r.by_reconciler ? 'the reconciler'
             : (r.submitted_by_name ? `token ${r.submitted_by_name}` : 'not recorded')),

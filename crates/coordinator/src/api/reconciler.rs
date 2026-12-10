@@ -1765,6 +1765,8 @@ impl Coordinator {
             .public_key_armored();
         let mut parameters = vec![
             ("package", Value::from(package)),
+            // For people: lists and job pages show which target a build is for.
+            ("target", Value::from(target.name.as_str())),
             ("rosdistro", Value::from(config.rosdistro.as_str())),
             ("rosdistro_url", Value::from(config.rosdistro_url(commit))),
             ("revision", Value::Int(revision)),
