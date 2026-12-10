@@ -1201,8 +1201,9 @@ cargo test --workspace
 
 Apache-2.0. See [LICENSE](LICENSE).
 
-The site's tab icon, `site/icon.svg`, is the ROS logo, taken unchanged
-from [openrobotics/artwork](https://github.com/openrobotics/artwork)
-(`orgunits/ros.svg`). It is not under Apache-2.0: it is licensed under
+The site's tab icon, `site/icon.png`, is the ROS infrastructure logo,
+taken unchanged from
+[openrobotics/artwork](https://github.com/openrobotics/artwork)
+(`orgunits/ros-infrastructure.png`). It is not under Apache-2.0: it is licensed under
 [CC BY-NC 4.0](http://creativecommons.org/licenses/by-nc/4.0/) and is
 subject to the ROS trademark policy.
