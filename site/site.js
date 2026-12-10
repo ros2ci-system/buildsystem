@@ -20,7 +20,8 @@ const RUNNING_JOB_REFRESH_SECONDS = 5;
 // The pages that show whether something is wrong are also read more often.
 const HEALTH_REFRESH_SECONDS = 5;
 const STALE_SECONDS = 120;
-const SHOWN_PACKAGES = 300;
+// How many packages a distribution's list shows at a time.
+const PACKAGES_PER_PAGE = 100;
 const FIRST_LOG_SEGMENTS = 8;
 
 const main = document.getElementById('main');
@@ -548,7 +549,7 @@ async function home() {
 }
 
 // What the distribution page remembers between refreshes.
-const distributionView = { filter: 'all', search: '', picked: null, written: null, parts: null };
+const distributionView = { filter: 'all', search: '', page: 0, picked: null, written: null, parts: null };
 
 async function distribution() {
   let name = query.get('name');
@@ -575,12 +576,22 @@ async function distribution() {
   const wanted = d.packages.filter(([packageName, entries]) =>
     (view.filter === 'all' || entries.some((entry) => entry && entry[0] === view.filter)) &&
     packageName.includes(view.search));
-  const shown = wanted.slice(0, SHOWN_PACKAGES);
+  // The list is shown a page at a time. A list that got shorter since
+  // the page was picked ends on its last page.
+  const pages = Math.max(1, Math.ceil(wanted.length / PACKAGES_PER_PAGE));
+  view.page = Math.min(view.page, pages - 1);
+  const first = view.page * PACKAGES_PER_PAGE;
+  const shown = wanted.slice(first, first + PACKAGES_PER_PAGE);
+  const turn = (by) => { view.page += by; redraw(); };
+  const pager = () => (pages > 1 ? el('nav', { class: 'filters', 'aria-label': 'Pages of the package list' },
+    el('button', { type: 'button', text: 'Previous', disabled: view.page === 0 ? '' : null, on: { click: () => turn(-1) } }),
+    el('span', { class: 'quiet', text: `${count(first + 1)}–${count(first + shown.length)} of ${count(wanted.length)}, page ${count(view.page + 1)} of ${count(pages)}` }),
+    el('button', { type: 'button', text: 'Next', disabled: view.page === pages - 1 ? '' : null, on: { click: () => turn(1) } })) : null);
   const picked = d.packages.find(([packageName]) => packageName === view.picked);
 
   const search = el('input', {
     type: 'search', value: view.search, placeholder: 'part of a package name', 'aria-label': 'Find a package',
-    on: { change: (event) => { view.search = event.target.value.trim(); redraw(); } },
+    on: { change: (event) => { view.search = event.target.value.trim(); view.page = 0; redraw(); } },
   });
   const rows = shown.map(([packageName, entries]) => el('tr', { class: packageName === view.picked ? 'picked' : '' },
     el('td', {}, el('button', {
@@ -673,15 +684,17 @@ async function distribution() {
   }
   parts.push(el('section', { class: 'panel' },
     el('div', { class: 'head' }, el('h2', { text: 'Packages' }),
-      el('span', { class: 'quiet right', text: wanted.length > shown.length
-        ? `showing the first ${count(shown.length)} of ${count(wanted.length)}; narrow the list to see others`
-        : `showing ${count(shown.length)} of ${count(d.packages.length)}` })),
+      el('span', { class: 'quiet right', text: wanted.length === d.packages.length
+        ? plural(wanted.length, 'package', 'packages')
+        : `${count(wanted.length)} of ${plural(d.packages.length, 'package', 'packages')}` })),
     el('div', { class: 'filters' },
       filterButtons('State', [['all', `all ${count(d.packages.length)}`],
         ...[...states.keys()].sort().map((state) => [state, words(state)])],
-      view.filter, (value) => { view.filter = value; redraw(); }),
+      view.filter, (value) => { view.filter = value; view.page = 0; redraw(); }),
       search),
-    table(['Package', ...d.targets.map((target) => target.name)], rows)));
+    pager(),
+    table(['Package', ...d.targets.map((target) => target.name)], rows),
+    pager()));
   view.parts = parts;
   return parts;
 }
