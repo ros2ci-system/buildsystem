@@ -67,6 +67,9 @@ pub(super) const BUILD_FORMATS: [&str; 2] = ["deb", "rpm"];
 const BUILD_SETTINGS: [&str; 3] = ["cmake_args", "compiler_flags", "undefine_macros"];
 /// The setting that is not a list of words: groups, each with a member.
 const BUILD_ONE_OF: &str = "run_with_one_of";
+/// The setting that is true or false, and that only RPM has: whether a
+/// run path that is absolute passes the check after the install.
+const BUILD_ABSOLUTE_RPATH: &str = "allow_absolute_rpath";
 
 /// Whether this is the name of an RPM macro.
 fn is_macro_name(text: &str) -> bool {
@@ -91,7 +94,8 @@ fn is_build_option(text: &str) -> bool {
 /// How a package's build differs from the build every package gets, as
 /// the release check or the source archive job described it: by package
 /// format, the arguments for CMake, the flags for the compilers, for RPM
-/// packages the macros to undefine, and the groups of which one member is
+/// packages the macros to undefine and whether an absolute run path is
+/// allowed, and the groups of which one member is
 /// enough where the package runs.
 /// Written again in one order, so that the same settings are the same
 /// text. `None` for a package that has none; an error for settings that
@@ -114,11 +118,22 @@ pub(super) fn build_settings(package: &Value) -> Result<Option<Value>, ()> {
         };
         let said = said.as_object().ok_or(())?;
         if said.iter().any(|(setting, _)| {
-            !BUILD_SETTINGS.contains(&setting.as_str()) && setting != BUILD_ONE_OF
+            !BUILD_SETTINGS.contains(&setting.as_str())
+                && setting != BUILD_ONE_OF
+                && setting != BUILD_ABSOLUTE_RPATH
         }) {
             return Err(());
         }
         let mut settings = Vec::new();
+        if let Some((_, allowed)) = said.iter().find(|(name, _)| name == BUILD_ABSOLUTE_RPATH) {
+            let allowed = allowed.as_bool().ok_or(())?;
+            if allowed && format != "rpm" {
+                return Err(());
+            }
+            if allowed {
+                settings.push((BUILD_ABSOLUTE_RPATH.to_string(), Value::Bool(true)));
+            }
+        }
         for setting in BUILD_SETTINGS {
             let Some((_, options)) = said.iter().find(|(name, _)| name == setting) else {
                 continue;
@@ -522,6 +537,14 @@ mod tests {
             ))
         );
         assert_eq!(kept(r#"{"rpm":{"run_with_one_of":{}}}"#), Ok(None));
+        assert_eq!(
+            kept(r#"{"rpm":{"cmake_args":["-DA=ON"],"allow_absolute_rpath":true}}"#),
+            Ok(Some(
+                r#"{"rpm":{"allow_absolute_rpath":true,"cmake_args":["-DA=ON"]}}"#.to_string()
+            ))
+        );
+        assert_eq!(kept(r#"{"rpm":{"allow_absolute_rpath":false}}"#), Ok(None));
+        assert_eq!(kept(r#"{"deb":{"allow_absolute_rpath":false}}"#), Ok(None));
         // Settings that say nothing are no settings.
         assert_eq!(kept(r#"{}"#), Ok(None));
         assert_eq!(kept(r#"{"deb":{"cmake_args":[]}}"#), Ok(None));
@@ -543,6 +566,9 @@ mod tests {
             r#"{"deb":{"run_with_one_of":{"a":1}}}"#,
             r#"{"deb":{"run_with_one_of":{"a":"b","a":"c"}}}"#,
             r#"{"deb":{"undefine_macros":["_annotated_build"]}}"#,
+            r#"{"deb":{"allow_absolute_rpath":true}}"#,
+            r#"{"rpm":{"allow_absolute_rpath":"yes"}}"#,
+            r#"{"rpm":{"allow_absolute_rpath":1}}"#,
             r#"{"rpm":{"undefine_macros":["_a b"]}}"#,
             r#"{"rpm":{"undefine_macros":["%{x}"]}}"#,
             r#"{"rpm":{"undefine_macros":["9lives"]}}"#,

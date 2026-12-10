@@ -487,7 +487,10 @@ ci-admin rebuild --package rcutils
   compilers after the platform's own. Either may stand under `deb` or
   `rpm`, for packages of that format only. Each is one word that starts
   with a dash. Under `rpm` there may also be `undefine_macros`, the
-  names of RPM macros to undefine before the build. The release check,
+  names of RPM macros to undefine before the build, and
+  `allow_absolute_rpath: true`, for a package whose programs or
+  libraries are installed with an absolute run path, which the check of
+  an RPM build otherwise refuses. The release check,
   the coordinator and the build job each refuse anything else, because
   the words are written into a makefile or a spec file. The release
   check also refuses settings for a package the release does not have,
