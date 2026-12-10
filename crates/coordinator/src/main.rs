@@ -74,6 +74,15 @@ option, so that the password does not show in the process list.
                              Nothing is published unless this is given.
   --publish-region <name>    The region the store expects in signatures.
                              Default us-east-1.
+  --docs-publish-url <url>   Where to store the documentation of packages,
+                             as --publish-url: a bucket, or a folder of
+                             one. It uses the same keys and region. It
+                             must not be inside --publish-url.
+  --docs-url <url>           The address readers find that documentation
+                             at. It must be another address than
+                             --site-url: the pages are made from the
+                             packages' sources, and a page at the site's
+                             address could read a visitor's token.
   --publish-stages <list>    The stages of every package repository to
                              store beside what is published, separated by
                              commas: building, testing, main. Each is a
@@ -180,6 +189,8 @@ struct Options {
     machine_history: u64,
     stored_stages: Vec<repo::Stage>,
     superseded_kept: i64,
+    docs_publish_url: Option<String>,
+    docs_url: Option<String>,
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
@@ -210,6 +221,8 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut api_url = None;
     let mut machine_history = 300;
     let mut stored_stages = Vec::new();
+    let mut docs_publish_url = None;
+    let mut docs_url = None;
     let mut superseded_kept = 3600;
     // lease, report interval, claim interval, max failures, backoff
     let mut numbers = [60i64, 10, 3, 3, 30];
@@ -259,6 +272,8 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--main-records-kept" => main_records_kept = number(value()?)?,
             "--publish-url" => publish_url = Some(value()?),
             "--publish-region" => publish_region = value()?,
+            "--docs-publish-url" => docs_publish_url = Some(value()?),
+            "--docs-url" => docs_url = Some(value()?),
             "--publish-stages" => {
                 for name in value()?.split(',') {
                     let stage = repo::Stage::parse(name).ok_or_else(|| {
@@ -291,6 +306,12 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     }
     if site_dir.is_some() && publish_url.is_none() {
         return Err("--site-dir needs --publish-url".to_string());
+    }
+    if docs_publish_url.is_some() && publish_url.is_none() {
+        return Err("--docs-publish-url needs --publish-url".to_string());
+    }
+    if docs_publish_url.is_some() != docs_url.is_some() {
+        return Err("--docs-publish-url and --docs-url must be given together".to_string());
     }
     if !stored_stages.is_empty() && (publish_url.is_none() || signing_key.is_none()) {
         return Err("--publish-stages needs --publish-url and --signing-key".to_string());
@@ -327,6 +348,8 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         machine_history,
         stored_stages,
         superseded_kept,
+        docs_publish_url,
+        docs_url,
         settings_numbers: numbers,
     })
 }
@@ -458,6 +481,54 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         None => None,
     };
+    // The documentation of packages is pages and scripts made from the
+    // packages' sources. It may not be where the site is: there it could
+    // read the token a visitor gave the site.
+    let docs_url = match &options.docs_url {
+        Some(url) => {
+            let origin = api::control::origin_of(url).ok_or_else(|| {
+                format!("--docs-url: {url:?} is not an http:// or https:// address")
+            })?;
+            if site_origin.as_deref() == Some(origin.as_str()) {
+                return Err(
+                    "--docs-url must be at another address than --site-url: a page of \
+                     documentation is made from a package's source, and a page at the \
+                     site's address can read the token a visitor gave the site"
+                        .to_string(),
+                );
+            }
+            Some(url.trim_end_matches('/').to_string())
+        }
+        None => None,
+    };
+    let docs_store = match &options.docs_publish_url {
+        Some(url) => {
+            if options.publish_url.as_deref().is_some_and(|site| {
+                let (site, docs) = (site.trim_end_matches('/'), url.trim_end_matches('/'));
+                docs == site || docs.starts_with(&format!("{site}/"))
+            }) {
+                return Err("--docs-publish-url must not be inside --publish-url".to_string());
+            }
+            let variable = |name: &str| {
+                std::env::var(name).map_err(|_| {
+                    format!("--docs-publish-url needs the {name} environment variable")
+                })
+            };
+            Some(
+                ci_s3::Client::new(
+                    forges.clone(),
+                    url,
+                    &options.publish_region,
+                    ci_s3::Credentials {
+                        access_key: variable("CI_PUBLISH_ACCESS_KEY")?,
+                        secret_key: variable("CI_PUBLISH_SECRET_KEY")?,
+                    },
+                )
+                .map_err(|e| format!("--docs-publish-url: {e}"))?,
+            )
+        }
+        None => None,
+    };
     let [lease, report, claim, max_failures, backoff] = options.settings_numbers;
     let coordinator = Arc::new(Coordinator {
         alerts,
@@ -467,6 +538,7 @@ fn run(args: &[String]) -> Result<(), String> {
             otlp,
         ),
         publisher,
+        docs_store,
         signing_key,
         publishing: std::sync::Mutex::new(()),
         reconciling: std::sync::Mutex::new(()),
@@ -484,6 +556,7 @@ fn run(args: &[String]) -> Result<(), String> {
             main_records_kept: options.main_records_kept,
             site_origin,
             api_url,
+            docs_url,
             stored_stages: options.stored_stages.clone(),
             superseded_kept_seconds: options.superseded_kept,
         },
@@ -513,6 +586,15 @@ fn run(args: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?
         {
             eprintln!("the repositories go to another store than before: storing every stage");
+        }
+    }
+    if let Some(url) = &options.docs_publish_url {
+        if coordinator
+            .db
+            .docs_stored_in(url)
+            .map_err(|e| e.to_string())?
+        {
+            eprintln!("the documentation goes to another store than before: storing all of it");
         }
     }
     // A stop between publishing a build and writing the index left the
@@ -693,7 +775,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 let started = std::time::Instant::now();
                 let result = coordinator
                     .publish_step()
-                    .and_then(|done| coordinator.store_what_is_behind().map(|()| done));
+                    .and_then(|done| coordinator.store_what_is_behind().map(|()| done))
+                    .and_then(|done| coordinator.store_docs().map(|_| done));
                 match &result {
                     Ok(_) => coordinator.health.published_at.store(
                         std::time::SystemTime::now()

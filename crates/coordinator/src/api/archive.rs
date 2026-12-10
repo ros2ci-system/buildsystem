@@ -62,6 +62,79 @@ fn is_plain_text(text: &str) -> bool {
     !text.is_empty() && text.len() <= 512 && !text.chars().any(char::is_control)
 }
 
+/// The package formats a build setting can be for, and the settings.
+pub(super) const BUILD_FORMATS: [&str; 2] = ["deb", "rpm"];
+const BUILD_SETTINGS: [&str; 2] = ["cmake_args", "compiler_flags"];
+
+/// Whether this is one argument for CMake or one flag for a compiler: a
+/// word that starts with a dash, with nothing in it that a makefile, a
+/// spec file or a shell reads as more than part of a word.
+fn is_build_option(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next() == Some('-')
+        && text.len() <= 256
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || "_.:=+/,@-".contains(c))
+}
+
+/// How a package's build differs from the build every package gets, as
+/// the release check or the source archive job described it: by package
+/// format, the arguments for CMake and the flags for the compilers.
+/// Written again in one order, so that the same settings are the same
+/// text. `None` for a package that has none; an error for settings that
+/// are not understood, since leaving one out would be another build.
+pub(super) fn build_settings(package: &Value) -> Result<Option<Value>, ()> {
+    let Some(build) = package.get("build") else {
+        return Ok(None);
+    };
+    let by_format = build.as_object().ok_or(())?;
+    if by_format
+        .iter()
+        .any(|(format, _)| !BUILD_FORMATS.contains(&format.as_str()))
+    {
+        return Err(());
+    }
+    let mut formats = Vec::new();
+    for format in BUILD_FORMATS {
+        let Some(said) = build.get(format) else {
+            continue;
+        };
+        let said = said.as_object().ok_or(())?;
+        if said
+            .iter()
+            .any(|(setting, _)| !BUILD_SETTINGS.contains(&setting.as_str()))
+        {
+            return Err(());
+        }
+        let mut settings = Vec::new();
+        for setting in BUILD_SETTINGS {
+            let Some((_, options)) = said.iter().find(|(name, _)| name == setting) else {
+                continue;
+            };
+            let options: Vec<&str> = options
+                .as_array()
+                .ok_or(())?
+                .iter()
+                .map(|option| {
+                    option
+                        .as_str()
+                        .filter(|text| is_build_option(text))
+                        .ok_or(())
+                })
+                .collect::<Result<_, _>>()?;
+            if !options.is_empty() {
+                settings.push((setting.to_string(), Value::strings(options)));
+            }
+        }
+        if !settings.is_empty() {
+            formats.push((format.to_string(), Value::Object(settings)));
+        }
+    }
+    Ok((!formats.is_empty()).then_some(Value::Object(formats)))
+}
+
 fn release_json(release: &ArchivedRelease) -> Value {
     // The record was written by this coordinator as JSON.
     ci_json::parse(&release.record).unwrap_or(Value::Null)
@@ -211,14 +284,24 @@ impl Coordinator {
                     "a package of the release is not described properly",
                 ));
             }
-            packages.push(Value::object([
+            let build = build_settings(package).map_err(|()| {
+                Reject(
+                    400,
+                    format!("the build settings of package {name} are not understood"),
+                )
+            })?;
+            let mut members = vec![
                 ("name", Value::from(name)),
                 ("path", Value::from(path)),
                 ("build_type", Value::from(build_type)),
                 ("depends", Value::strings(depends)),
                 ("test_depends", Value::strings(test_depends)),
                 ("groups", Value::strings(groups)),
-            ]));
+            ];
+            if let Some(build) = build {
+                members.push(("build", build));
+            }
+            packages.push(Value::object(members));
         }
         if packages.is_empty() {
             return Err(reject(400, "the release holds no packages"));
@@ -356,6 +439,44 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_settings_are_kept_in_one_order_and_nothing_else_is_let_in() {
+        let package =
+            |build: &str| ci_json::parse(&format!(r#"{{"name":"a","build":{build}}}"#)).unwrap();
+        let kept = |build: &str| {
+            build_settings(&package(build)).map(|kept| kept.map(|value| value.to_json()))
+        };
+        assert_eq!(
+            build_settings(&ci_json::parse(r#"{"name":"a"}"#).unwrap()),
+            Ok(None)
+        );
+        assert_eq!(
+            kept(r#"{"rpm":{"compiler_flags":["-Wp,-U_FORTIFY_SOURCE"],"cmake_args":["-DA=ON"]},"deb":{"cmake_args":["-DA=ON","-DB=/x:y"]}}"#),
+            Ok(Some(
+                r#"{"deb":{"cmake_args":["-DA=ON","-DB=/x:y"]},"rpm":{"cmake_args":["-DA=ON"],"compiler_flags":["-Wp,-U_FORTIFY_SOURCE"]}}"#
+                    .to_string()
+            ))
+        );
+        // Settings that say nothing are no settings.
+        assert_eq!(kept(r#"{}"#), Ok(None));
+        assert_eq!(kept(r#"{"deb":{"cmake_args":[]}}"#), Ok(None));
+        for bad in [
+            r#"[]"#,
+            r#"{"conda":{"cmake_args":["-DA=ON"]}}"#,
+            r#"{"deb":{"patches":["x"]}}"#,
+            r#"{"deb":{"cmake_args":"-DA=ON"}}"#,
+            r#"{"deb":{"cmake_args":["A=ON"]}}"#,
+            r#"{"deb":{"cmake_args":["-DA=B C"]}}"#,
+            r#"{"deb":{"cmake_args":["-DA=$(id)"]}}"#,
+            r#"{"deb":{"cmake_args":["-DA=%{x}"]}}"#,
+            r#"{"deb":{"cmake_args":["-DA=\"b\""]}}"#,
+            r#"{"deb":{"cmake_args":["--"]}}"#,
+            r#"{"deb":{"cmake_args":[1]}}"#,
+        ] {
+            assert_eq!(kept(bad), Err(()), "{bad}");
+        }
+    }
 
     #[test]
     fn names_versions_and_commits() {

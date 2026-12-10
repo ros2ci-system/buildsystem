@@ -239,7 +239,7 @@ fn listed(job: &ListedJob) -> Value {
 }
 
 /// The content type of a file of the site, by its name.
-fn content_type(name: &str) -> &'static str {
+pub(super) fn content_type(name: &str) -> &'static str {
     match name.rsplit_once('.').map_or("", |(_, extension)| extension) {
         "html" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
@@ -249,13 +249,23 @@ fn content_type(name: &str) -> &'static str {
         "png" => "image/png",
         "ico" => "image/x-icon",
         "txt" => TEXT,
+        "xml" => "application/xml",
+        "gif" => "image/gif",
+        "jpg" | "jpeg" => "image/jpeg",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
         _ => "application/octet-stream",
     }
 }
 
 /// The files below a directory, as paths relative to it with `/`
 /// between the parts.
-fn files_below(directory: &Path, prefix: &str, found: &mut Vec<String>) -> io::Result<()> {
+pub(super) fn files_below(
+    directory: &Path,
+    prefix: &str,
+    found: &mut Vec<String>,
+) -> io::Result<()> {
     let mut entries: Vec<_> = std::fs::read_dir(directory)?.collect::<Result<_, _>>()?;
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
@@ -432,6 +442,8 @@ impl Coordinator {
             )]),
             &mut done,
         )?;
+        // Which packages have documentation, and where it is read.
+        publisher.document("data/docs.json", self.docs_document()?, &mut done)?;
         publisher.document(
             "data/calls.json",
             Value::object([(

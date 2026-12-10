@@ -81,6 +81,90 @@ struct Target {
     names: Vec<String>,
     /// What a set of builds must hold to be promoted to testing.
     health_gate: HealthGate,
+    /// Whether every package must be buildable here. If not, a package
+    /// with a rosdep key that has no rule for the platform is not built
+    /// for this target, and nor is what depends on it.
+    builds_everything: bool,
+    /// Whether builds for this target also build the documentation.
+    docs: bool,
+}
+
+/// A rosdep key of a package that does not resolve on a platform that
+/// need not build every package, as the release check reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unresolved {
+    package: String,
+    os: String,
+    version: String,
+    key: String,
+    /// Only the package's tests need the key.
+    test_only: bool,
+}
+
+/// The packages that are not built for a target, each with why: those
+/// with a key that does not resolve on its platform, and those that
+/// depend on one of them. `wanted` holds what each package waits for on
+/// this target, so a package whose tests are not run here is not held
+/// back by what only its tests need.
+fn not_built(
+    target: &Target,
+    wanted: &WantedPackages,
+    unresolved: &[Unresolved],
+) -> BTreeMap<String, String> {
+    let mut not_built: BTreeMap<String, String> = BTreeMap::new();
+    if target.builds_everything {
+        return not_built;
+    }
+    let here = unresolved.iter().filter(|entry| {
+        entry.os == target.platform_os
+            && entry.version == target.platform_version
+            && (target.tests || !entry.test_only)
+            && !target.skip_keys.contains(&entry.key)
+            && wanted.contains_key(&entry.package)
+    });
+    let mut keys: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for entry in here {
+        keys.entry(&entry.package).or_default().insert(&entry.key);
+    }
+    for (package, keys) in keys {
+        let keys: Vec<&str> = keys.into_iter().collect();
+        not_built.insert(
+            package.to_string(),
+            format!(
+                "{} {} {} no package on {} {}",
+                if keys.len() == 1 {
+                    "the rosdep key"
+                } else {
+                    "the rosdep keys"
+                },
+                keys.join(", "),
+                if keys.len() == 1 { "has" } else { "have" },
+                target.platform_os,
+                target.platform_version
+            ),
+        );
+    }
+    // Then, in rounds, what depends on a package that is not built.
+    loop {
+        let more: Vec<(String, String)> = wanted
+            .iter()
+            .filter(|(name, _)| !not_built.contains_key(*name))
+            .filter_map(|(name, package)| {
+                let on = package
+                    .depends
+                    .iter()
+                    .find(|dep| not_built.contains_key(*dep))?;
+                Some((
+                    name.clone(),
+                    format!("it depends on {on}, which is not built for this target"),
+                ))
+            })
+            .collect();
+        if more.is_empty() {
+            return not_built;
+        }
+        not_built.extend(more);
+    }
 }
 
 /// What a set of builds must hold to be promoted to testing. These are
@@ -258,8 +342,24 @@ impl Config {
                 names,
                 health_gate: HealthGate::parse(target.get("health_gate"))
                     .map_err(|message| format!("target {name}: {message}"))?,
+                builds_everything: match target.get("unresolved_keys").map(Value::as_str) {
+                    None | Some(Some("fail")) => true,
+                    Some(Some("unsupported")) => false,
+                    Some(_) => {
+                        return Err(format!(
+                            "target {name}: \"unresolved_keys\" must be \"fail\" or \"unsupported\""
+                        ))
+                    }
+                },
+                docs: target.get("docs").and_then(Value::as_bool).unwrap_or(false),
                 name,
             });
+        }
+        if targets.iter().filter(|target| target.docs).count() > 1 {
+            return Err(
+                "only one target may have \"docs\": the documentation of a package is built once"
+                    .to_string(),
+            );
         }
         if targets.is_empty() {
             return Err("\"targets\" must name at least one target".to_string());
@@ -329,6 +429,46 @@ struct Wanted {
     test_depends: Vec<String>,
     /// The groups it is a member of.
     groups: Vec<String>,
+    /// How its build differs from the build every package gets, as JSON
+    /// by package format, or nothing. For one target it holds only the
+    /// settings for the format of that target's packages.
+    build: String,
+}
+
+/// Keeps of each package's build settings only those for one package
+/// format, so that a setting for another format does not make a build
+/// here a different build.
+fn settings_for(wanted: &mut WantedPackages, format: &str) {
+    for package in wanted.values_mut() {
+        if package.build.is_empty() {
+            continue;
+        }
+        let settings = ci_json::parse(&package.build)
+            .ok()
+            .and_then(|build| build.get(format).cloned());
+        package.build = match settings {
+            Some(settings) => Value::Object(vec![(format.to_string(), settings)]).to_json(),
+            None => String::new(),
+        };
+    }
+}
+
+/// The packages with what each waits for on a target: what it depends
+/// on, and what its tests depend on if the target runs tests.
+fn waits_for(target: &Target, wanted: &WantedPackages) -> WantedPackages {
+    wanted
+        .iter()
+        .map(|(name, package)| {
+            let mut package = package.clone();
+            if target.tests {
+                let test_depends = std::mem::take(&mut package.test_depends);
+                package.depends.extend(test_depends);
+                package.depends.sort();
+                package.depends.dedup();
+            }
+            (name.clone(), package)
+        })
+        .collect()
 }
 
 /// Puts packages in an order in which each comes after everything it
@@ -361,11 +501,17 @@ fn build_order(packages: &BTreeMap<String, Wanted>) -> (Vec<String>, Vec<String>
     (order, stuck)
 }
 
-/// What a build of a package is made from: the release's source, and the
-/// published build of each dependency. Two builds with the same inputs
-/// would be the same build.
+/// What a build of a package is made from: the release's source, the
+/// build settings its release declares, and the published build of each
+/// dependency. Two builds with the same inputs would be the same build.
+/// The settings follow the source's hash in the same word: they hold no
+/// blanks, and a build without any has the inputs it always had.
 fn inputs_of(wanted: &Wanted, published: &BTreeMap<String, (String, i64)>) -> Option<String> {
     let mut inputs = format!("{} {}", wanted.version, wanted.sha256);
+    if !wanted.build.is_empty() {
+        inputs.push('+');
+        inputs.push_str(&wanted.build);
+    }
     for dep in &wanted.depends {
         let (version, revision) = published.get(dep)?;
         inputs.push_str(&format!(" {dep}={version}-{revision}"));
@@ -437,8 +583,11 @@ struct Done {
 /// Where a target's packages stand in the middle of a step: after its
 /// finished builds were published, before anything is queued.
 struct Progress {
-    /// The packages, each with what it waits for on this target.
+    /// The packages built for this target, each with what it waits for
+    /// here.
     wanted: WantedPackages,
+    /// The packages that are not built for this target, each with why.
+    not_built: BTreeMap<String, String>,
     order: Vec<String>,
     stuck: Vec<String>,
     rows: BTreeMap<String, PackageBuild>,
@@ -467,7 +616,7 @@ impl Coordinator {
         }
         let _guard = self.reconciling.lock().unwrap_or_else(|e| e.into_inner());
         self.intake_step(&config)?;
-        let Some((commit, wanted)) = self.wanted_packages(&config)? else {
+        let Some((commit, wanted, unresolved)) = self.wanted_packages(&config)? else {
             return Ok(());
         };
         // The same for every job of this step, so it is made once, and
@@ -482,7 +631,13 @@ impl Coordinator {
         let (mine_before, all_before) = (Db::thread_use(), self.db.total_use());
         let mut progress = Vec::new();
         for target in &config.targets {
-            progress.push(self.finished_builds(&config, target, &wanted, &mut done)?);
+            progress.push(self.finished_builds(
+                &config,
+                target,
+                &wanted,
+                &unresolved,
+                &mut done,
+            )?);
         }
         let published = Instant::now();
         let repositories: BTreeSet<&str> = config
@@ -515,7 +670,15 @@ impl Coordinator {
         let stages = self.db.target_stages().map_err(|e| e.to_string())?;
         for (target, waiting) in config.targets.iter().zip(waiting) {
             let stage = stages.get(&target.name).cloned().unwrap_or_default();
-            self.promote_testing(&config, target, &wanted, waiting, &stage, &mut done)?;
+            self.promote_testing(
+                &config,
+                target,
+                &wanted,
+                &unresolved,
+                waiting,
+                &stage,
+                &mut done,
+            )?;
         }
         if done.promoted > 0 {
             for target in &config.targets {
@@ -628,20 +791,23 @@ impl Coordinator {
             .filter(|release| release.record.contains("\"test_depends\""))
             .filter_map(|release| ci_json::parse(&release.record).ok())
             .collect();
-        let mut platforms: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        // A platform must resolve every key if one of its targets must
+        // build every package.
+        let mut platforms: BTreeMap<(String, String), (bool, BTreeSet<String>)> = BTreeMap::new();
         for target in &config.targets {
-            platforms
+            let platform = platforms
                 .entry((target.platform_os.clone(), target.platform_version.clone()))
-                .or_default()
-                .extend(target.skip_keys.iter().cloned());
+                .or_default();
+            platform.0 |= target.builds_everything;
+            platform.1.extend(target.skip_keys.iter().cloned());
         }
         let targets = platforms
             .into_iter()
-            .map(|((os, version), skip_keys)| {
+            .map(|((os, version), (required, skip_keys))| {
                 Value::object([
                     ("os", Value::from(os)),
                     ("version", Value::from(version)),
-                    ("required", Value::Bool(true)),
+                    ("required", Value::Bool(required)),
                     ("skip_keys", Value::strings(skip_keys)),
                 ])
             })
@@ -709,6 +875,10 @@ impl Coordinator {
                 "moved_tags",
                 Value::Array(list(&results, "moved_tags").to_vec()),
             ),
+            (
+                "unsupported",
+                Value::Array(list(&results, "unsupported").to_vec()),
+            ),
         ];
         let succeeded = job.outcome.as_deref() == Some(Outcome::Success.as_str())
             && word(&results, "status") == "success";
@@ -732,6 +902,20 @@ impl Coordinator {
                 ("rosdistro", Value::from(config.rosdistro.as_str())),
                 ("rosdistro_url", Value::from(config.rosdistro_url(commit))),
                 ("skip", Value::Array(list(release, "skipped").to_vec())),
+                (
+                    "build",
+                    Value::Object(
+                        list(release, "packages")
+                            .iter()
+                            .filter_map(|package| {
+                                Some((
+                                    word(package, "name").to_string(),
+                                    package.get("build")?.clone(),
+                                ))
+                            })
+                            .collect(),
+                    ),
+                ),
             ];
             let mut entry = Vec::new();
             for name in named {
@@ -800,7 +984,10 @@ impl Coordinator {
 
     /// The packages of the last commit that was taken in whole, with the
     /// commit. `None` until there is one.
-    fn wanted_packages(&self, config: &Config) -> Result<Option<(String, WantedPackages)>, String> {
+    fn wanted_packages(
+        &self,
+        config: &Config,
+    ) -> Result<Option<(String, WantedPackages, Vec<Unresolved>)>, String> {
         let Some(intake) = self.db.last_done_intake().map_err(|e| e.to_string())? else {
             return Ok(None);
         };
@@ -850,6 +1037,7 @@ impl Coordinator {
                         depends: Vec::new(),
                         test_depends: Vec::new(),
                         groups: strings(package, "groups"),
+                        build: package.get("build").map(Value::to_json).unwrap_or_default(),
                     },
                 );
             }
@@ -869,7 +1057,20 @@ impl Coordinator {
             package.depends = among(&keys[name].0);
             package.test_depends = among(&keys[name].1);
         }
-        Ok(Some((intake.commit, wanted)))
+        let unresolved = list(&detail, "unsupported")
+            .iter()
+            .map(|entry| Unresolved {
+                package: word(entry, "package").to_string(),
+                os: word(entry, "os").to_string(),
+                version: word(entry, "version").to_string(),
+                key: word(entry, "key").to_string(),
+                test_only: entry
+                    .get("test_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+            .collect();
+        Ok(Some((intake.commit, wanted, unresolved)))
     }
 
     // -----------------------------------------------------------------
@@ -884,23 +1085,15 @@ impl Coordinator {
         config: &Config,
         target: &Target,
         wanted: &BTreeMap<String, Wanted>,
+        unresolved: &[Unresolved],
         done: &mut Done,
     ) -> Result<Progress, String> {
         let err = |e: ci_postgres::Error| e.to_string();
-        // What a package waits for depends on whether its tests run.
-        let wanted: WantedPackages = wanted
-            .iter()
-            .map(|(name, package)| {
-                let mut package = package.clone();
-                if target.tests {
-                    let test_depends = std::mem::take(&mut package.test_depends);
-                    package.depends.extend(test_depends);
-                    package.depends.sort();
-                    package.depends.dedup();
-                }
-                (name.clone(), package)
-            })
-            .collect();
+        let mut wanted = waits_for(target, wanted);
+        settings_for(&mut wanted, &self.package_format(target)?);
+        // What is not built here is set aside before anything is ordered.
+        let not_built = not_built(target, &wanted, unresolved);
+        wanted.retain(|name, _| !not_built.contains_key(name));
         let building = self
             .db
             .stage_builds(&target.repository, Stage::Building)
@@ -942,7 +1135,10 @@ impl Coordinator {
         }
         // A package that is no longer wanted is forgotten here. What was
         // published of it stays in the repository.
-        for name in rows.keys().filter(|name| !wanted.contains_key(*name)) {
+        for name in rows
+            .keys()
+            .filter(|name| !wanted.contains_key(*name) && !not_built.contains_key(*name))
+        {
             self.db
                 .forget_package_build(&target.name, name)
                 .map_err(err)?;
@@ -1011,6 +1207,22 @@ impl Coordinator {
                             self.publish_without_index("reconciler", &target.repository, &body);
                         match result {
                             Ok(_) => {
+                                // The documentation the build left, if
+                                // this target builds it. Without it the
+                                // package is published all the same.
+                                if target.docs {
+                                    match self.take_docs(
+                                        &config.rosdistro,
+                                        name,
+                                        &row.version,
+                                        &job,
+                                    ) {
+                                        Ok(_) => {}
+                                        Err(message) => eprintln!(
+                                            "warning: the documentation of {name}: {message}"
+                                        ),
+                                    }
+                                }
                                 row.state = "published".to_string();
                                 row.message.clear();
                                 published.insert(name.clone(), (row.version.clone(), row.revision));
@@ -1072,6 +1284,7 @@ impl Coordinator {
             .map_err(err)?;
         Ok(Progress {
             wanted,
+            not_built,
             order,
             stuck,
             rows,
@@ -1095,6 +1308,7 @@ impl Coordinator {
         let err = |e: ci_postgres::Error| e.to_string();
         let Progress {
             wanted,
+            not_built,
             order,
             stuck,
             rows,
@@ -1191,6 +1405,34 @@ impl Coordinator {
             self.save_build(target, before, &row, None, &mut later)?;
         }
 
+        // A package that is not built here says so, and why. A build of
+        // it from before stays in the repository's building stage, and
+        // leaves testing when the target is next promoted.
+        for (name, why) in &not_built {
+            let before = rows.get(name);
+            let mut row = before.cloned().unwrap_or_else(|| PackageBuild {
+                package: name.clone(),
+                state: "none".to_string(),
+                status: String::new(),
+                inputs: String::new(),
+                version: String::new(),
+                revision: 0,
+                job_id: None,
+                attempts: 0,
+                retry_due: true,
+                next_retry_at: None,
+                message: String::new(),
+            });
+            // A build of it that is still queued or running is left to
+            // finish; it is looked at again when it has.
+            if row.state == "building" {
+                continue;
+            }
+            row.status = "unsupported".to_string();
+            row.message.clone_from(why);
+            self.save_build(target, before, &row, None, &mut later)?;
+        }
+
         for name in &stuck {
             let before = rows.get(name);
             let mut row = before.cloned().unwrap_or_else(|| PackageBuild {
@@ -1219,16 +1461,26 @@ impl Coordinator {
     /// The last part of a target's step: brings its testing stage up to
     /// date, if the target has come to rest. `waiting` is how many of
     /// its builds are queued or running.
+    #[allow(clippy::too_many_arguments)]
     fn promote_testing(
         &self,
         config: &Config,
         target: &Target,
         wanted: &WantedPackages,
+        unresolved: &[Unresolved],
         waiting: usize,
         stage: &TargetStage,
         done: &mut Done,
     ) -> Result<(), String> {
         let err = |e: ci_postgres::Error| e.to_string();
+        // The health gate counts the distribution's packages, built here
+        // or not. The set holds only what is built here.
+        let all = wanted.len();
+        let mut wanted = waits_for(target, wanted);
+        settings_for(&mut wanted, &self.package_format(target)?);
+        let not_built = not_built(target, &wanted, unresolved);
+        wanted.retain(|name, _| !not_built.contains_key(name));
+        let wanted = &wanted;
         let mut promoted = false;
         let status = if stage.held {
             match stage.hold_reason.as_str() {
@@ -1274,6 +1526,9 @@ impl Coordinator {
                 .map(String::as_str)
                 .collect();
             let holds = match left_out.len() {
+                0 if !not_built.is_empty() => {
+                    format!("all {} packages that are built for this target", set.len())
+                }
                 0 => format!("all {} packages", set.len()),
                 n => format!(
                     "{} of {} packages; not {}{}",
@@ -1287,7 +1542,7 @@ impl Coordinator {
                     }
                 ),
             };
-            if let Some(refusal) = target.health_gate.refusal(wanted.len(), &set) {
+            if let Some(refusal) = target.health_gate.refusal(all, &set) {
                 format!("not promoted: {refusal} ({holds})")
             } else {
                 let to = build_list(
@@ -1409,6 +1664,20 @@ impl Coordinator {
         )
     }
 
+    /// The format of the packages a target builds, as build settings
+    /// name it.
+    fn package_format(&self, target: &Target) -> Result<String, String> {
+        let repository = self
+            .db
+            .repository(&target.repository)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("repository {} is gone", target.repository))?;
+        Ok(match repository.format.as_str() {
+            "apt" => "deb".to_string(),
+            other => other.to_string(),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_description(
         &self,
@@ -1445,6 +1714,13 @@ impl Coordinator {
         }
         if !target.tests {
             parameters.push(("test", Value::Bool(false)));
+        }
+        if target.docs {
+            parameters.push(("docs", Value::Bool(true)));
+        }
+        if !wanted[package].build.is_empty() {
+            let build = ci_json::parse(&wanted[package].build).map_err(|e| e.to_string())?;
+            parameters.push(("build", build));
         }
         let inputs = Value::Array(vec![Value::object([
             ("name", Value::from("source.tar.gz")),
@@ -1895,6 +2171,7 @@ mod tests {
             depends: depends.iter().map(|d| d.to_string()).collect(),
             test_depends: Vec::new(),
             groups: Vec::new(),
+            build: String::new(),
         }
     }
 
@@ -1965,6 +2242,44 @@ mod tests {
 
     fn names(set: &BTreeMap<String, String>) -> Vec<&str> {
         set.keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn build_settings_are_among_the_inputs_for_their_format_only() {
+        let published = BTreeMap::new();
+        let plain = inputs_of(&wanted("1.0.0", &[]), &published).unwrap();
+        let mut set: WantedPackages = BTreeMap::new();
+        let mut package = wanted("1.0.0", &[]);
+        package.build =
+            r#"{"deb":{"cmake_args":["-DA=ON"]},"rpm":{"compiler_flags":["-O1"]}}"#.to_string();
+        set.insert("a".to_string(), package);
+        set.insert("b".to_string(), wanted("1.0.0", &[]));
+
+        let mut deb = set.clone();
+        settings_for(&mut deb, "deb");
+        assert_eq!(deb["a"].build, r#"{"deb":{"cmake_args":["-DA=ON"]}}"#);
+        assert_eq!(
+            inputs_of(&deb["a"], &published).unwrap(),
+            format!(r#"{plain}+{{"deb":{{"cmake_args":["-DA=ON"]}}}}"#)
+        );
+        // A package without settings has the inputs it always had.
+        assert_eq!(inputs_of(&deb["b"], &published).unwrap(), plain);
+        // What a build was built against is still read from its inputs.
+        let mut depending = deb["a"].clone();
+        depending.depends = vec!["x".to_string()];
+        let published = BTreeMap::from([("x".to_string(), ("2.0.0".to_string(), 3))]);
+        assert_eq!(
+            built_against(&inputs_of(&depending, &published).unwrap()),
+            "x=2.0.0-3"
+        );
+
+        let mut rpm = set.clone();
+        settings_for(&mut rpm, "rpm");
+        assert_eq!(rpm["a"].build, r#"{"rpm":{"compiler_flags":["-O1"]}}"#);
+        // A format with no settings is built as every package is.
+        let mut other = set.clone();
+        settings_for(&mut other, "conda");
+        assert_eq!(other["a"].build, "");
     }
 
     #[test]
@@ -2087,6 +2402,103 @@ mod tests {
         assert_eq!(word(&made, "image"), "x");
     }
 
+    /// A target read from its settings, with the given extra settings.
+    fn target(extra: &str) -> Target {
+        let settings = format!(
+            r#"{{
+            "rosdistro": "rolling",
+            "rosdistro_repository": "https://example.invalid/rosdistro.git",
+            "rosdistro_branch": "main",
+            "rosdistro_files": "https://raw.example.invalid/rosdistro",
+            "check": {{"pool": "release", "os": "linux", "arch": "amd64", "job": {{}}}},
+            "archive": {{"pool": "release", "os": "linux", "arch": "amd64", "job": {{}}}},
+            "targets": [{{"name": "rhel", "pool": "release", "os": "linux", "arch": "amd64",
+                         "job": {{}}, "repository": "r", "repository_url": "http://x/r",
+                         "platform": {{"os": "rhel", "version": "10"}},
+                         "names": ["ros-rolling-{{name}}"]{extra}}}]
+        }}"#
+        );
+        Config::parse(&ci_json::parse(&settings).unwrap())
+            .unwrap()
+            .targets
+            .remove(0)
+    }
+
+    fn unresolved(package: &str, key: &str, test_only: bool) -> Unresolved {
+        Unresolved {
+            package: package.to_string(),
+            os: "rhel".to_string(),
+            version: "10".to_string(),
+            key: key.to_string(),
+            test_only,
+        }
+    }
+
+    #[test]
+    fn a_package_with_a_key_that_does_not_resolve_is_not_built_and_nor_is_what_needs_it() {
+        let mut wanted = packages(&[
+            ("base", &[]),
+            ("vendor", &["base"]),
+            ("uses_vendor", &["vendor"]),
+            ("uses_that", &["uses_vendor"]),
+            ("tested", &["base"]),
+            ("other", &["base"]),
+        ]);
+        wanted.get_mut("other").unwrap().test_depends = vec!["tested".to_string()];
+        let found = [
+            unresolved("vendor", "libfoo-dev", false),
+            unresolved("vendor", "libbar-dev", false),
+            unresolved("tested", "python3-only-for-tests", true),
+            // Of another platform, and of a package that is not released.
+            Unresolved {
+                os: "ubuntu".to_string(),
+                ..unresolved("base", "libfoo-dev", false)
+            },
+            unresolved("gone", "libfoo-dev", false),
+        ];
+        let names = |not_built: &BTreeMap<String, String>| -> Vec<String> {
+            not_built.keys().cloned().collect()
+        };
+
+        // A target that must build everything is told nothing of this:
+        // the release check fails for it.
+        let strict = target("");
+        assert!(not_built(&strict, &waits_for(&strict, &wanted), &found).is_empty());
+
+        // Without tests, what only tests need holds nothing back.
+        let lenient = target(r#", "unresolved_keys": "unsupported", "tests": false"#);
+        let set = not_built(&lenient, &waits_for(&lenient, &wanted), &found);
+        assert_eq!(names(&set), ["uses_that", "uses_vendor", "vendor"]);
+        assert_eq!(
+            set["vendor"],
+            "the rosdep keys libbar-dev, libfoo-dev have no package on rhel 10"
+        );
+        assert_eq!(
+            set["uses_that"],
+            "it depends on uses_vendor, which is not built for this target"
+        );
+
+        // With tests, a package whose tests cannot be run is not built,
+        // and nor is one whose tests need it.
+        let tested = target(r#", "unresolved_keys": "unsupported""#);
+        let set = not_built(&tested, &waits_for(&tested, &wanted), &found);
+        assert_eq!(
+            names(&set),
+            ["other", "tested", "uses_that", "uses_vendor", "vendor"]
+        );
+        assert_eq!(
+            set["tested"],
+            "the rosdep key python3-only-for-tests has no package on rhel 10"
+        );
+
+        // A key the target is told to leave out counts for nothing.
+        let skipping = target(
+            r#", "unresolved_keys": "unsupported", "tests": false,
+                "skip_keys": ["libfoo-dev", "libbar-dev"]"#,
+        );
+        assert!(not_built(&skipping, &waits_for(&skipping, &wanted), &found).is_empty());
+    }
+
     #[test]
     fn a_configuration_is_checked() {
         let good = r#"{
@@ -2112,6 +2524,10 @@ mod tests {
             (r#""rosdistro": "rolling","#, ""),
             (r#""names": ["ros-rolling-{name}"]"#, r#""names": []"#),
             (r#""pool": "pull-request""#, r#""pool": "Pull Request""#),
+            (
+                r#""names": ["ros-rolling-{name}"]"#,
+                r#""names": ["ros-rolling-{name}"], "unresolved_keys": "skip""#,
+            ),
         ] {
             let bad = good.replace(from, to);
             assert_ne!(bad, good);

@@ -469,7 +469,59 @@ ci-admin rebuild --package rcutils
   `reconcile-status` shows for each target why testing is as it is.
 - **Targets move on their own.** Each target's testing stage is promoted
   when that target is ready, so one architecture can be ahead of another.
-- **Not done:** removing from the building stage a package that is no
+- **Keys that do not resolve.** A target's settings may say
+  `"unresolved_keys": "unsupported"`. Without it, a rosdep key that has
+  no rule for the target's platform fails the release check, and nothing
+  of the commit is taken in. With it, the package that names the key is
+  not built for this target, and neither is anything that depends on it;
+  each is in the state `unsupported` and says which key, or which
+  package it depends on. The release check then looks at every release
+  each time, because the rules can change with no release changing. The
+  health gate still counts every package of the distribution, so such a
+  target needs a gate it can pass. A key in `skip_keys` counts as
+  resolved.
+- **Build settings.** A release entry in the rosdistro may say, under
+  `build` and by package name, how the build of a package differs from
+  the build every package gets: `cmake_args`, arguments given to CMake
+  after all others, and `compiler_flags`, flags given to the C and C++
+  compilers after the platform's own. Either may stand under `deb` or
+  `rpm`, for packages of that format only. Each is one word that starts
+  with a dash; the release check, the coordinator and the build job
+  each refuse anything else, because the words are written into a
+  makefile or a spec file. The release check also refuses settings for
+  a package the release does not have, and arguments for CMake for a
+  package that is not built with it. The settings are among a build's
+  inputs, so changing them builds the package again, and what depends
+  on it, for the targets of that format only. This is what stands in
+  for the patches a bloom release repository carries on its packaging
+  branches. There are no release repositories and a release cannot
+  carry a patch: a change to the source goes upstream and gets a new
+  version.
+- **Packages a release leaves out.** `skip` in a release entry names
+  packages in the source repository that are not released, which is
+  what `<rosdistro>.ignored` in a release repository says.
+- **Documentation.** One target's settings may say `"docs": true`. Its
+  builds then run rosdoc2 on each package after it is built and leave
+  the pages among the job's outputs. When the build is published the
+  coordinator keeps the pages under `docs/<rosdistro>/<package>` in its
+  data directory, in place of those of the build before. A package
+  whose documentation cannot be built is published all the same, and
+  the job's results say why there is none. `ci-admin docs` lists what
+  is held.
+- **Where the documentation is published.** With `--docs-publish-url`
+  and `--docs-url`, the publisher stores the pages in a store of their
+  own and the Distribution page links to them. They are never put where
+  the site is, and the coordinator refuses a `--docs-url` at the site's
+  address: the pages are HTML and scripts made from a package's source
+  by a build job, and a page at the site's address could read the token
+  a visitor gave the site.
+- **Not done:** group dependencies (a package that depends on whichever
+  members of a group are built for the target); build settings other
+  than the two above, such as a dependency a package does not declare
+  or a path for the scan of a package's libraries; reporting a failed
+  build anywhere but on the site and through alerts; cross-references
+  between the documentation of packages; removing from the building
+  stage a package that is no
   longer released (it leaves testing at the next promotion, and main at
   the next promotion after that); rebuilding when the job image or the
   job script changes.
@@ -503,6 +555,7 @@ ci-coordinator ... --publish-url https://store.example/bucket/folder \
   | `repos/<name>/<stage>/...` | The stages of the package repositories named by `--publish-stages`, each a whole apt or RPM repository | When a stage changes |
   | `data/site.json` | The address the site's controls send their calls to (`--api-url`) | When it changes |
   | `data/calls.json` | The last 100 things done with a token: when, which token, its class, and what, in words | When it changes |
+  | `data/docs.json` | Which packages have documentation, of which version, and the address it is read at (`--docs-url`) | When it changes |
   | `data/health.json` | What is wrong, the newest sample of the coordinator and PostgreSQL, and a day of samples | When it changes |
   | `data/health-month.json` | 30 days of the same numbers: the lowest, mean and highest of each hour | When it changes, which is each hour |
   | `data/machines/<name>/day.json` | A day of samples of one worker's machine | Every `--machine-history-seconds` (default 300) |

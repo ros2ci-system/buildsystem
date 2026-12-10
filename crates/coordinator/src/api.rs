@@ -30,6 +30,7 @@ use crate::db::{self, AdminToken, Artifact, Db, JobOrigin, Requeue, Worker};
 pub mod alerts;
 mod archive;
 pub mod control;
+mod docs;
 pub mod health;
 pub mod publish;
 mod reconciler;
@@ -62,6 +63,8 @@ pub struct Settings {
     pub site_origin: Option<String>,
     /// The address of the admin API as the site's visitors reach it.
     pub api_url: Option<String>,
+    /// The address readers find the documentation of packages at.
+    pub docs_url: Option<String>,
     /// The stages of every repository that go to the store.
     pub stored_stages: Vec<crate::repo::Stage>,
     /// How long the store keeps a package file after its stage stopped
@@ -86,6 +89,9 @@ pub struct Coordinator {
     pub forges: ci_net::Connector,
     /// Where the state is published for the site to read, if anywhere.
     pub publisher: Option<publish::Publisher>,
+    /// Where the documentation of packages is published, if anywhere.
+    /// Never where the site is.
+    pub docs_store: Option<ci_s3::Client>,
     /// How the coordinator, PostgreSQL and the workers are doing.
     pub health: health::Health,
     /// Whom to tell when something is wrong, and how soon.
@@ -774,6 +780,7 @@ impl Coordinator {
             ("GET", ["admin", "v1", "alerts"]) => self.alert_status(),
             ("POST", ["admin", "v1", "alerts", "test"]) => self.alert_test(admin, request),
             ("GET", ["admin", "v1", "files"]) => self.list_stored_files(),
+            ("GET", ["admin", "v1", "docs"]) => self.list_docs(),
             ("PUT", ["admin", "v1", "files", name]) => self.put_stored_file(admin, name, request),
             ("DELETE", ["admin", "v1", "files", name]) => {
                 if !is_plain_file_name(name) || !self.db.delete_stored_file(name)? {

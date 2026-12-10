@@ -20,6 +20,7 @@ ci_openpgp = { path = "../openpgp" }
 ci_postgres = { path = "../postgres" }
 ci_protocol = { path = "../protocol" }
 ci_s3 = { path = "../s3" }
+ci_tar = { path = "../tar" }
 
 [lints]
 workspace = true

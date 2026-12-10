@@ -412,6 +412,21 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (repository, stage, path)
     );
     CREATE TABLE repository_store (url text NOT NULL);",
+    // 16: the documentation of each package: which build it is from,
+    // and what the store it is published to holds of it.
+    "CREATE TABLE package_docs (
+        rosdistro text NOT NULL,
+        package text NOT NULL,
+        version text NOT NULL,
+        job_id bigint NOT NULL,
+        files bigint NOT NULL,
+        bytes bigint NOT NULL,
+        taken_at timestamptz NOT NULL DEFAULT now(),
+        stored boolean NOT NULL DEFAULT false,
+        stored_files text NOT NULL DEFAULT '',
+        PRIMARY KEY (rosdistro, package)
+    );
+    CREATE TABLE docs_store (url text NOT NULL);",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -753,6 +768,22 @@ pub struct JobStatus {
     pub origin: JobOrigin,
     /// The name of the token that asked for it.
     pub submitted_by_name: Option<String>,
+}
+
+/// The documentation of a package, as rosdoc2 built it with a build.
+#[derive(Debug, Clone)]
+pub struct PackageDocs {
+    pub rosdistro: String,
+    pub package: String,
+    pub version: String,
+    pub job_id: i64,
+    pub files: i64,
+    pub bytes: i64,
+    pub taken_at: String,
+    /// Whether the store holds this build's pages.
+    pub stored: bool,
+    /// The files the store holds, one to a line.
+    pub stored_files: String,
 }
 
 /// An object of a stage of a repository that the store holds.
@@ -1645,6 +1676,113 @@ impl Db {
                 &[repository.into(), stage.as_str().into(), path.into()],
             )
             .map(|_| ())
+        })
+    }
+
+    /// Records the documentation taken from a build. It is then to be
+    /// stored again.
+    pub fn docs_taken(
+        &self,
+        rosdistro: &str,
+        package: &str,
+        version: &str,
+        job_id: i64,
+        files: i64,
+        bytes: i64,
+    ) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO package_docs (rosdistro, package, version, job_id, files, bytes)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (rosdistro, package) DO UPDATE
+                 SET version = $3, job_id = $4, files = $5, bytes = $6,
+                     taken_at = now(), stored = false",
+                &[
+                    rosdistro.into(),
+                    package.into(),
+                    version.into(),
+                    job_id.into(),
+                    files.into(),
+                    bytes.into(),
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The documentation held, in the order of rosdistro and package.
+    pub fn package_docs(&self) -> Result<Vec<PackageDocs>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT rosdistro, package, version, job_id, files, bytes,
+                        to_char(taken_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+                        stored, stored_files
+                 FROM package_docs ORDER BY rosdistro, package",
+                &[],
+            )?
+            .iter()
+            .map(|row| {
+                Ok(PackageDocs {
+                    rosdistro: row.text(0)?.to_string(),
+                    package: row.text(1)?.to_string(),
+                    version: row.text(2)?.to_string(),
+                    job_id: row.int(3)?,
+                    files: row.int(4)?,
+                    bytes: row.int(5)?,
+                    taken_at: row.text(6)?.to_string(),
+                    stored: row.bool(7)?,
+                    stored_files: row.text(8)?.to_string(),
+                })
+            })
+            .collect()
+        })
+    }
+
+    /// Records what the store holds of a package's documentation, if
+    /// the documentation is still that of this build.
+    pub fn docs_stored(
+        &self,
+        rosdistro: &str,
+        package: &str,
+        job_id: i64,
+        stored_files: &str,
+    ) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE package_docs SET stored_files = $4, stored = (job_id = $3)
+                 WHERE rosdistro = $1 AND package = $2",
+                &[
+                    rosdistro.into(),
+                    package.into(),
+                    job_id.into(),
+                    stored_files.into(),
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Says which store the documentation is put in. Another than last
+    /// time holds nothing yet. Returns whether it was another.
+    pub fn docs_stored_in(&self, url: &str) -> Result<bool, Error> {
+        self.with(|c| {
+            c.transaction(|c| {
+                let before = c
+                    .query("SELECT url FROM docs_store", &[])?
+                    .first()
+                    .map(|row| row.text(0).map(str::to_string))
+                    .transpose()?;
+                if before.as_deref() == Some(url) {
+                    return Ok(false);
+                }
+                c.execute("DELETE FROM docs_store", &[])?;
+                c.execute("INSERT INTO docs_store (url) VALUES ($1)", &[url.into()])?;
+                c.execute(
+                    "UPDATE package_docs SET stored = false, stored_files = ''",
+                    &[],
+                )?;
+                Ok(before.is_some())
+            })
         })
     }
 

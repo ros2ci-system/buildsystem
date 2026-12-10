@@ -90,7 +90,7 @@ function pill(text, kind) {
 const STATE_KINDS = {
   up_to_date: 'ok', succeeded: 'ok', success: 'ok', idle: 'ok',
   building: 'busy', running: 'busy', queued: 'idle', draining: 'idle',
-  blocked: 'idle', cancelled: 'idle',
+  blocked: 'idle', cancelled: 'idle', unsupported: 'idle',
   failed: 'bad', silent: 'bad', disconnected: 'idle', timeout: 'bad', infrastructure_failure: 'bad', build_failure: 'bad',
 };
 
@@ -418,7 +418,7 @@ function targetRows(distribution, controls) {
     const number = (state, kind) => el('td', { class: `n ${counts[state] ? kind : ''}`, text: count(counts[state]) });
     return el('tr', {},
       el('td', {}, el('a', { href: `distribution.html?name=${encodeURIComponent(distribution.name)}`, text: target.name })),
-      number('up_to_date', ''), number('building', 'busy'), number('queued', ''), number('failed', 'bad'), number('blocked', ''),
+      number('up_to_date', ''), number('building', 'busy'), number('queued', ''), number('failed', 'bad'), number('blocked', ''), number('unsupported', ''),
       el('td', { class: 'wrap', text: target.testing.status || 'not promoted yet' }),
       controls ? el('td', {}, target.testing.held
         ? button('Release testing', 'small', () => ask({
@@ -488,7 +488,7 @@ function readingPanel(distribution, redraw) {
 }
 
 const TARGET_HEADINGS = ['Target',
-  ...['Up to date', 'Building', 'Queued', 'Failed', 'Blocked'].map((text) => el('th', { scope: 'col', class: 'n', text })),
+  ...['Up to date', 'Building', 'Queued', 'Failed', 'Blocked', 'Not built here'].map((text) => el('th', { scope: 'col', class: 'n', text })),
   'Testing stage'];
 
 function distributionHead(distribution, title) {
@@ -554,9 +554,13 @@ async function distribution() {
   if (!fetched) return [el('h1', { text: name }), el('p', { class: 'note', text: 'Nothing is published about this distribution.' })];
   const d = fetched.value;
   const view = distributionView;
+  // Which packages have documentation, and where it is read.
+  const docs = await fetchJson('data/docs.json').catch(() => null);
+  const documented = docs && docs.value.docs_url ? (docs.value.rosdistros[d.name] || {}) : {};
+  const docsWritten = docs ? docs.value.written_at : '';
   // Thousands of rows are not drawn again unless something changed.
-  if (view.parts && view.written === d.written_at) return null;
-  view.written = d.written_at;
+  if (view.parts && view.written === d.written_at + docsWritten) return null;
+  view.written = d.written_at + docsWritten;
 
   const redraw = () => { view.written = null; refresh(); };
   const states = new Map();
@@ -629,6 +633,10 @@ async function distribution() {
     parts.push(el('section', { class: 'panel' },
       el('div', { class: 'head' }, el('h2', { text: picked[0] }),
         el('div', { class: 'filters right' },
+          documented[picked[0]] ? el('a', {
+            href: `${docs.value.docs_url}/${encodeURIComponent(d.name)}/${encodeURIComponent(picked[0])}/index.html`,
+            text: `Documentation of ${documented[picked[0]]}`,
+          }) : null,
           control.api ? button('Rebuild this package', '', () => ask({
             title: `Rebuild ${picked[0]} and everything that depends on it, on all targets`,
             text: 'The package is built again on every target, and then each package that depends on it, in order.',

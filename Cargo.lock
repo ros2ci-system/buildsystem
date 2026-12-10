@@ -51,6 +51,7 @@ dependencies = [
  "ci_postgres",
  "ci_protocol",
  "ci_s3",
+ "ci_tar",
 ]
 
 [[package]]

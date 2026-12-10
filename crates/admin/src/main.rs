@@ -145,6 +145,9 @@ Commands:
       release could not be archived; nothing is archived after a problem.
   archived [--rosdistro <name>]
       Lists the releases in the source archive, as JSON.
+  docs
+      Lists the packages whose documentation is held: the version and
+      job it is from, its size, and whether the store has it.
   reconcile-config <file>
       Gives the reconciler its settings, a JSON file: the rosdistro to
       follow, the release check and source archive jobs, and the targets
@@ -1147,6 +1150,43 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                     arch: or("arch", "amd64"),
                 },
             )
+        }
+        "docs" => {
+            let (options, positional) = parse_args(args, &[])?;
+            only_options(&options, &[])?;
+            if !positional.is_empty() {
+                return Err(format!("unexpected argument {:?}", positional[0]));
+            }
+            let reply = admin.json("GET", "/admin/v1/docs", None)?;
+            let docs = reply
+                .get("docs")
+                .and_then(Value::as_array)
+                .unwrap_or_default();
+            let word = |entry: &Value, name: &str| {
+                entry
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            for entry in docs {
+                println!(
+                    "{:<10} {:<40} {:<12} job {:<6} {:>5} files {:>9} bytes  {}",
+                    word(entry, "rosdistro"),
+                    word(entry, "package"),
+                    word(entry, "version"),
+                    entry.get("job_id").and_then(Value::as_i64).unwrap_or(0),
+                    entry.get("files").and_then(Value::as_i64).unwrap_or(0),
+                    entry.get("bytes").and_then(Value::as_i64).unwrap_or(0),
+                    if entry.get("stored").and_then(Value::as_bool) == Some(true) {
+                        "stored"
+                    } else {
+                        "not stored"
+                    },
+                );
+            }
+            println!("{} packages have documentation", docs.len());
+            Ok(ExitCode::SUCCESS)
         }
         "archived" => {
             let (options, positional) = parse_args(args, &[])?;
