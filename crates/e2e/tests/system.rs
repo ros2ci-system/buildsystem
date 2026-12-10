@@ -895,7 +895,7 @@ fn the_admin_tool_needs_a_token() {
     // No token file at all.
     let output = run(None, &["status", "1"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("admin token"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("a token is needed"));
 
     // A file holding something that is not a token.
     let wrong = system.dir.join("wrong-token");
