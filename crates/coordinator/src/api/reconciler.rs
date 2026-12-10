@@ -249,6 +249,9 @@ struct Config {
     build_retries: i64,
     /// The delay before the first retry; it doubles each time.
     retry_backoff_seconds: i64,
+    /// How long after a build that has used its retries failed it is
+    /// tried once more, and so on after each failure; 0 for never.
+    failed_retry_seconds: i64,
     check: Place,
     archive: Place,
     targets: Vec<Target>,
@@ -315,6 +318,22 @@ fn place(value: &Value, what: &str) -> Result<Place, String> {
 }
 
 impl Config {
+    /// How long after its failure a build that has failed `attempts`
+    /// times in a row is tried again, in seconds; `None` for not until
+    /// something it is made from changes. The first retries come soon,
+    /// with a delay that doubles, to cover a build that fails by chance.
+    /// After those it is tried at a longer interval, a day unless set
+    /// otherwise: what broke it may have been mended somewhere that is
+    /// not among its inputs, such as a system package.
+    fn retry_delay(&self, attempts: i64) -> Option<i64> {
+        if attempts <= self.build_retries {
+            let doublings = (attempts - 1).clamp(0, 16) as u32;
+            Some(self.retry_backoff_seconds << doublings)
+        } else {
+            (self.failed_retry_seconds > 0).then_some(self.failed_retry_seconds)
+        }
+    }
+
     fn parse(value: &Value) -> Result<Config, String> {
         let part = |name: &str| {
             value
@@ -380,6 +399,7 @@ impl Config {
             poll_seconds: number(value, "poll_seconds", 300)?.max(10),
             build_retries: number(value, "build_retries", 2)?,
             retry_backoff_seconds: number(value, "retry_backoff_seconds", 600)?.max(1),
+            failed_retry_seconds: number(value, "failed_retry_seconds", 86_400)?,
             check: place(part("check")?, "check")?,
             archive: place(part("archive")?, "archive")?,
             targets,
@@ -1333,9 +1353,7 @@ impl Coordinator {
                     }
                 }
                 if row.state == "failed" {
-                    // The delay doubles with each attempt.
-                    let doublings = (row.attempts - 1).clamp(0, 16) as u32;
-                    retry_in = Some(config.retry_backoff_seconds << doublings);
+                    retry_in = config.retry_delay(row.attempts);
                     row.retry_due = false;
                     done.failed += 1;
                     eprintln!(
@@ -1461,10 +1479,11 @@ impl Coordinator {
                 continue;
             }
             if row.state == "failed" && same {
-                // Retried a few times, to cover a build that fails by
-                // chance. After that it stays failed until its source or
+                // Tried again when the delay after its failure is over:
+                // soon a few times, and then at a longer interval. If
+                // that is turned off it stays failed until its source or
                 // a dependency changes, which changes the inputs.
-                if row.attempts > config.build_retries || !row.retry_due {
+                if !row.retry_due || config.retry_delay(row.attempts).is_none() {
                     row.status = "failed".to_string();
                     self.save_build(target, before, &row, retry_in, &mut later)?;
                     continue;
@@ -2696,6 +2715,17 @@ mod tests {
         let config = Config::parse(&ci_json::parse(good).unwrap()).unwrap();
         assert!(config.enabled);
         assert_eq!(config.build_retries, 2);
+        // Two retries soon, with a delay that doubles, and then one a day.
+        let delays: Vec<_> = (1..=5).map(|n| config.retry_delay(n)).collect();
+        let day = Some(86_400);
+        assert_eq!(delays, [Some(600), Some(1200), day, day, day]);
+        let never = Config {
+            failed_retry_seconds: 0,
+            build_retries: 1,
+            ..Config::parse(&ci_json::parse(good).unwrap()).unwrap()
+        };
+        assert_eq!(never.retry_delay(1), Some(600));
+        assert_eq!(never.retry_delay(2), None);
         assert_eq!(
             config.rosdistro_url("abc"),
             "https://raw.example.invalid/rosdistro/abc"

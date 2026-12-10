@@ -2910,6 +2910,24 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     assert_eq!(build("low", "success"), 8);
     assert_eq!(build("high", "success"), 7);
     wait_for(&["high up_to_date 7", "low up_to_date 8"]);
+
+    // A build that failed and has no retries left is tried again once
+    // the longer interval for failed builds is over, with nothing asked.
+    let often = config.replace(
+        r#""build_retries": 0,"#,
+        r#""build_retries": 0, "failed_retry_seconds": 2,"#,
+    );
+    let (status, reply) = c.admin(
+        "PUT",
+        "/admin/v1/reconciler",
+        Some(ci_json::parse(&often).unwrap()),
+    );
+    assert_eq!(status, 200, "{reply:?}");
+    rebuild_low();
+    assert_eq!(build("low", "build_failure"), 9);
+    assert_eq!(build("low", "success"), 10);
+    assert_eq!(build("high", "success"), 8);
+    wait_for(&["high up_to_date 8", "low up_to_date 10"]);
     let _ = fs::remove_file(&key_path);
 }
 

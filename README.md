@@ -433,8 +433,12 @@ ci-admin rebuild --package rcutils
   rebuild counter changes and the package is built again.
 - **States.** Each package of each target is up to date, queued,
   building, blocked or failed. A failed build is tried again a set number
-  of times, with a delay that doubles; after that it stays failed until
-  its source or a dependency changes, or someone asks for a rebuild.
+  of times, with a delay that doubles (`build_retries`,
+  `retry_backoff_seconds`). After that it is tried once every
+  `failed_retry_seconds`, a day unless set otherwise, since what broke
+  it may have been mended outside its inputs; 0 turns that off. A change
+  of its source or of a dependency, or a request for a rebuild, has it
+  built at once.
 - **A step publishes, then writes the indexes, then queues.** Every
   build that finished since the last step is published into the building
   stage, on every target; then the building index of each repository
