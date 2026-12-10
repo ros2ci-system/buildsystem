@@ -486,10 +486,12 @@ ci-admin rebuild --package rcutils
   after all others, and `compiler_flags`, flags given to the C and C++
   compilers after the platform's own. Either may stand under `deb` or
   `rpm`, for packages of that format only. Each is one word that starts
-  with a dash; the release check, the coordinator and the build job
-  each refuse anything else, because the words are written into a
-  makefile or a spec file. The release check also refuses settings for
-  a package the release does not have, and arguments for CMake for a
+  with a dash. Under `rpm` there may also be `undefine_macros`, the
+  names of RPM macros to undefine before the build. The release check,
+  the coordinator and the build job each refuse anything else, because
+  the words are written into a makefile or a spec file. The release
+  check also refuses settings for a package the release does not have,
+  and arguments for CMake for a
   package that is not built with it. The settings are among a build's
   inputs, so changing them builds the package again, and what depends
   on it, for the targets of that format only. This is what stands in
@@ -517,7 +519,7 @@ ci-admin rebuild --package rcutils
   a visitor gave the site.
 - **Not done:** group dependencies (a package that depends on whichever
   members of a group are built for the target); build settings other
-  than the two above, such as a dependency a package does not declare
+  than those above, such as a dependency a package does not declare
   or a path for the scan of a package's libraries; reporting a failed
   build anywhere but on the site and through alerts; cross-references
   between the documentation of packages; removing from the building

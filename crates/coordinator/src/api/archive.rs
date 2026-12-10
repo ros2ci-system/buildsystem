@@ -64,7 +64,14 @@ fn is_plain_text(text: &str) -> bool {
 
 /// The package formats a build setting can be for, and the settings.
 pub(super) const BUILD_FORMATS: [&str; 2] = ["deb", "rpm"];
-const BUILD_SETTINGS: [&str; 2] = ["cmake_args", "compiler_flags"];
+const BUILD_SETTINGS: [&str; 3] = ["cmake_args", "compiler_flags", "undefine_macros"];
+
+/// Whether this is the name of an RPM macro.
+fn is_macro_name(text: &str) -> bool {
+    (3..=64).contains(&text.len())
+        && !text.starts_with(|c: char| c.is_ascii_digit())
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
 
 /// Whether this is one argument for CMake or one flag for a compiler: a
 /// word that starts with a dash, with nothing in it that a makefile, a
@@ -81,7 +88,8 @@ fn is_build_option(text: &str) -> bool {
 
 /// How a package's build differs from the build every package gets, as
 /// the release check or the source archive job described it: by package
-/// format, the arguments for CMake and the flags for the compilers.
+/// format, the arguments for CMake, the flags for the compilers, and for
+/// RPM packages the macros to undefine.
 /// Written again in one order, so that the same settings are the same
 /// text. `None` for a package that has none; an error for settings that
 /// are not understood, since leaving one out would be another build.
@@ -113,6 +121,11 @@ pub(super) fn build_settings(package: &Value) -> Result<Option<Value>, ()> {
             let Some((_, options)) = said.iter().find(|(name, _)| name == setting) else {
                 continue;
             };
+            // Macros are undefined in a spec file, which only RPM has.
+            let macros = setting == "undefine_macros";
+            if macros && format != "rpm" {
+                return Err(());
+            }
             let options: Vec<&str> = options
                 .as_array()
                 .ok_or(())?
@@ -120,7 +133,13 @@ pub(super) fn build_settings(package: &Value) -> Result<Option<Value>, ()> {
                 .map(|option| {
                     option
                         .as_str()
-                        .filter(|text| is_build_option(text))
+                        .filter(|text| {
+                            if macros {
+                                is_macro_name(text)
+                            } else {
+                                is_build_option(text)
+                            }
+                        })
                         .ok_or(())
                 })
                 .collect::<Result<_, _>>()?;
@@ -458,6 +477,12 @@ mod tests {
                     .to_string()
             ))
         );
+        assert_eq!(
+            kept(r#"{"rpm":{"undefine_macros":["_annotated_build"]}}"#),
+            Ok(Some(
+                r#"{"rpm":{"undefine_macros":["_annotated_build"]}}"#.to_string()
+            ))
+        );
         // Settings that say nothing are no settings.
         assert_eq!(kept(r#"{}"#), Ok(None));
         assert_eq!(kept(r#"{"deb":{"cmake_args":[]}}"#), Ok(None));
@@ -473,6 +498,10 @@ mod tests {
             r#"{"deb":{"cmake_args":["-DA=\"b\""]}}"#,
             r#"{"deb":{"cmake_args":["--"]}}"#,
             r#"{"deb":{"cmake_args":[1]}}"#,
+            r#"{"deb":{"undefine_macros":["_annotated_build"]}}"#,
+            r#"{"rpm":{"undefine_macros":["_a b"]}}"#,
+            r#"{"rpm":{"undefine_macros":["%{x}"]}}"#,
+            r#"{"rpm":{"undefine_macros":["9lives"]}}"#,
         ] {
             assert_eq!(kept(bad), Err(()), "{bad}");
         }
