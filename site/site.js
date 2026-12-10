@@ -779,7 +779,7 @@ async function wholeLog(record) {
   URL.revokeObjectURL(link.href);
 }
 
-const jobView = { pre: null };
+const jobView = { pre: null, columns: null, wide: null };
 
 function cancelButton(id) {
   return button('Cancel', 'danger', () => ask({
@@ -822,15 +822,17 @@ async function job() {
       view.pre.append(`\n[${error.message}]\n`);
     }
   }
-  // Drawing the page again puts the console back at its top.
-  setTimeout(() => { view.pre.scrollTop = log.follow ? view.pre.scrollHeight : scrolled; }, 0);
+  // Drawing the page again puts the console back at its top. It is put
+  // where it was before the browser paints, so that nothing jumps.
+  afterDraw = () => { view.pre.scrollTop = log.follow ? view.pre.scrollHeight : scrolled; };
   const parameters = Object.entries((r.summary && r.summary.parameters) || {});
   const detail = (name, value) => [el('dt', { text: name }), el('dd', {}, value)];
   const followButton = el('button', {
-    type: 'button', 'aria-pressed': String(log.follow), text: 'Follow',
+    type: 'button', 'aria-pressed': String(log.follow), text: `Follow: ${log.follow ? 'on' : 'off'}`,
+    title: log.follow ? 'The console stays at the end of the log as it grows.' : 'The console stays where you scrolled it.',
     on: { click: () => { log.follow = !log.follow; refresh(); } },
   });
-  const parts = [
+  const top = [
     el('div', { class: 'head' }, el('h1', { text: `Job ${r.job_id}` }), statePill(jobState(r)),
       el('span', { class: 'quiet', text: `${jobTitle(r.summary)} on ${r.os}/${r.arch}` }),
       control.api ? el('div', { class: 'filters right' },
@@ -845,8 +847,8 @@ async function job() {
           },
         }))) : null),
     ...controlParts(),
-    el('div', { class: 'columns' },
-      el('div', { class: 'side' },
+  ].filter(Boolean);
+  const side = el('div', { class: 'side' },
         el('section', { class: 'panel' }, el('h2', { text: 'Details' }), el('dl', {},
           jobTarget(r.summary) ? detail('Target', jobTarget(r.summary)) : null,
           detail('Platform', `${r.os}/${r.arch}`),
@@ -869,11 +871,11 @@ async function job() {
         el('section', { class: 'panel' }, el('h2', { text: 'Artifacts' }),
           r.artifacts.length ? table(['File', el('th', { scope: 'col', class: 'n', text: 'Bytes' })],
             r.artifacts.map((a) => el('tr', {}, el('td', { class: 'mono wrap', text: a.path }), el('td', { class: 'n', text: count(a.size) }))))
-            : el('p', { class: 'note', text: r.state === 'finished' ? 'None.' : 'Listed when the job finishes.' }))),
-      el('section', { class: 'panel wide' },
+            : el('p', { class: 'note', text: r.state === 'finished' ? 'None.' : 'Listed when the job finishes.' })));
+  const above = [
         el('div', { class: 'head' }, el('h2', { text: 'Console output' }),
           el('span', { class: 'quiet', text: r.log.withheld ? 'not published: the job reads a private file'
-            : `${count(r.log.bytes)} bytes${r.state === 'running' ? ', following the job' : ''}` }),
+            : `${count(r.log.bytes)} bytes${r.state === 'running' ? ', growing while the job runs' : ''}` }),
           el('div', { class: 'filters right' },
             followButton,
             r.log.bytes ? el('button', { type: 'button', text: 'Save the whole log', on: { click: () => wholeLog(r) } }) : null)),
@@ -881,9 +883,24 @@ async function job() {
           type: 'button', text: `Show the ${count(log.skipped * r.log.segment_bytes)} bytes before this`,
           on: { click: () => { log.all = true; log.key = null; log.follow = false; refresh(); } },
         }) : null,
-        view.pre)),
-  ];
-  return parts;
+  ].filter(Boolean);
+  const place = () => { view.pre.scrollTop = log.follow ? view.pre.scrollHeight : scrolled; };
+  // Once the page is drawn the console stays where it is and the rest is
+  // drawn around it: taking it out and putting it back would lose its
+  // place and show as a flicker each time the page is brought up to date.
+  if (view.columns && view.columns.isConnected && view.pre.parentNode === view.wide) {
+    for (const node of [...main.children]) if (node !== view.columns) node.remove();
+    view.columns.before(...top);
+    view.columns.firstElementChild.replaceWith(side);
+    for (const node of [...view.wide.children]) if (node !== view.pre) node.remove();
+    view.pre.before(...above);
+    place();
+    return null;
+  }
+  view.wide = el('section', { class: 'panel wide' }, above, view.pre);
+  view.columns = el('div', { class: 'columns' }, side, view.wide);
+  afterDraw = place;
+  return [...top, view.columns];
 }
 
 /** A number of bytes in words, in units of 1000. */
@@ -1427,6 +1444,8 @@ const pages = { index: home, distribution, jobs, job, workers, system, worker, s
 let drawing = false;
 let refreshSeconds = ['system', 'workers'].includes(document.body.dataset.page) ? HEALTH_REFRESH_SECONDS : REFRESH_SECONDS;
 let timer = null;
+// What a page wants done right after it is drawn, in the same step.
+let afterDraw = null;
 
 async function refresh() {
   if (drawing) return;
@@ -1440,9 +1459,11 @@ async function refresh() {
     }
     const parts = await pages[document.body.dataset.page]();
     if (parts) main.replaceChildren(...parts.flat().filter(Boolean));
+    if (afterDraw) afterDraw();
   } catch (error) {
     main.replaceChildren(el('p', { class: 'note', text: `The published data cannot be read: ${error.message}` }));
   } finally {
+    afterDraw = null;
     drawing = false;
   }
   heartbeat();
