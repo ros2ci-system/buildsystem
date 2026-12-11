@@ -183,6 +183,47 @@ fn is_label(text: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
+/// A job description with this coordinator's key given to each of its
+/// `repositories` that has none. A repository without a key is one of
+/// the coordinator's own: its packages are checked against the key the
+/// coordinator signs with. A description that names no such repository
+/// comes back as it is, and so does any when there is no key.
+fn with_repository_keys(description: &Value, key: Option<&str>) -> Value {
+    let Some(key) = key else {
+        return description.clone();
+    };
+    let keyed = |repository: &Value| match repository {
+        Value::Object(members) if repository.get("key").is_none() => {
+            let mut members = members.clone();
+            members.push(("key".to_string(), Value::from(key)));
+            Value::Object(members)
+        }
+        other => other.clone(),
+    };
+    let member = |value: &Value, name: &str, change: &dyn Fn(&Value) -> Value| match value {
+        Value::Object(members) => Value::Object(
+            members
+                .iter()
+                .map(|(existing, value)| match existing == name {
+                    true => (existing.clone(), change(value)),
+                    false => (existing.clone(), value.clone()),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    };
+    member(description, "parameters", &|parameters| {
+        member(
+            parameters,
+            "repositories",
+            &|repositories| match repositories {
+                Value::Array(list) => Value::Array(list.iter().map(keyed).collect()),
+                other => other.clone(),
+            },
+        )
+    })
+}
+
 /// Tokens are stored only as hashes, so a copy of the database does not
 /// give anyone a working token.
 fn token_hash(token: &str) -> String {
@@ -1081,6 +1122,11 @@ impl Coordinator {
 
     /// Checks a job description and queues it. The reconciler queues
     /// its jobs through this too.
+    ///
+    /// A repository among the job's `repositories` parameter that has
+    /// no key is one of this coordinator's own, and is given its key
+    /// here: whoever writes a job description names the repository the
+    /// job installs its tools from by its address alone.
     fn submit_description(
         &self,
         pool: &str,
@@ -1089,6 +1135,11 @@ impl Coordinator {
         description: &Value,
         origin: &JobOrigin,
     ) -> Result<i64, Reject> {
+        let key = self
+            .signing_key
+            .as_ref()
+            .map(|key| key.public_key_armored());
+        let description = &with_repository_keys(description, key.as_deref());
         let parsed = self.check_description(description)?;
         let summary = publish::job_summary(&parsed, &self.db.private_stored_files()?).to_json();
         Ok(self
@@ -1329,6 +1380,35 @@ fn receive_file(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_job_is_given_the_key_of_a_repository_that_names_none() {
+        let description = ci_json::parse(
+            r#"{"image": "x", "parameters": {"repositories": [
+                {"url": "http://repo.example/ours"},
+                {"url": "http://repo.example/theirs", "key": "their key"}], "other": 1}}"#,
+        )
+        .unwrap();
+        let keyed = super::with_repository_keys(&description, Some("our key"));
+        let repositories = keyed
+            .get("parameters")
+            .and_then(|parameters| parameters.get("repositories"))
+            .and_then(Value::as_array)
+            .unwrap();
+        let key = |index: usize| repositories[index].get("key").and_then(Value::as_str);
+        assert_eq!((key(0), key(1)), (Some("our key"), Some("their key")));
+        assert_eq!(keyed.get("image"), description.get("image"));
+        // Without a key to give, or without repositories, nothing changes.
+        assert_eq!(
+            super::with_repository_keys(&description, None).to_json(),
+            description.to_json()
+        );
+        let plain = ci_json::parse(r#"{"image": "x", "parameters": {"a": 1}}"#).unwrap();
+        assert_eq!(
+            super::with_repository_keys(&plain, Some("our key")).to_json(),
+            plain.to_json()
+        );
+    }
+
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
