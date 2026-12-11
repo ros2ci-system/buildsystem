@@ -82,6 +82,16 @@ fn is_version_part(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || ".+~".contains(c))
 }
 
+/// The text of a spec file, for a tool that is built as an RPM: lines
+/// of text, of a size that a job can be told as a parameter.
+fn is_spec_text(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= 32 * 1024
+        && !text
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+}
+
 /// Whether this is the name of a Debian package.
 fn is_debian_name(text: &str) -> bool {
     (2..=128).contains(&text.len())
@@ -93,7 +103,9 @@ fn is_debian_name(text: &str) -> bool {
 
 /// The packages a tool's source makes, as the release check or the tool
 /// archive job described them: each with its name, its whole version,
-/// the section of `stdeb.cfg` it is from and the packages it needs.
+/// the section of `stdeb.cfg` it is from and the packages it needs. A
+/// package of a tool with a spec may say `dist`: that its version is
+/// followed by the suffix of the repository it is published in.
 /// Written again with only what is understood. `None` if one is not
 /// described properly, or if there is none.
 pub(super) fn tool_packages(tool: &Value) -> Option<Vec<Value>> {
@@ -116,12 +128,16 @@ pub(super) fn tool_packages(tool: &Value) -> Option<Vec<Value>> {
         {
             return None;
         }
-        packages.push(Value::object([
+        let mut described = vec![
             ("name", Value::from(name)),
             ("version", Value::from(version)),
             ("section", Value::from(section)),
             ("depends", Value::strings(depends)),
-        ]));
+        ];
+        if package.get("dist").and_then(Value::as_bool) == Some(true) {
+            described.push(("dist", Value::Bool(true)));
+        }
+        packages.push(Value::object(described));
     }
     (!packages.is_empty()).then_some(packages)
 }
@@ -580,6 +596,8 @@ impl Coordinator {
         let commit = str_field(body, "commit")?;
         let said = |name: &str| body.get(name).and_then(Value::as_str);
         let overrides = TOOL_OVERRIDES.map(|name| (name, said(name)));
+        // For a tool that is built as an RPM: its spec.
+        let spec = said("spec");
         if !is_ros_name(name)
             || !is_version(version)
             || !is_plain_text(url)
@@ -588,6 +606,7 @@ impl Coordinator {
             || overrides
                 .iter()
                 .any(|(_, value)| value.is_some_and(|text| !is_version_part(text)))
+            || spec.is_some_and(|text| !is_spec_text(text))
         {
             return Err(reject(400, "the tool is not described properly"));
         }
@@ -645,6 +664,12 @@ impl Coordinator {
                 format!("job {job_id} archived the tool with other versions for its packages"),
             ));
         }
+        if described.get("spec").and_then(Value::as_str) != spec {
+            return Err(Reject(
+                400,
+                format!("job {job_id} archived the tool with another spec"),
+            ));
+        }
         if !stated("sha256").eq_ignore_ascii_case(&tarball.sha256) {
             return Err(Reject(
                 400,
@@ -653,8 +678,15 @@ impl Coordinator {
         }
         let packages = tool_packages(&described)
             .ok_or_else(|| reject(400, "a package of the tool is not described properly"))?;
+        // Only a package of a spec follows the repository's suffix.
+        if spec.is_none() && packages.iter().any(|package| package.get("dist").is_some()) {
+            return Err(reject(
+                400,
+                "a package of the tool is not described properly",
+            ));
+        }
 
-        let record = Value::object([
+        let mut record = vec![
             ("kind", Value::from("tool")),
             ("name", Value::from(name)),
             ("version", Value::from(version)),
@@ -673,8 +705,11 @@ impl Coordinator {
             ("size", Value::Int(tarball.size)),
             ("packages", Value::Array(packages)),
             ("job_id", Value::Int(job_id)),
-        ])
-        .to_json();
+        ];
+        if let Some(spec) = spec {
+            record.push(("spec", Value::from(spec)));
+        }
+        let record = Value::object(record).to_json();
         let _guard = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = self.db.archived_release(TOOLS_ARCHIVE, name, version)? {
             // The same commit gives the same tarball. What may differ is

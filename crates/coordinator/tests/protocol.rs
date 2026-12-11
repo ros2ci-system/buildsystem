@@ -2934,7 +2934,7 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     // versions their packages carry.
     let with_tools = often.replace(
         r#""check":"#,
-        &format!(r#""tools": {}, "check":"#, place("tools")),
+        &format!(r#""tools": {{"deb": {}}}, "check":"#, place("tools")),
     );
     let (status, reply) = c.admin(
         "PUT",
@@ -2969,6 +2969,15 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
            "upstream_version_suffix": null, "packages": [{{"name": "python3-b-tool",
            "version": "2.0.0-1", "section": "b-tool", "depends": ["python3-a-tool"]}}]"#
     );
+    // A third, which is built as an RPM from a spec. Nothing here
+    // builds those, so it is archived and then left alone.
+    let third = format!(
+        r#""name": "c-macros", "url": "https://example.invalid/c.git", "version": "0.14.4",
+           "tag": "0.14.4", "commit": "{tool_commit}", "debian_version": null,
+           "upstream_version_suffix": null, "spec": "Name: c-rpm-macros\nVersion: 0.14.4\n",
+           "packages": [{{"name": "c-rpm-macros", "version": "0.14.4-0.1", "section": "spec",
+           "depends": [], "dist": true}}]"#
+    );
     // And a binary: a package file that is fetched, not built.
     let fetched = format!(
         r#"{{"name": "a-binary-lib", "version": "3.0.0-1~b+c-1x", "architecture": "amd64",
@@ -2981,7 +2990,8 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
               {{"repository": "repo", "url": "https://example.invalid/repo.git", "version": "1.0.0",
                 "tag": "1.0.0", "commit": "{source_commit}", "state": "archived", "skipped": [],
                 "packages": {packages}}}],
-            "tools": [{{{tool}, "state": "new"}}, {{{second}, "state": "new"}}],
+            "tools": [{{{tool}, "state": "new"}}, {{{second}, "state": "new"}},
+                      {{{third}, "state": "new"}}],
             "binaries": [{{"name": "a-binary", "version": "3.0.0", "packages": [{fetched}]}}]}}"#
     );
     finish_with(job, "success", &[("results.json", results.as_bytes())]);
@@ -3021,6 +3031,24 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         "success",
         &[
             ("source.tar.gz", second_tarball),
+            ("record.json", record.as_bytes()),
+        ],
+    );
+
+    let (job, parameters, _) = next_job();
+    assert_eq!(str_of(&parameters, "job"), "tool_archive");
+    assert_eq!(str_of(&parameters, "name"), "c-macros");
+    assert!(str_of(&parameters, "spec").starts_with("Name: c-rpm-macros\n"));
+    let third_tarball = b"the third tool";
+    let record = format!(
+        r#"{{"kind": "tool", {third}, "sha256": "{}", "size": 14}}"#,
+        hex_encode(&sha256(third_tarball))
+    );
+    finish_with(
+        job,
+        "success",
+        &[
+            ("source.tar.gz", third_tarball),
             ("record.json", record.as_bytes()),
         ],
     );

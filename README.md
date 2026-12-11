@@ -488,17 +488,25 @@ ci-admin rebuild --package rcutils
   need Python packages that are not ROS packages and belong to no ROS
   distribution, such as catkin_pkg and the parts of colcon. A rosdistro
   lists them in `tools.yaml`, each with its source repository, version
-  and tag. With `tools` in the reconciler's settings, a place and a job
-  as `check` and `archive` have, the release check looks at them too,
-  each new one is archived, and each is built by that job and published
-  into every target's repository that holds Debian packages. A tool's
+  and tag. With `tools` in the reconciler's settings, the release check
+  looks at them too, each new one is archived, and each is built and
+  published into every target's repository that holds packages of its
+  format. `tools` gives a place and a job, as `check` and `archive`
+  have, for each format that is built: `"deb"`, `"rpm"` or both. The
+  tools of a format without a place are left alone. A tool's
   packages carry the versions the project itself gives them, with
   nothing of a target and no rebuild counter in them; the counter only
   tells one build of them from another. An entry may set what follows
   the dash, `debian_version`, or what follows the project's version
   before it, `upstream_version_suffix`, in place of what the project's
   `stdeb.cfg` says: a distribution may have a package of the same name
-  and version of its own, and ours has to rank above it. A tool is built once: the
+  and version of its own, and ours has to rank above it.
+  A tool is a Debian package unless its entry names a spec file of the
+  rosdistro under `rpm`; then it is built as an RPM from that spec, for
+  the targets with RPM packages. The spec gives the package's name and
+  the rest of its version; where its `Release` ends in `%{?dist}`, the
+  package carries the version suffix of the target's repository, and
+  the job is told it. A tool is built once: the
   targets share the job. It waits for the tools that make what its
   packages need, and is shown among the packages under its own name.
   The same file may list binaries under `binaries`: packages that

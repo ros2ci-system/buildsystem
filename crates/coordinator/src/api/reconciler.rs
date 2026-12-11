@@ -255,10 +255,11 @@ struct Config {
     failed_retry_seconds: i64,
     check: Place,
     archive: Place,
-    /// Where the tool packages are built: the Python packages the
-    /// builds need that are not ROS packages. Without it the tools of a
-    /// rosdistro are left alone.
-    tools: Option<Place>,
+    /// Where the tool packages are built, by the format of their
+    /// packages, "deb" or "rpm": what the builds need that is not a ROS
+    /// package. The tools of a format without a place are left alone,
+    /// and without any place so are all the tools of a rosdistro.
+    tools: BTreeMap<String, Place>,
     targets: Vec<Target>,
 }
 
@@ -411,11 +412,22 @@ impl Config {
             failed_retry_seconds: number(value, "failed_retry_seconds", 86_400)?,
             check: place(part("check")?, "check")?,
             archive: place(part("archive")?, "archive")?,
-            tools: value
-                .get("tools")
-                .filter(|tools| !tools.is_null())
-                .map(|tools| place(tools, "tools"))
-                .transpose()?,
+            tools: match value.get("tools").filter(|tools| !tools.is_null()) {
+                None => BTreeMap::new(),
+                Some(tools) => tools
+                    .as_object()
+                    .filter(|places| {
+                        places
+                            .iter()
+                            .all(|(format, _)| format == "deb" || format == "rpm")
+                    })
+                    .ok_or("\"tools\" must give a place for \"deb\", for \"rpm\" or for both")?
+                    .iter()
+                    .map(|(format, value)| {
+                        Ok((format.clone(), place(value, &format!("tools: {format}"))?))
+                    })
+                    .collect::<Result<_, String>>()?,
+            },
             targets,
         })
     }
@@ -481,6 +493,12 @@ struct Wanted {
     /// For a binary, a tool that is fetched and not built: the package
     /// files to fetch, as JSON, or nothing.
     fetch: String,
+    /// For a tool: the format of its packages, "deb" or "rpm". It is
+    /// built for the targets with packages of that format.
+    format: &'static str,
+    /// For a tool whose packages follow the repository they are
+    /// published in: their versions do not have its suffix yet.
+    dist: bool,
 }
 
 impl Wanted {
@@ -537,11 +555,19 @@ fn built_here(
     wanted: &WantedPackages,
     unresolved: &[Unresolved],
     format: &str,
+    suffix: &str,
 ) -> (WantedPackages, BTreeMap<String, String>) {
     let mut wanted = waits_for(target, wanted);
-    // The tool packages are Debian packages.
-    if format != "deb" {
-        wanted.retain(|_, package| !package.is_tool());
+    // A tool is built where its packages can be installed.
+    wanted.retain(|_, package| !package.is_tool() || package.format == format);
+    // Its packages may carry the suffix of the target's repository, as
+    // "%{?dist}" in a spec asks; its build is told the suffix.
+    for package in wanted.values_mut().filter(|package| package.dist) {
+        for (_, version) in &mut package.tool {
+            version.push_str(suffix);
+        }
+        package.overrides.push(("dist", suffix.to_string()));
+        package.dist = false;
     }
     settings_for(&mut wanted, format);
     // What is not built here is set aside before anything is ordered.
@@ -948,7 +974,7 @@ impl Coordinator {
     /// The tools the archive holds, as the release check is told them.
     /// None if tool packages are not built.
     fn archived_tools(&self, config: &Config) -> Result<Vec<Value>, String> {
-        if config.tools.is_none() {
+        if config.tools.is_empty() {
             return Ok(Vec::new());
         }
         Ok(self
@@ -1010,15 +1036,15 @@ impl Coordinator {
             ),
         ];
         // The tools of the rosdistro, if tool packages are built.
-        let tools: &[Value] = match config.tools {
-            Some(_) => list(&results, "tools"),
-            None => &[],
+        let tools: &[Value] = match config.tools.is_empty() {
+            false => list(&results, "tools"),
+            true => &[],
         };
         detail.push(("tools", Value::Array(tools.to_vec())));
         // The binaries, which are fetched when they are first wanted.
-        let binaries: &[Value] = match config.tools {
-            Some(_) => list(&results, "binaries"),
-            None => &[],
+        let binaries: &[Value] = match config.tools.contains_key("deb") {
+            true => list(&results, "binaries"),
+            false => &[],
         };
         detail.push(("binaries", Value::Array(binaries.to_vec())));
         let succeeded = job.outcome.as_deref() == Some(Outcome::Success.as_str())
@@ -1076,7 +1102,7 @@ impl Coordinator {
             }
             let mut parameters = vec![("job", Value::from("tool_archive"))];
             let mut entry = vec![("tool", Value::from(word(tool, "name")))];
-            for name in ["name", "url", "version", "tag", "commit"]
+            for name in ["name", "url", "version", "tag", "commit", "spec"]
                 .into_iter()
                 .chain(TOOL_OVERRIDES)
             {
@@ -1136,7 +1162,7 @@ impl Coordinator {
             }
             if is_tool {
                 let mut body = vec![("job_id", Value::Int(job.id))];
-                for name in ["name", "url", "version", "tag", "commit"]
+                for name in ["name", "url", "version", "tag", "commit", "spec"]
                     .into_iter()
                     .chain(TOOL_OVERRIDES)
                 {
@@ -1239,6 +1265,8 @@ impl Coordinator {
                         tool: Vec::new(),
                         overrides: Vec::new(),
                         fetch: String::new(),
+                        format: "",
+                        dist: false,
                     },
                 );
             }
@@ -1294,7 +1322,7 @@ impl Coordinator {
         detail: &Value,
         wanted: &mut WantedPackages,
     ) -> Result<(), String> {
-        if config.tools.is_none() {
+        if config.tools.is_empty() {
             return Ok(());
         }
         let named: Vec<(&str, &str)> = list(detail, "tools")
@@ -1324,14 +1352,29 @@ impl Coordinator {
                 return Err(format!("{name} is the name of a tool and of a ROS package"));
             }
             let record = ci_json::parse(&archived.record).map_err(|e| e.to_string())?;
+            // A tool with a spec is built as an RPM. One whose format
+            // has no place to be built is left alone.
+            let format = match record.get("spec") {
+                Some(_) => "rpm",
+                None => "deb",
+            };
+            if !config.tools.contains_key(format) {
+                continue;
+            }
             let packages = tool_packages(&record)
                 .ok_or_else(|| format!("the record of the tool {name} {version} is not usable"))?;
             for package in &packages {
                 made_by.insert(word(package, "name").to_string(), name.to_string());
             }
-            tools.push((name.to_string(), archived.sha256.clone(), record, packages));
+            tools.push((
+                name.to_string(),
+                archived.sha256.clone(),
+                record,
+                packages,
+                format,
+            ));
         }
-        for (name, sha256, record, packages) in tools {
+        for (name, sha256, record, packages, format) in tools {
             let depends: BTreeSet<String> = packages
                 .iter()
                 .flat_map(|package| strings(package, "depends"))
@@ -1362,10 +1405,13 @@ impl Coordinator {
                         })
                         .collect(),
                     overrides: TOOL_OVERRIDES
-                        .iter()
-                        .filter_map(|name| Some((*name, record.get(name)?.as_str()?.to_string())))
+                        .into_iter()
+                        .chain(["spec"])
+                        .filter_map(|name| Some((name, record.get(name)?.as_str()?.to_string())))
                         .collect(),
                     fetch: String::new(),
+                    format,
+                    dist: packages.iter().any(|package| package.get("dist").is_some()),
                 },
             );
         }
@@ -1382,7 +1428,7 @@ impl Coordinator {
         detail: &Value,
         wanted: &mut WantedPackages,
     ) -> Result<(), String> {
-        if config.tools.is_none() {
+        if !config.tools.contains_key("deb") {
             return Ok(());
         }
         for binary in list(detail, "binaries") {
@@ -1419,6 +1465,8 @@ impl Coordinator {
                         .collect(),
                     overrides: Vec::new(),
                     fetch,
+                    format: "deb",
+                    dist: false,
                 },
             );
         }
@@ -1441,8 +1489,8 @@ impl Coordinator {
         done: &mut Done,
     ) -> Result<Progress, String> {
         let err = |e: ci_postgres::Error| e.to_string();
-        let (wanted, not_built) =
-            built_here(target, wanted, unresolved, &self.package_format(target)?);
+        let (format, suffix) = self.package_format(target)?;
+        let (wanted, not_built) = built_here(target, wanted, unresolved, &format, &suffix);
         let building = self
             .db
             .stage_builds(&target.repository, Stage::Building)
@@ -1876,8 +1924,8 @@ impl Coordinator {
         // The health gate counts the distribution's packages, built here
         // or not. The set holds only what is built here.
         let all = wanted.len();
-        let (wanted, not_built) =
-            built_here(target, wanted, unresolved, &self.package_format(target)?);
+        let (format, suffix) = self.package_format(target)?;
+        let (wanted, not_built) = built_here(target, wanted, unresolved, &format, &suffix);
         let wanted = &wanted;
         let mut promoted = false;
         let status = if stage.held {
@@ -2071,7 +2119,7 @@ impl Coordinator {
         let err = |e: ci_postgres::Error| e.to_string();
         let place = config
             .tools
-            .as_ref()
+            .get(tool.format)
             .ok_or("there is no place to build tool packages")?;
         let build = format!(
             "{name} {} {} {}",
@@ -2135,17 +2183,18 @@ impl Coordinator {
     }
 
     /// The format of the packages a target builds, as build settings
-    /// name it.
-    fn package_format(&self, target: &Target) -> Result<String, String> {
+    /// name it, and the suffix its repository gives their versions.
+    fn package_format(&self, target: &Target) -> Result<(String, String), String> {
         let repository = self
             .db
             .repository(&target.repository)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("repository {} is gone", target.repository))?;
-        Ok(match repository.format.as_str() {
+        let format = match repository.format.as_str() {
             "apt" => "deb".to_string(),
             other => other.to_string(),
-        })
+        };
+        Ok((format, repository.version_suffix))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2638,6 +2687,8 @@ mod tests {
             tool: Vec::new(),
             overrides: Vec::new(),
             fetch: String::new(),
+            format: "",
+            dist: false,
             repository: "repo".to_string(),
             version: version.to_string(),
             url: String::new(),
@@ -2759,8 +2810,9 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_is_built_for_debian_targets_only_and_its_versions_are_inputs() {
+    fn a_tool_is_built_for_the_targets_of_its_format_and_its_versions_are_inputs() {
         let mut tool = wanted("1.1.1", &[]);
+        tool.format = "deb";
         tool.tool = vec![
             ("python3-a-tool".to_string(), "1.1.1-100".to_string()),
             ("python3-a-tool-modules".to_string(), "1.1.1-1".to_string()),
@@ -2782,11 +2834,35 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let (deb, _) = built_here(&target(""), &all, &[], "deb");
+        let (deb, _) = built_here(&target(""), &all, &[], "deb", "");
         assert_eq!(deb.keys().collect::<Vec<_>>(), ["a_package", "a_tool"]);
-        let (rpm, not_built) = built_here(&target(""), &all, &[], "rpm");
+        let (rpm, not_built) = built_here(&target(""), &all, &[], "rpm", ".el10");
         assert_eq!(rpm.keys().collect::<Vec<_>>(), ["a_package"]);
         assert!(not_built.is_empty());
+
+        // A tool with a spec is built for the RPM targets only, and its
+        // package carries the suffix of the target's repository.
+        let mut macros = wanted("0.14.4", &[]);
+        macros.tool = vec![("a-rpm-macros".to_string(), "0.14.4-0.1".to_string())];
+        macros.overrides = vec![("spec", "Name: a-rpm-macros\n".to_string())];
+        macros.format = "rpm";
+        macros.dist = true;
+        let mut all = all;
+        all.insert("a-macros".to_string(), macros);
+        let (deb, _) = built_here(&target(""), &all, &[], "deb", "resolute");
+        assert_eq!(deb.keys().collect::<Vec<_>>(), ["a_package", "a_tool"]);
+        let (rpm, _) = built_here(&target(""), &all, &[], "rpm", ".el10");
+        assert_eq!(rpm.keys().collect::<Vec<_>>(), ["a-macros", "a_package"]);
+        let built = &rpm["a-macros"];
+        assert_eq!(built.tool[0].1, "0.14.4-0.1.el10");
+        assert_eq!(built.overrides[1], ("dist", ".el10".to_string()));
+        assert!(inputs_of(built, &published)
+            .unwrap()
+            .ends_with("+a-rpm-macros=0.14.4-0.1.el10"));
+        // One without "%{?dist}" keeps the version its spec gives.
+        all.get_mut("a-macros").unwrap().dist = false;
+        let (rpm, _) = built_here(&target(""), &all, &[], "rpm", ".el10");
+        assert_eq!(rpm["a-macros"].tool[0].1, "0.14.4-0.1");
         // The tools are no part of what a job is told the distribution holds.
         let distribution = Coordinator::distribution(&all);
         assert_eq!(distribution.as_array().unwrap().len(), 1);
@@ -3000,7 +3076,7 @@ mod tests {
         let found = [unresolved("connext", "rti-connext-dds", false)];
 
         // Where every member is built, it waits for every member.
-        let (here, not_built) = built_here(&target(""), &wanted, &found, "rpm");
+        let (here, not_built) = built_here(&target(""), &wanted, &found, "rpm", "");
         assert!(not_built.is_empty());
         assert_eq!(here["implementation"].depends, ["connext", "fast", "rmw"]);
         assert_eq!(
@@ -3011,7 +3087,7 @@ mod tests {
         // Where one is not built, it waits for the others and is built
         // all the same, and so is what depends on it.
         let lenient = target(r#", "unresolved_keys": "unsupported""#);
-        let (here, not_built) = built_here(&lenient, &wanted, &found, "deb");
+        let (here, not_built) = built_here(&lenient, &wanted, &found, "deb", "");
         assert_eq!(not_built.keys().collect::<Vec<_>>(), ["connext"]);
         assert_eq!(here["implementation"].depends, ["fast", "rmw"]);
         assert_eq!(here["implementation"].build, "");
