@@ -433,6 +433,11 @@ const MIGRATIONS: &[&str] = &[
         build text PRIMARY KEY,
         job_id bigint NOT NULL
     );",
+    // 18: an intake is of the rosdistro's releases or of its tools. The
+    // tools of a commit are taken in first, by themselves, because the
+    // release check runs with tools that are built from them.
+    "ALTER TABLE intakes ADD COLUMN kind text NOT NULL DEFAULT 'releases'
+        CHECK (kind IN ('releases', 'tools'));",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -880,6 +885,8 @@ pub struct TargetStage {
 pub struct Intake {
     pub id: i64,
     pub commit: String,
+    /// `releases` or `tools`: which part of the rosdistro it takes in.
+    pub kind: String,
     /// `checking`, `archiving`, `done` or `failed`.
     pub state: String,
     pub check_job: i64,
@@ -2318,7 +2325,7 @@ impl Db {
             c.query(
                 &format!(
                     "SELECT id, commit_id, state, check_job, detail,
-                            to_char(created_at AT TIME ZONE 'UTC', {TIMESTAMP})
+                            to_char(created_at AT TIME ZONE 'UTC', {TIMESTAMP}), kind
                      FROM intakes {condition} ORDER BY id DESC LIMIT 1"
                 ),
                 &[],
@@ -2332,6 +2339,7 @@ impl Db {
                     check_job: row.int(3)?,
                     detail: row.text(4)?.to_string(),
                     created_at: row.text(5)?.to_string(),
+                    kind: row.text(6)?.to_string(),
                 })
             })
             .transpose()
@@ -2343,16 +2351,34 @@ impl Db {
         self.intake_where("")
     }
 
-    /// The last rosdistro commit that was taken in whole.
-    pub fn last_done_intake(&self) -> Result<Option<Intake>, Error> {
-        self.intake_where("WHERE state = 'done'")
+    /// The last intake of the rosdistro's releases, or of its tools.
+    pub fn latest_intake_of(&self, tools: bool) -> Result<Option<Intake>, Error> {
+        self.intake_where(match tools {
+            true => "WHERE kind = 'tools'",
+            false => "WHERE kind = 'releases'",
+        })
     }
 
-    pub fn start_intake(&self, commit: &str, check_job: i64) -> Result<(), Error> {
+    /// The last rosdistro commit whose releases were taken in whole.
+    pub fn last_done_intake(&self) -> Result<Option<Intake>, Error> {
+        self.intake_where("WHERE state = 'done' AND kind = 'releases'")
+    }
+
+    /// The last rosdistro commit whose tools were taken in whole.
+    pub fn last_done_tools_intake(&self) -> Result<Option<Intake>, Error> {
+        self.intake_where("WHERE state = 'done' AND kind = 'tools'")
+    }
+
+    pub fn start_intake(&self, commit: &str, check_job: i64, tools: bool) -> Result<(), Error> {
+        let kind = match tools {
+            true => "tools",
+            false => "releases",
+        };
         self.with(|c| {
             c.execute(
-                "INSERT INTO intakes (commit_id, state, check_job) VALUES ($1, 'checking', $2)",
-                &[commit.into(), check_job.into()],
+                "INSERT INTO intakes (commit_id, state, check_job, kind)
+                 VALUES ($1, 'checking', $2, $3)",
+                &[commit.into(), check_job.into(), kind.into()],
             )
             .map(|_| ())
         })

@@ -60,6 +60,9 @@ struct Place {
     arch: String,
     /// The job's description, to which parameters are added.
     job: Value,
+    /// Where the job's container reaches a repository that holds the
+    /// tool packages the job runs with, if it installs any.
+    repository_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -260,6 +263,10 @@ struct Config {
     /// package. The tools of a format without a place are left alone,
     /// and without any place so are all the tools of a rosdistro.
     tools: BTreeMap<String, Place>,
+    /// Where the tools of a rosdistro are checked and archived: a place
+    /// that needs none of them, because this comes before any of them
+    /// is built. There is one if there is a place to build tools.
+    tools_check: Option<Place>,
     targets: Vec<Target>,
 }
 
@@ -315,11 +322,21 @@ fn place(value: &Value, what: &str) -> Result<Place, String> {
         .get("job")
         .filter(|job| job.as_object().is_some())
         .ok_or_else(|| format!("{what}: \"job\" must be a job description"))?;
+    let repository_url = match value.get("repository_url").filter(|url| !url.is_null()) {
+        None => None,
+        Some(url) => Some(
+            url.as_str()
+                .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+                .ok_or_else(|| format!("{what}: \"repository_url\" must be an http(s) URL"))?
+                .to_string(),
+        ),
+    };
     Ok(Place {
         pool: label("pool")?,
         os: label("os")?,
         arch: label("arch")?,
         job: job.clone(),
+        repository_url,
     })
 }
 
@@ -397,6 +414,27 @@ impl Config {
         if rosdistro == TOOLS_ARCHIVE {
             return Err(format!("a distribution cannot be named {TOOLS_ARCHIVE:?}"));
         }
+        // The tools: a place to check them, and one to build them for
+        // each format of package.
+        const TOOLS: &str = "\"tools\" must give a place to \"check\" the tools and a place to \
+                             build them for \"deb\", for \"rpm\" or for both";
+        let mut tools = BTreeMap::new();
+        let mut tools_check = None;
+        if let Some(places) = value.get("tools").filter(|tools| !tools.is_null()) {
+            for (name, value) in places.as_object().ok_or(TOOLS)? {
+                let place = place(value, &format!("tools: {name}"))?;
+                match name.as_str() {
+                    "check" => tools_check = Some(place),
+                    "deb" | "rpm" => {
+                        tools.insert(name.clone(), place);
+                    }
+                    _ => return Err(TOOLS.to_string()),
+                }
+            }
+            if tools.is_empty() || tools_check.is_none() {
+                return Err(TOOLS.to_string());
+            }
+        }
         Ok(Config {
             enabled: value
                 .get("enabled")
@@ -412,22 +450,8 @@ impl Config {
             failed_retry_seconds: number(value, "failed_retry_seconds", 86_400)?,
             check: place(part("check")?, "check")?,
             archive: place(part("archive")?, "archive")?,
-            tools: match value.get("tools").filter(|tools| !tools.is_null()) {
-                None => BTreeMap::new(),
-                Some(tools) => tools
-                    .as_object()
-                    .filter(|places| {
-                        places
-                            .iter()
-                            .all(|(format, _)| format == "deb" || format == "rpm")
-                    })
-                    .ok_or("\"tools\" must give a place for \"deb\", for \"rpm\" or for both")?
-                    .iter()
-                    .map(|(format, value)| {
-                        Ok((format.clone(), place(value, &format!("tools: {format}"))?))
-                    })
-                    .collect::<Result<_, String>>()?,
-            },
+            tools,
+            tools_check,
             targets,
         })
     }
@@ -457,6 +481,18 @@ fn job_with(job: &Value, parameters: Vec<(&str, Value)>, inputs: Option<Value>) 
         members.push(("inputs".to_string(), inputs));
     }
     Value::Object(members)
+}
+
+/// The state of an intake as it is shown. The intake of a commit's
+/// tools comes before that of its releases, and is told from it.
+fn shown_state(intake: &Intake) -> String {
+    match (intake.kind.as_str(), intake.state.as_str()) {
+        ("tools", "checking") => "checking the tools".to_string(),
+        ("tools", "archiving") => "archiving the tools".to_string(),
+        // The release check waits for the builds of the tools.
+        ("tools", "done") => "building the tools".to_string(),
+        (_, state) => state.to_string(),
+    }
 }
 
 /// A package the rosdistro says should exist.
@@ -890,32 +926,242 @@ impl Coordinator {
     // Intake
     // -----------------------------------------------------------------
 
+    /// One step of taking a rosdistro commit in.
+    ///
+    /// A commit's tools are taken in first, by themselves: checked and
+    /// archived where none of them is needed. Its releases are checked
+    /// after that, when the builds of the tools have come to rest,
+    /// because the release check runs with tools that are tool
+    /// packages. Without a place for tools there are only the releases.
     fn intake_step(&self, config: &Config) -> Result<(), String> {
-        let latest = self.db.latest_intake().map_err(|e| e.to_string())?;
-        match &latest {
-            Some(intake) if intake.state == "checking" => self.intake_checked(config, intake),
-            Some(intake) if intake.state == "archiving" => self.intake_archived(config, intake),
-            _ => {
-                let asked = self.db.take_intake_request().map_err(|e| e.to_string())?;
-                if !asked
-                    && !self
-                        .db
-                        .reconciler_poll_due(config.poll_seconds)
-                        .map_err(|e| e.to_string())?
-                {
-                    return Ok(());
-                }
-                let commit = gitrefs::branch_commit(
-                    &self.forges,
-                    &config.rosdistro_repository,
-                    &config.rosdistro_branch,
-                )?;
-                if !asked && latest.is_some_and(|intake| intake.commit == commit) {
-                    return Ok(());
-                }
-                self.intake_start(config, &commit)
+        let err = |e: ci_postgres::Error| e.to_string();
+        let with_tools = config.tools_check.is_some();
+        let tools = match with_tools {
+            true => self.db.latest_intake_of(true).map_err(err)?,
+            false => None,
+        };
+        match &tools {
+            Some(intake) if intake.state == "checking" => {
+                return self.tools_checked(config, intake)
+            }
+            Some(intake) if intake.state == "archiving" => {
+                return self.intake_archived(config, intake)
+            }
+            _ => {}
+        }
+        let releases = self.db.latest_intake_of(false).map_err(err)?;
+        match &releases {
+            Some(intake) if intake.state == "checking" => {
+                return self.intake_checked(config, intake)
+            }
+            Some(intake) if intake.state == "archiving" => {
+                return self.intake_archived(config, intake)
+            }
+            _ => {}
+        }
+        // A commit whose tools are in and whose releases are not looked
+        // at yet: its release check waits for the builds of the tools.
+        if let Some(intake) = tools.as_ref().filter(|intake| intake.state == "done") {
+            if releases.as_ref().is_none_or(|after| after.id < intake.id) {
+                return match self.tools_have_come_to_rest(config)? {
+                    true => self.intake_start(config, &intake.commit),
+                    false => Ok(()),
+                };
             }
         }
+        // The track a commit starts on, and so the one a new commit is
+        // told from.
+        let latest = match with_tools {
+            true => tools,
+            false => releases,
+        };
+        let asked = self.db.take_intake_request().map_err(err)?;
+        if !asked
+            && !self
+                .db
+                .reconciler_poll_due(config.poll_seconds)
+                .map_err(err)?
+        {
+            return Ok(());
+        }
+        let commit = gitrefs::branch_commit(
+            &self.forges,
+            &config.rosdistro_repository,
+            &config.rosdistro_branch,
+        )?;
+        if !asked && latest.is_some_and(|intake| intake.commit == commit) {
+            return Ok(());
+        }
+        match with_tools {
+            true => self.tools_start(config, &commit),
+            false => self.intake_start(config, &commit),
+        }
+    }
+
+    /// Whether every tool has been built for every target that takes
+    /// it, as far as it can be: none waits in the queue, is being built
+    /// or waits for another that is. One that failed has come to rest
+    /// too, and so has one behind it; what needs it will say so.
+    fn tools_have_come_to_rest(&self, config: &Config) -> Result<bool, String> {
+        let Some((_, wanted, unresolved)) = self.wanted_packages(config)? else {
+            return Ok(true);
+        };
+        for target in &config.targets {
+            let (format, suffix) = self.package_format(target)?;
+            let (here, _) = built_here(target, &wanted, &unresolved, &format, &suffix);
+            let rows: BTreeMap<String, PackageBuild> = self
+                .db
+                .package_builds(&target.name)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|row| (row.package.clone(), row))
+                .collect();
+            let mut given_up = BTreeSet::new();
+            for name in &build_order(&here).0 {
+                let tool = &here[name];
+                if !tool.is_tool() {
+                    continue;
+                }
+                match rows.get(name) {
+                    Some(row) if row.status == "up_to_date" && row.version == tool.version => {}
+                    Some(row) if row.status == "failed" || row.status == "unsupported" => {
+                        given_up.insert(name.clone());
+                    }
+                    _ if tool.depends.iter().any(|dep| given_up.contains(dep)) => {
+                        given_up.insert(name.clone());
+                    }
+                    _ => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The tools and binaries of a place's job: where it installs the
+    /// tool packages it runs with from, if the place names a repository.
+    fn job_repositories(&self, place: &Place) -> Result<Option<Value>, String> {
+        let Some(url) = &place.repository_url else {
+            return Ok(None);
+        };
+        let key = self
+            .signing_key
+            .as_ref()
+            .ok_or("the coordinator has no signing key")?
+            .public_key_armored();
+        Ok(Some(Value::Array(vec![Value::object([
+            ("url", Value::from(url.as_str())),
+            ("key", Value::from(key)),
+        ])])))
+    }
+
+    /// Starts taking a commit in: its tools are checked first.
+    fn tools_start(&self, config: &Config, commit: &str) -> Result<(), String> {
+        let place = config
+            .tools_check
+            .as_ref()
+            .ok_or("there is no place to check the tools")?;
+        let description = job_with(
+            &place.job,
+            vec![
+                ("job", Value::from("tools_check")),
+                ("rosdistro_url", Value::from(config.rosdistro_url(commit))),
+                ("archived_tools", Value::Array(self.archived_tools(config)?)),
+            ],
+            None,
+        );
+        let job_id = self.submit_internal(place, &description)?;
+        self.db
+            .start_intake(commit, job_id, true)
+            .map_err(|e| e.to_string())?;
+        eprintln!("reconciler: rosdistro commit {commit}: tools check is job {job_id}");
+        Ok(())
+    }
+
+    /// The tools check has been queued; see whether it is done, and
+    /// have each new tool archived.
+    fn tools_checked(&self, config: &Config, intake: &Intake) -> Result<(), String> {
+        let place = config
+            .tools_check
+            .as_ref()
+            .ok_or("there is no place to check the tools")?;
+        let Some(job) = self
+            .db
+            .job_status(intake.check_job)
+            .map_err(|e| e.to_string())?
+        else {
+            return self.finish_intake(
+                intake,
+                "failed",
+                Value::object([("message", Value::from("the tools check job is gone"))]),
+            );
+        };
+        if job.state != "finished" {
+            return Ok(());
+        }
+        let results = self.job_results(&job).unwrap_or(Value::Null);
+        let tools = list(&results, "tools");
+        // The binaries are Debian package files.
+        let binaries: &[Value] = match config.tools.contains_key("deb") {
+            true => list(&results, "binaries"),
+            false => &[],
+        };
+        let mut detail = vec![
+            ("tools", Value::Array(tools.to_vec())),
+            ("binaries", Value::Array(binaries.to_vec())),
+            (
+                "problems",
+                Value::Array(list(&results, "problems").to_vec()),
+            ),
+            (
+                "moved_tags",
+                Value::Array(list(&results, "moved_tool_tags").to_vec()),
+            ),
+        ];
+        let succeeded = job.outcome.as_deref() == Some(Outcome::Success.as_str())
+            && word(&results, "status") == "success";
+        if !succeeded {
+            let message = match word(&results, "message") {
+                "" => format!("the tools check, job {}, did not succeed", job.id),
+                message => format!("the tools check found {message}"),
+            };
+            detail.push(("message", Value::from(message)));
+            return self.finish_intake(intake, "failed", Value::object(detail));
+        }
+        let mut archive_jobs = Vec::new();
+        for tool in tools {
+            if word(tool, "state") != "new" {
+                continue;
+            }
+            let mut parameters = vec![
+                ("job", Value::from("tool_archive")),
+                (
+                    "rosdistro_url",
+                    Value::from(config.rosdistro_url(&intake.commit)),
+                ),
+            ];
+            let mut entry = vec![("tool", Value::from(word(tool, "name")))];
+            for name in ["name", "url", "version", "tag", "commit", "spec"]
+                .into_iter()
+                .chain(TOOL_OVERRIDES)
+            {
+                // A tool's entry need not say how it is versioned.
+                let Some(value) = tool.get(name).filter(|value| !value.is_null()) else {
+                    continue;
+                };
+                parameters.push((name, value.clone()));
+                entry.push((name, value.clone()));
+            }
+            let job_id = self.submit_internal(place, &job_with(&place.job, parameters, None))?;
+            entry.push(("job_id", Value::Int(job_id)));
+            archive_jobs.push(Value::object(entry));
+        }
+        let state = if archive_jobs.is_empty() {
+            "done"
+        } else {
+            "archiving"
+        };
+        detail.push(("archive_jobs", Value::Array(archive_jobs)));
+        self.finish_intake(intake, state, Value::object(detail))
     }
 
     fn intake_start(&self, config: &Config, commit: &str) -> Result<(), String> {
@@ -951,21 +1197,20 @@ impl Coordinator {
                 ])
             })
             .collect();
-        let description = job_with(
-            &config.check.job,
-            vec![
-                ("job", Value::from("release_check")),
-                ("rosdistro", Value::from(config.rosdistro.as_str())),
-                ("rosdistro_url", Value::from(config.rosdistro_url(commit))),
-                ("archived", Value::Array(archived)),
-                ("archived_tools", Value::Array(self.archived_tools(config)?)),
-                ("targets", Value::Array(targets)),
-            ],
-            None,
-        );
+        let mut parameters = vec![
+            ("job", Value::from("release_check")),
+            ("rosdistro", Value::from(config.rosdistro.as_str())),
+            ("rosdistro_url", Value::from(config.rosdistro_url(commit))),
+            ("archived", Value::Array(archived)),
+            ("targets", Value::Array(targets)),
+        ];
+        if let Some(repositories) = self.job_repositories(&config.check)? {
+            parameters.push(("repositories", repositories));
+        }
+        let description = job_with(&config.check.job, parameters, None);
         let job_id = self.submit_internal(&config.check, &description)?;
         self.db
-            .start_intake(commit, job_id)
+            .start_intake(commit, job_id, false)
             .map_err(|e| e.to_string())?;
         eprintln!("reconciler: rosdistro commit {commit}: release check is job {job_id}");
         Ok(())
@@ -1035,18 +1280,6 @@ impl Coordinator {
                 Value::Array(list(&results, "unsupported").to_vec()),
             ),
         ];
-        // The tools of the rosdistro, if tool packages are built.
-        let tools: &[Value] = match config.tools.is_empty() {
-            false => list(&results, "tools"),
-            true => &[],
-        };
-        detail.push(("tools", Value::Array(tools.to_vec())));
-        // The binaries, which are fetched when they are first wanted.
-        let binaries: &[Value] = match config.tools.contains_key("deb") {
-            true => list(&results, "binaries"),
-            false => &[],
-        };
-        detail.push(("binaries", Value::Array(binaries.to_vec())));
         let succeeded = job.outcome.as_deref() == Some(Outcome::Success.as_str())
             && word(&results, "status") == "success";
         if !succeeded {
@@ -1084,34 +1317,13 @@ impl Coordinator {
                     ),
                 ),
             ];
+            if let Some(repositories) = self.job_repositories(&config.archive)? {
+                parameters.push(("repositories", repositories));
+            }
             let mut entry = Vec::new();
             for name in named {
                 parameters.push((name, Value::from(word(release, name))));
                 entry.push((name, Value::from(word(release, name))));
-            }
-            let job_id = self.submit_internal(
-                &config.archive,
-                &job_with(&config.archive.job, parameters, None),
-            )?;
-            entry.push(("job_id", Value::Int(job_id)));
-            archive_jobs.push(Value::object(entry));
-        }
-        for tool in tools {
-            if word(tool, "state") != "new" {
-                continue;
-            }
-            let mut parameters = vec![("job", Value::from("tool_archive"))];
-            let mut entry = vec![("tool", Value::from(word(tool, "name")))];
-            for name in ["name", "url", "version", "tag", "commit", "spec"]
-                .into_iter()
-                .chain(TOOL_OVERRIDES)
-            {
-                // A tool's entry need not say how it is versioned.
-                let Some(value) = tool.get(name).filter(|value| !value.is_null()) else {
-                    continue;
-                };
-                parameters.push((name, value.clone()));
-                entry.push((name, value.clone()));
             }
             let job_id = self.submit_internal(
                 &config.archive,
@@ -1198,16 +1410,34 @@ impl Coordinator {
         }
     }
 
-    /// The packages of the last commit that was taken in whole, with the
-    /// commit. `None` until there is one.
+    /// The packages of the last commit whose releases were taken in
+    /// whole, with the commit, and the tools of the last commit whose
+    /// tools were. The tools of a commit are wanted before its releases
+    /// are: they are built first. `None` until there is either.
     fn wanted_packages(
         &self,
         config: &Config,
     ) -> Result<Option<(String, WantedPackages, Vec<Unresolved>)>, String> {
-        let Some(intake) = self.db.last_done_intake().map_err(|e| e.to_string())? else {
+        let err = |e: ci_postgres::Error| e.to_string();
+        let releases = self.db.last_done_intake().map_err(err)?;
+        let tools = match config.tools_check {
+            Some(_) => self.db.last_done_tools_intake().map_err(err)?,
+            None => None,
+        };
+        let parsed = |intake: &Option<Intake>| match intake {
+            Some(intake) => ci_json::parse(&intake.detail).map_err(|e| e.to_string()),
+            None => Ok(Value::Null),
+        };
+        let detail = parsed(&releases)?;
+        // An intake from before the tools were taken in by themselves
+        // holds them with its releases.
+        let tools_detail = match &tools {
+            Some(_) => parsed(&tools)?,
+            None => detail.clone(),
+        };
+        let Some(intake) = releases.or(tools) else {
             return Ok(None);
         };
-        let detail = ci_json::parse(&intake.detail).map_err(|e| e.to_string())?;
         let mut wanted = BTreeMap::new();
         let mut keys: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
         // The groups each package depends on, and the members of each group.
@@ -1295,8 +1525,8 @@ impl Coordinator {
                 .into_iter()
                 .collect();
         }
-        self.add_tools(config, &detail, &mut wanted)?;
-        self.add_binaries(config, &detail, &mut wanted)?;
+        self.add_tools(config, &tools_detail, &mut wanted)?;
+        self.add_binaries(config, &tools_detail, &mut wanted)?;
         let unresolved = list(&detail, "unsupported")
             .iter()
             .map(|entry| Unresolved {
@@ -2301,8 +2531,8 @@ impl Coordinator {
             Some(intake) => {
                 let detail = ci_json::parse(&intake.detail).unwrap_or(Value::Null);
                 Value::object([
+                    ("state", Value::from(shown_state(&intake))),
                     ("commit", Value::from(intake.commit)),
-                    ("state", Value::from(intake.state)),
                     ("check_job", Value::Int(intake.check_job)),
                     ("started_at", Value::from(intake.created_at)),
                     ("message", Value::from(word(&detail, "message"))),
@@ -2415,8 +2645,8 @@ impl Coordinator {
             Some(intake) => {
                 let detail = ci_json::parse(&intake.detail).unwrap_or(Value::Null);
                 Value::object([
+                    ("state", Value::from(shown_state(&intake))),
                     ("commit", Value::from(intake.commit)),
-                    ("state", Value::from(intake.state)),
                     ("check_job", Value::Int(intake.check_job)),
                     ("started_at", Value::from(intake.created_at)),
                     ("message", Value::from(word(&detail, "message"))),

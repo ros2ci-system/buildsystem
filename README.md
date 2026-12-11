@@ -488,12 +488,21 @@ ci-admin rebuild --package rcutils
   need Python packages that are not ROS packages and belong to no ROS
   distribution, such as catkin_pkg and the parts of colcon. A rosdistro
   lists them in `tools.yaml`, each with its source repository, version
-  and tag. With `tools` in the reconciler's settings, the release check
-  looks at them too, each new one is archived, and each is built and
-  published into every target's repository that holds packages of its
-  format. `tools` gives a place and a job, as `check` and `archive`
-  have, for each format that is built: `"deb"`, `"rpm"` or both. The
-  tools of a format without a place are left alone. A tool's
+  and tag. With `tools` in the reconciler's settings, a commit's tools
+  are taken in before its releases: a tools check looks at them, each
+  new one is archived, and each is built and published into every
+  target's repository that holds packages of its format. Only when
+  those builds have come to rest, each published or failed, are the
+  commit's releases checked. That order is there because the release
+  check, and every build, runs with tools that are tool packages: the
+  job installs the ones its `tool_packages` parameter names from a
+  repository when it starts, and no image holds them. The tools check
+  needs none, so an empty system can start. `tools` gives a place and
+  a job, as `check` and `archive` have, to `"check"` the tools, where
+  they are archived too, and one for each format that is built:
+  `"deb"`, `"rpm"` or both. The tools of a format without a place are
+  left alone. `check` and `archive` may each give a `repository_url`,
+  as a target does: where their jobs install their tools from. A tool's
   packages carry the versions the project itself gives them, with
   nothing of a target and no rebuild counter in them; the counter only
   tells one build of them from another. An entry may set what follows
@@ -517,8 +526,9 @@ ci-admin rebuild --package rcutils
   version and architecture in its file name, and hands them over
   unchanged; they are published as a tool's packages are. A file is for
   every architecture or for the one the tools job runs on.
-  A ROS package does not wait for a tool. Without `tools` in the
-  settings the file is not acted on. An architecture other than the one
+  A ROS package does not wait for a tool: a release that came in with
+  an earlier commit goes on being built while a later commit's tools
+  are. Without `tools` in the settings the file is not acted on. An architecture other than the one
   the tools are built on does not get them yet.
 - **Build settings.** A release entry in the rosdistro may say, under
   `build` and by package name, how the build of a package differs from

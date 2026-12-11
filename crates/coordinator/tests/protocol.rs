@@ -2929,13 +2929,25 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     assert_eq!(build("high", "success"), 8);
     wait_for(&["high up_to_date 8", "low up_to_date 10"]);
 
-    // Tool packages: a rosdistro's tools are checked with its releases,
-    // archived, built where the tools are built and published under the
-    // versions their packages carry.
-    let with_tools = often.replace(
-        r#""check":"#,
-        &format!(r#""tools": {{"deb": {}}}, "check":"#, place("tools")),
-    );
+    // Tool packages: a rosdistro's tools are checked before its
+    // releases, where none of them is needed, archived, built where the
+    // tools are built and published under the versions their packages
+    // carry. The release check comes after that, and is told where the
+    // tools it runs with are.
+    let with_tools = often
+        .replace(
+            r#""check":"#,
+            &format!(
+                r#""tools": {{"check": {}, "deb": {}}}, "check":"#,
+                place("tools-check"),
+                place("tools")
+            ),
+        )
+        .replace(
+            r#""check": {"#,
+            r#""check": {"repository_url": "http://repo.example.invalid/test-apt/building", "#,
+        );
+    assert!(with_tools.contains("repo.example.invalid"));
     let (status, reply) = c.admin(
         "PUT",
         "/admin/v1/reconciler",
@@ -2944,8 +2956,12 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     assert_eq!(status, 200, "{reply:?}");
     let (status, reply) = c.admin("POST", "/admin/v1/reconciler/intake", None);
     assert_eq!(status, 200, "{reply:?}");
-    let (job, parameters, _) = next_job();
-    assert_eq!(str_of(&parameters, "job"), "release_check");
+    let (job, parameters, description) = next_job();
+    assert_eq!(str_of(&parameters, "job"), "tools_check");
+    assert_eq!(
+        str_of(&description, "image"),
+        "registry.example/tools-check"
+    );
     assert!(parameters
         .get("archived_tools")
         .unwrap()
@@ -2986,10 +3002,7 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         hex_encode(&sha256(b"binary"))
     );
     let results = format!(
-        r#"{{"status": "success", "problems": [], "moved_tags": [], "releases": [
-              {{"repository": "repo", "url": "https://example.invalid/repo.git", "version": "1.0.0",
-                "tag": "1.0.0", "commit": "{source_commit}", "state": "archived", "skipped": [],
-                "packages": {packages}}}],
+        r#"{{"status": "success", "problems": [], "moved_tool_tags": [],
             "tools": [{{{tool}, "state": "new"}}, {{{second}, "state": "new"}},
                       {{{third}, "state": "new"}}],
             "binaries": [{{"name": "a-binary", "version": "3.0.0", "packages": [{fetched}]}}]}}"#
@@ -3129,6 +3142,33 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
             ("repo-metadata.json", metadata.as_bytes()),
         ],
     );
+    wait_for(&[
+        "a-binary up_to_date 1",
+        "a-tool up_to_date 1",
+        "b-tool up_to_date 1",
+        "high up_to_date 8",
+        "low up_to_date 10",
+    ]);
+    // Only now, with the tools built, are the commit's releases checked:
+    // by a job that is told where to install its tools from, and
+    // nothing of the tools.
+    let (job, parameters, description) = next_job();
+    assert_eq!(str_of(&parameters, "job"), "release_check");
+    assert_eq!(str_of(&description, "image"), "registry.example/check");
+    assert!(parameters.get("archived_tools").is_none());
+    let repositories = parameters.get("repositories").unwrap().as_array().unwrap();
+    assert_eq!(
+        str_of(&repositories[0], "url"),
+        "http://repo.example.invalid/test-apt/building"
+    );
+    assert!(str_of(&repositories[0], "key").starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----"));
+    let results = format!(
+        r#"{{"status": "success", "problems": [], "moved_tags": [], "releases": [
+              {{"repository": "repo", "url": "https://example.invalid/repo.git", "version": "1.0.0",
+                "tag": "1.0.0", "commit": "{source_commit}", "state": "archived", "skipped": [],
+                "packages": {packages}}}]}}"#
+    );
+    finish_with(job, "success", &[("results.json", results.as_bytes())]);
     wait_for(&[
         "a-binary up_to_date 1",
         "a-tool up_to_date 1",
