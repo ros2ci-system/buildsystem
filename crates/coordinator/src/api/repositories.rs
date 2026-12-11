@@ -94,7 +94,8 @@ fn built_against_text(value: &Value) -> Result<String, Reject> {
         let counted = build.rsplit_once('-').is_some_and(|(version, counter)| {
             !version.is_empty() && is_version_text(version) && counter.parse::<u32>().is_ok()
         });
-        if !is_package_name(name) || !counted {
+        // A tool may be among them, and a tool's name may have dashes.
+        if !is_tool_name(name) || !counted {
             return Err(reject(
                 400,
                 "\"built_against\" must give a version and rebuild counter for each package",
@@ -461,7 +462,7 @@ impl Coordinator {
         let body = read_json(request)?;
         let package = str_field(&body, "package")?;
         let version = str_field(&body, "version")?;
-        if !is_package_name(package) || version.is_empty() || !is_version_text(version) {
+        if !is_tool_name(package) || version.is_empty() || !is_version_text(version) {
             return Err(reject(400, "\"package\" or \"version\" is malformed"));
         }
         let revision = self.db.allocate_revision(name, package, version)?;
@@ -1090,6 +1091,12 @@ mod tests {
     fn names_and_versions() {
         assert!(is_package_name("ament_cmake_core"));
         assert!(is_tool_name("colcon-core") && is_tool_name("catkin_pkg"));
+        // A build may say it was built against a tool.
+        let against = ci_json::parse(r#"{"colcon-core": "0.21.3-2", "low": "1.0.0-1"}"#).unwrap();
+        assert_eq!(
+            built_against_text(&against).ok().as_deref(),
+            Some("colcon-core=0.21.3-2 low=1.0.0-1")
+        );
         assert!(!is_tool_name("-x") && !is_tool_name("a/b") && !is_tool_name("Colcon"));
         assert!(
             !is_package_name("ament-cmake") && !is_package_name("../x") && !is_package_name("")

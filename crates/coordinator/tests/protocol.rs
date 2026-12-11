@@ -2962,12 +2962,19 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
            "tag": "1.1.1", "commit": "{tool_commit}", "debian_version": "100",
            "upstream_version_suffix": null, "packages": {tool_packages}"#
     );
+    // A second tool, which needs a package of the first.
+    let second = format!(
+        r#""name": "b-tool", "url": "https://example.invalid/b_tool.git", "version": "2.0.0",
+           "tag": "2.0.0", "commit": "{tool_commit}", "debian_version": null,
+           "upstream_version_suffix": null, "packages": [{{"name": "python3-b-tool",
+           "version": "2.0.0-1", "section": "b-tool", "depends": ["python3-a-tool"]}}]"#
+    );
     let results = format!(
         r#"{{"status": "success", "problems": [], "moved_tags": [], "releases": [
               {{"repository": "repo", "url": "https://example.invalid/repo.git", "version": "1.0.0",
                 "tag": "1.0.0", "commit": "{source_commit}", "state": "archived", "skipped": [],
                 "packages": {packages}}}],
-            "tools": [{{{tool}, "state": "new"}}]}}"#
+            "tools": [{{{tool}, "state": "new"}}, {{{second}, "state": "new"}}]}}"#
     );
     finish_with(job, "success", &[("results.json", results.as_bytes())]);
 
@@ -2989,6 +2996,23 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         "success",
         &[
             ("source.tar.gz", tool_tarball),
+            ("record.json", record.as_bytes()),
+        ],
+    );
+
+    let (job, parameters, _) = next_job();
+    assert_eq!(str_of(&parameters, "job"), "tool_archive");
+    assert_eq!(str_of(&parameters, "name"), "b-tool");
+    let second_tarball = b"the second tool";
+    let record = format!(
+        r#"{{"kind": "tool", {second}, "sha256": "{}", "size": 15}}"#,
+        hex_encode(&sha256(second_tarball))
+    );
+    finish_with(
+        job,
+        "success",
+        &[
+            ("source.tar.gz", second_tarball),
             ("record.json", record.as_bytes()),
         ],
     );
@@ -3027,8 +3051,24 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
             ("repo-metadata.json", metadata.as_bytes()),
         ],
     );
+    // The second tool is built once the first is published, and is
+    // published as built against it.
+    let (job, parameters, _) = next_job();
+    assert_eq!(str_of(&parameters, "project"), "b-tool");
+    let metadata = r#"{"version": 1, "format": "deb", "packages": [
+        {"file": "packages/python3-b-tool_2.0.0-1_all.deb", "kind": "binary",
+         "fields": [["Package", "python3-b-tool"], ["Version", "2.0.0-1"], ["Architecture", "all"]]}]}"#;
+    finish_with(
+        job,
+        "success",
+        &[
+            ("packages/python3-b-tool_2.0.0-1_all.deb", b"second"),
+            ("repo-metadata.json", metadata.as_bytes()),
+        ],
+    );
     wait_for(&[
         "a-tool up_to_date 1",
+        "b-tool up_to_date 1",
         "high up_to_date 8",
         "low up_to_date 10",
     ]);
@@ -3041,6 +3081,7 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     let has_tool = |index: &str| {
         index.contains("Package: python3-a-tool\nVersion: 1.1.1-100\nArchitecture: all\n")
             && index.contains("Package: python3-a-tool-modules\nVersion: 1.1.1-1\n")
+            && index.contains("Package: python3-b-tool\nVersion: 2.0.0-1\n")
     };
     assert!(has_tool(&listed("building")), "{}", listed("building"));
     let deadline = Instant::now() + Duration::from_secs(60);
