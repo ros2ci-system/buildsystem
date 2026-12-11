@@ -126,6 +126,48 @@ pub(super) fn tool_packages(tool: &Value) -> Option<Vec<Value>> {
     (!packages.is_empty()).then_some(packages)
 }
 
+/// The package files of a binary, as the release check described them:
+/// each with the name, version and architecture its file name states,
+/// the address it is fetched from and the SHA-256 it must have. Written
+/// again with only what is understood. `None` if one is not described
+/// properly, or if there is none.
+pub(super) fn binary_packages(binary: &Value) -> Option<Vec<Value>> {
+    let mut packages = Vec::new();
+    for package in binary.get("packages")?.as_array()? {
+        let field = |name: &str| package.get(name).and_then(Value::as_str).unwrap_or("");
+        let (name, version, architecture) =
+            (field("name"), field("version"), field("architecture"));
+        let (url, sha256) = (field("url"), field("sha256"));
+        let version_ok = version.starts_with(|c: char| c.is_ascii_digit())
+            && version.len() <= 64
+            && version
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".+~-".contains(c));
+        if !is_debian_name(name)
+            || !version_ok
+            || architecture.is_empty()
+            || architecture.len() > 16
+            || !architecture
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            || !(url.starts_with("http://") || url.starts_with("https://"))
+            || !is_plain_text(url)
+            || url.contains(' ')
+            || !is_sha256(sha256)
+        {
+            return None;
+        }
+        packages.push(Value::object([
+            ("name", Value::from(name)),
+            ("version", Value::from(version)),
+            ("architecture", Value::from(architecture)),
+            ("url", Value::from(url)),
+            ("sha256", Value::from(sha256)),
+        ]));
+    }
+    (!packages.is_empty()).then_some(packages)
+}
+
 /// The package formats a build setting can be for, and the settings.
 pub(super) const BUILD_FORMATS: [&str; 2] = ["deb", "rpm"];
 const BUILD_SETTINGS: [&str; 3] = ["cmake_args", "compiler_flags", "undefine_macros"];

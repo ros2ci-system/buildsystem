@@ -2969,12 +2969,20 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
            "upstream_version_suffix": null, "packages": [{{"name": "python3-b-tool",
            "version": "2.0.0-1", "section": "b-tool", "depends": ["python3-a-tool"]}}]"#
     );
+    // And a binary: a package file that is fetched, not built.
+    let fetched = format!(
+        r#"{{"name": "a-binary-lib", "version": "3.0.0-1~b+c-1x", "architecture": "amd64",
+            "url": "http://files.example.invalid/pool/a-binary-lib_3.0.0-1~b+c-1x_amd64.deb",
+            "sha256": "{}"}}"#,
+        hex_encode(&sha256(b"binary"))
+    );
     let results = format!(
         r#"{{"status": "success", "problems": [], "moved_tags": [], "releases": [
               {{"repository": "repo", "url": "https://example.invalid/repo.git", "version": "1.0.0",
                 "tag": "1.0.0", "commit": "{source_commit}", "state": "archived", "skipped": [],
                 "packages": {packages}}}],
-            "tools": [{{{tool}, "state": "new"}}, {{{second}, "state": "new"}}]}}"#
+            "tools": [{{{tool}, "state": "new"}}, {{{second}, "state": "new"}}],
+            "binaries": [{{"name": "a-binary", "version": "3.0.0", "packages": [{fetched}]}}]}}"#
     );
     finish_with(job, "success", &[("results.json", results.as_bytes())]);
 
@@ -3014,6 +3022,33 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         &[
             ("source.tar.gz", second_tarball),
             ("record.json", record.as_bytes()),
+        ],
+    );
+
+    // The binary: the same job is told what to fetch, and gets no
+    // source. What it hands over is published as a build's packages are.
+    let (job, parameters, description) = next_job();
+    assert_eq!(str_of(&parameters, "project"), "a-binary");
+    let fetch = parameters.get("fetch").unwrap().as_array().unwrap();
+    assert_eq!(fetch.len(), 1);
+    assert!(str_of(&fetch[0], "url").ends_with("_amd64.deb"));
+    assert_eq!(str_of(&fetch[0], "sha256"), hex_encode(&sha256(b"binary")));
+    assert!(description
+        .get("inputs")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let metadata = r#"{"version": 1, "format": "deb", "packages": [
+        {"file": "packages/a-binary-lib_3.0.0-1~b+c-1x_amd64.deb", "kind": "binary",
+         "fields": [["Package", "a-binary-lib"], ["Version", "3.0.0-1~b+c-1x"],
+                    ["Architecture", "amd64"]]}]}"#;
+    finish_with(
+        job,
+        "success",
+        &[
+            ("packages/a-binary-lib_3.0.0-1~b+c-1x_amd64.deb", b"binary"),
+            ("repo-metadata.json", metadata.as_bytes()),
         ],
     );
 
@@ -3067,6 +3102,7 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         ],
     );
     wait_for(&[
+        "a-binary up_to_date 1",
         "a-tool up_to_date 1",
         "b-tool up_to_date 1",
         "high up_to_date 8",
@@ -3082,6 +3118,8 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         index.contains("Package: python3-a-tool\nVersion: 1.1.1-100\nArchitecture: all\n")
             && index.contains("Package: python3-a-tool-modules\nVersion: 1.1.1-1\n")
             && index.contains("Package: python3-b-tool\nVersion: 2.0.0-1\n")
+            && index
+                .contains("Package: a-binary-lib\nVersion: 3.0.0-1~b+c-1x\nArchitecture: amd64\n")
     };
     assert!(has_tool(&listed("building")), "{}", listed("building"));
     let deadline = Instant::now() + Duration::from_secs(60);

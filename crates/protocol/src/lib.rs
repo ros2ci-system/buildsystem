@@ -122,6 +122,11 @@ impl Action {
 /// Whether a relative artifact path is safe to store and serve: plain
 /// names separated by `/`, with nothing that means something special on
 /// Linux or Windows.
+///
+/// A tilde is common in the version of a Debian package, and so in the
+/// name of its file. It is allowed inside a name that is too long to be
+/// one of the short names Windows gives files, such as `PROGRA~1`, and
+/// not at the start, where a shell reads it as a home directory.
 pub fn is_safe_artifact_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 1024
@@ -131,9 +136,10 @@ pub fn is_safe_artifact_path(path: &str) -> bool {
                 && segment != "."
                 && segment != ".."
                 && !segment.ends_with(['.', ' '])
+                && (!segment.contains('~') || (segment.len() > 12 && !segment.starts_with('~')))
                 && segment
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "._-+@=, ".contains(c))
+                    .all(|c| c.is_ascii_alphanumeric() || "._-+@=, ~".contains(c))
         })
 }
 
@@ -161,7 +167,12 @@ mod tests {
 
     #[test]
     fn artifact_paths() {
-        for good in ["results.json", "sub/dir/file.txt", "a b/c=d,e@f+g.tar.gz"] {
+        for good in [
+            "results.json",
+            "sub/dir/file.txt",
+            "a b/c=d,e@f+g.tar.gz",
+            "packages/lib_7.7.0.0-1~20260326T203053+fefe96c-1bookworm~20260326_amd64.deb",
+        ] {
             assert!(is_safe_artifact_path(good), "{good}");
         }
         for bad in [
@@ -181,6 +192,10 @@ mod tests {
             "é",
             "a?b",
             "a%2fb",
+            "~/x",
+            "~user-with-a-long-name",
+            "PROGRA~1",
+            "a/LONGNA~1.TXT",
         ] {
             assert!(!is_safe_artifact_path(bad), "{bad:?}");
         }

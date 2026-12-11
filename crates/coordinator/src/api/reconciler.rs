@@ -45,7 +45,7 @@ use ci_http::server::{Request, Response};
 use ci_json::Value;
 use ci_protocol::Outcome;
 
-use super::archive::{tool_packages, TOOLS_ARCHIVE, TOOL_OVERRIDES};
+use super::archive::{binary_packages, tool_packages, TOOLS_ARCHIVE, TOOL_OVERRIDES};
 use super::repositories::{build_list, difference, Place as StagePlace};
 use super::{did, json_ok, read_json, reject, str_field, Coordinator, Reject};
 use crate::db::{ArchivedRelease, Db, Intake, JobStatus, PackageBuild, TargetStage, Use};
@@ -478,6 +478,9 @@ struct Wanted {
     /// For a tool: what its entry says in place of its `stdeb.cfg`,
     /// which its build is told.
     overrides: Vec<(&'static str, String)>,
+    /// For a binary, a tool that is fetched and not built: the package
+    /// files to fetch, as JSON, or nothing.
+    fetch: String,
 }
 
 impl Wanted {
@@ -1012,6 +1015,12 @@ impl Coordinator {
             None => &[],
         };
         detail.push(("tools", Value::Array(tools.to_vec())));
+        // The binaries, which are fetched when they are first wanted.
+        let binaries: &[Value] = match config.tools {
+            Some(_) => list(&results, "binaries"),
+            None => &[],
+        };
+        detail.push(("binaries", Value::Array(binaries.to_vec())));
         let succeeded = job.outcome.as_deref() == Some(Outcome::Success.as_str())
             && word(&results, "status") == "success";
         if !succeeded {
@@ -1229,6 +1238,7 @@ impl Coordinator {
                         build: package.get("build").map(Value::to_json).unwrap_or_default(),
                         tool: Vec::new(),
                         overrides: Vec::new(),
+                        fetch: String::new(),
                     },
                 );
             }
@@ -1258,6 +1268,7 @@ impl Coordinator {
                 .collect();
         }
         self.add_tools(config, &detail, &mut wanted)?;
+        self.add_binaries(config, &detail, &mut wanted)?;
         let unresolved = list(&detail, "unsupported")
             .iter()
             .map(|entry| Unresolved {
@@ -1354,6 +1365,60 @@ impl Coordinator {
                         .iter()
                         .filter_map(|name| Some((*name, record.get(name)?.as_str()?.to_string())))
                         .collect(),
+                    fetch: String::new(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Adds the binaries of an intake to the packages that are wanted:
+    /// sets of package files that are fetched and published unchanged.
+    /// Each is under its own name, as a tool is, and what it is "built"
+    /// from is the list of its files and their hashes.
+    fn add_binaries(
+        &self,
+        config: &Config,
+        detail: &Value,
+        wanted: &mut WantedPackages,
+    ) -> Result<(), String> {
+        if config.tools.is_none() {
+            return Ok(());
+        }
+        for binary in list(detail, "binaries") {
+            let (name, version) = (word(binary, "name"), word(binary, "version"));
+            if wanted.contains_key(name) {
+                return Err(format!(
+                    "{name} is the name of a binary and of another package"
+                ));
+            }
+            let packages = binary_packages(binary)
+                .ok_or_else(|| format!("the binary {name} {version} is not described properly"))?;
+            let fetch = Value::Array(packages.clone()).to_json();
+            wanted.insert(
+                name.to_string(),
+                Wanted {
+                    repository: name.to_string(),
+                    version: version.to_string(),
+                    url: String::new(),
+                    tag: String::new(),
+                    sha256: ci_crypto::hex_encode(&ci_crypto::sha256(fetch.as_bytes())),
+                    depends: Vec::new(),
+                    test_depends: Vec::new(),
+                    groups: Vec::new(),
+                    group_members: Vec::new(),
+                    build: String::new(),
+                    tool: packages
+                        .iter()
+                        .map(|package| {
+                            (
+                                word(package, "name").to_string(),
+                                word(package, "version").to_string(),
+                            )
+                        })
+                        .collect(),
+                    overrides: Vec::new(),
+                    fetch,
                 },
             );
         }
@@ -2049,10 +2114,20 @@ impl Coordinator {
                 ),
             ),
         ]);
-        let inputs = Value::Array(vec![Value::object([
-            ("name", Value::from("source.tar.gz")),
-            ("url", Value::from(format!("archive:{}", tool.sha256))),
-        ])]);
+        // A binary is fetched by the job; a tool is built from its
+        // archived source.
+        let inputs = if tool.fetch.is_empty() {
+            Value::Array(vec![Value::object([
+                ("name", Value::from("source.tar.gz")),
+                ("url", Value::from(format!("archive:{}", tool.sha256))),
+            ])])
+        } else {
+            parameters.push((
+                "fetch",
+                ci_json::parse(&tool.fetch).map_err(|e| e.to_string())?,
+            ));
+            Value::Array(Vec::new())
+        };
         let job_id =
             self.submit_internal(place, &job_with(&place.job, parameters, Some(inputs)))?;
         self.db.set_tool_job(&build, job_id).map_err(err)?;
@@ -2562,6 +2637,7 @@ mod tests {
         Wanted {
             tool: Vec::new(),
             overrides: Vec::new(),
+            fetch: String::new(),
             repository: "repo".to_string(),
             version: version.to_string(),
             url: String::new(),

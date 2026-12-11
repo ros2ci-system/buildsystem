@@ -501,6 +501,14 @@ ci-admin rebuild --package rcutils
   and version of its own, and ours has to rank above it. A tool is built once: the
   targets share the job. It waits for the tools that make what its
   packages need, and is shown among the packages under its own name.
+  The same file may list binaries under `binaries`: packages that
+  cannot be built because their source is not public, such as RTI's
+  Connext. A binary is a set of Debian package files, each with the
+  address it is fetched from and the SHA-256 it must have. The tools job
+  fetches them once, checks each against its hash and against the name,
+  version and architecture in its file name, and hands them over
+  unchanged; they are published as a tool's packages are. A file is for
+  every architecture or for the one the tools job runs on.
   A ROS package does not wait for a tool. Without `tools` in the
   settings the file is not acted on. An architecture other than the one
   the tools are built on does not get them yet.
