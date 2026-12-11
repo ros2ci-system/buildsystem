@@ -494,7 +494,11 @@ ci-admin rebuild --package rcutils
   into every target's repository that holds Debian packages. A tool's
   packages carry the versions the project itself gives them, with
   nothing of a target and no rebuild counter in them; the counter only
-  tells one build of them from another. A tool is built once: the
+  tells one build of them from another. An entry may set what follows
+  the dash, `debian_version`, or what follows the project's version
+  before it, `upstream_version_suffix`, in place of what the project's
+  `stdeb.cfg` says: a distribution may have a package of the same name
+  and version of its own, and ours has to rank above it. A tool is built once: the
   targets share the job. It waits for the tools that make what its
   packages need, and is shown among the packages under its own name.
   A ROS package does not wait for a tool. Without `tools` in the

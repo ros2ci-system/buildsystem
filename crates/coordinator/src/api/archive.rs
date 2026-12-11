@@ -67,6 +67,11 @@ fn is_plain_text(text: &str) -> bool {
 /// can have this name.
 pub(super) const TOOLS_ARCHIVE: &str = "tools";
 
+/// What a tool's entry may say in place of its `stdeb.cfg`: the part of
+/// its packages' versions after the dash, and what follows the
+/// project's own version before it.
+pub(super) const TOOL_OVERRIDES: [&str; 2] = ["debian_version", "upstream_version_suffix"];
+
 /// The part of a Debian version after the dash, or a part put before or
 /// after a project's own version.
 fn is_version_part(text: &str) -> bool {
@@ -531,13 +536,16 @@ impl Coordinator {
         let url = str_field(body, "url")?;
         let tag = str_field(body, "tag")?;
         let commit = str_field(body, "commit")?;
-        let debian_version = body.get("debian_version").and_then(Value::as_str);
+        let said = |name: &str| body.get(name).and_then(Value::as_str);
+        let overrides = TOOL_OVERRIDES.map(|name| (name, said(name)));
         if !is_ros_name(name)
             || !is_version(version)
             || !is_plain_text(url)
             || !is_plain_text(tag)
             || !is_commit(commit)
-            || debian_version.is_some_and(|text| !is_version_part(text))
+            || overrides
+                .iter()
+                .any(|(_, value)| value.is_some_and(|text| !is_version_part(text)))
         {
             return Err(reject(400, "the tool is not described properly"));
         }
@@ -586,10 +594,13 @@ impl Coordinator {
                 ));
             }
         }
-        if described.get("debian_version").and_then(Value::as_str) != debian_version {
+        if overrides
+            .iter()
+            .any(|(name, value)| described.get(name).and_then(Value::as_str) != *value)
+        {
             return Err(Reject(
                 400,
-                format!("job {job_id} archived the tool with another Debian version"),
+                format!("job {job_id} archived the tool with other versions for its packages"),
             ));
         }
         if !stated("sha256").eq_ignore_ascii_case(&tarball.sha256) {
@@ -609,8 +620,12 @@ impl Coordinator {
             ("tag", Value::from(tag)),
             ("commit", Value::from(commit)),
             (
-                "debian_version",
-                debian_version.map_or(Value::Null, Value::from),
+                overrides[0].0,
+                overrides[0].1.map_or(Value::Null, Value::from),
+            ),
+            (
+                overrides[1].0,
+                overrides[1].1.map_or(Value::Null, Value::from),
             ),
             ("sha256", Value::from(tarball.sha256.as_str())),
             ("size", Value::Int(tarball.size)),
@@ -621,8 +636,8 @@ impl Coordinator {
         let _guard = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = self.db.archived_release(TOOLS_ARCHIVE, name, version)? {
             // The same commit gives the same tarball. What may differ is
-            // the Debian version its packages are to carry; the record
-            // is brought up to date. Anything else is refused.
+            // the versions its packages are to carry; the record is
+            // brought up to date. Anything else is refused.
             if existing.commit != commit || existing.sha256 != tarball.sha256 {
                 return Err(Reject(
                     409,

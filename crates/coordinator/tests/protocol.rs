@@ -2959,8 +2959,8 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
                "depends": []}]"#;
     let tool = format!(
         r#""name": "a_tool", "url": "https://example.invalid/a_tool.git", "version": "1.1.1",
-           "tag": "1.1.1", "commit": "{tool_commit}", "debian_version": null,
-           "packages": {tool_packages}"#
+           "tag": "1.1.1", "commit": "{tool_commit}", "debian_version": "100",
+           "upstream_version_suffix": null, "packages": {tool_packages}"#
     );
     let results = format!(
         r#"{{"status": "success", "problems": [], "moved_tags": [], "releases": [
@@ -2975,7 +2975,10 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     assert_eq!(str_of(&parameters, "job"), "tool_archive");
     assert_eq!(str_of(&parameters, "name"), "a_tool");
     assert_eq!(str_of(&parameters, "commit"), tool_commit);
-    assert!(parameters.get("debian_version").is_none());
+    // What the entry says about versions is passed on; what it leaves
+    // unsaid is not.
+    assert_eq!(str_of(&parameters, "debian_version"), "100");
+    assert!(parameters.get("upstream_version_suffix").is_none());
     let tool_tarball = b"the tool";
     let record = format!(
         r#"{{"kind": "tool", {tool}, "sha256": "{}", "size": 8}}"#,
@@ -2995,6 +2998,8 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     let (job, parameters, description) = next_job();
     assert_eq!(str_of(&parameters, "project"), "a_tool");
     assert_eq!(str_of(&parameters, "version"), "1.1.1");
+    assert_eq!(str_of(&parameters, "debian_version"), "100");
+    assert!(parameters.get("upstream_version_suffix").is_none());
     assert_eq!(str_of(&description, "image"), "registry.example/tools");
     let expected = parameters.get("packages").unwrap().as_array().unwrap();
     assert_eq!(expected.len(), 2);

@@ -45,7 +45,7 @@ use ci_http::server::{Request, Response};
 use ci_json::Value;
 use ci_protocol::Outcome;
 
-use super::archive::{tool_packages, TOOLS_ARCHIVE};
+use super::archive::{tool_packages, TOOLS_ARCHIVE, TOOL_OVERRIDES};
 use super::repositories::{build_list, difference, Place as StagePlace};
 use super::{did, json_ok, read_json, reject, str_field, Coordinator, Reject};
 use crate::db::{ArchivedRelease, Db, Intake, JobStatus, PackageBuild, TargetStage, Use};
@@ -475,6 +475,9 @@ struct Wanted {
     /// leaves, each with the whole version it carries. Empty for a ROS
     /// package.
     tool: Vec<(String, String)>,
+    /// For a tool: what its entry says in place of its `stdeb.cfg`,
+    /// which its build is told.
+    overrides: Vec<(&'static str, String)>,
 }
 
 impl Wanted {
@@ -1064,8 +1067,11 @@ impl Coordinator {
             }
             let mut parameters = vec![("job", Value::from("tool_archive"))];
             let mut entry = vec![("tool", Value::from(word(tool, "name")))];
-            for name in ["name", "url", "version", "tag", "commit", "debian_version"] {
-                // A tool need not have a Debian version of its own.
+            for name in ["name", "url", "version", "tag", "commit"]
+                .into_iter()
+                .chain(TOOL_OVERRIDES)
+            {
+                // A tool's entry need not say how it is versioned.
                 let Some(value) = tool.get(name).filter(|value| !value.is_null()) else {
                     continue;
                 };
@@ -1121,7 +1127,10 @@ impl Coordinator {
             }
             if is_tool {
                 let mut body = vec![("job_id", Value::Int(job.id))];
-                for name in ["name", "url", "version", "tag", "commit", "debian_version"] {
+                for name in ["name", "url", "version", "tag", "commit"]
+                    .into_iter()
+                    .chain(TOOL_OVERRIDES)
+                {
                     if let Some(value) = entry.get(name) {
                         body.push((name, value.clone()));
                     }
@@ -1219,6 +1228,7 @@ impl Coordinator {
                         group_members: Vec::new(),
                         build: package.get("build").map(Value::to_json).unwrap_or_default(),
                         tool: Vec::new(),
+                        overrides: Vec::new(),
                     },
                 );
             }
@@ -1339,6 +1349,10 @@ impl Coordinator {
                                 word(package, "version").to_string(),
                             )
                         })
+                        .collect(),
+                    overrides: TOOL_OVERRIDES
+                        .iter()
+                        .filter_map(|name| Some((*name, record.get(name)?.as_str()?.to_string())))
                         .collect(),
                 },
             );
@@ -1697,7 +1711,7 @@ impl Coordinator {
                 .allocate_revision(&target.repository, name, &package.version)
                 .map_err(err)?;
             let job_id = if package.is_tool() {
-                self.tool_job(config, target, name, package)?
+                self.tool_job(config, name, package)?
             } else {
                 let description = self.build_description(
                     config,
@@ -1988,13 +2002,7 @@ impl Coordinator {
     /// packages serve every target, so a target takes the job another
     /// target queued for the same source and versions, unless that job
     /// failed; then, or if there is none yet, one is queued.
-    fn tool_job(
-        &self,
-        config: &Config,
-        target: &Target,
-        name: &str,
-        tool: &Wanted,
-    ) -> Result<i64, String> {
+    fn tool_job(&self, config: &Config, name: &str, tool: &Wanted) -> Result<i64, String> {
         let err = |e: ci_postgres::Error| e.to_string();
         let place = config
             .tools
@@ -2018,18 +2026,12 @@ impl Coordinator {
                 return Ok(job_id);
             }
         }
-        let key = self
-            .signing_key
-            .as_ref()
-            .ok_or("the coordinator has no signing key")?
-            .public_key_armored();
-        let suite = self
-            .db
-            .repository(&target.repository)
-            .map_err(err)?
-            .ok_or_else(|| format!("repository {} is gone", target.repository))?
-            .suite;
-        let parameters = vec![
+        let mut parameters: Vec<(&str, Value)> = tool
+            .overrides
+            .iter()
+            .map(|(name, value)| (*name, Value::from(value.as_str())))
+            .collect();
+        parameters.extend([
             ("project", Value::from(name)),
             ("version", Value::from(tool.version.as_str())),
             (
@@ -2046,18 +2048,7 @@ impl Coordinator {
                         .collect(),
                 ),
             ),
-            // Where the tools this one needs are, to see that what was
-            // built installs: the repository of the target that asked
-            // first.
-            (
-                "repositories",
-                Value::Array(vec![Value::object([
-                    ("url", Value::from(target.repository_url.as_str())),
-                    ("suite", Value::from(suite)),
-                    ("key", Value::from(key)),
-                ])]),
-            ),
-        ];
+        ]);
         let inputs = Value::Array(vec![Value::object([
             ("name", Value::from("source.tar.gz")),
             ("url", Value::from(format!("archive:{}", tool.sha256))),
@@ -2570,6 +2561,7 @@ mod tests {
     fn wanted(version: &str, depends: &[&str]) -> Wanted {
         Wanted {
             tool: Vec::new(),
+            overrides: Vec::new(),
             repository: "repo".to_string(),
             version: version.to_string(),
             url: String::new(),
