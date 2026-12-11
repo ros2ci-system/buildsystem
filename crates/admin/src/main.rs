@@ -1351,14 +1351,27 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                     .to_vec()
             };
             for status in &list(&status, "distributions") {
-                println!(
-                    "{}: building from rosdistro commit {}",
-                    word(status, "rosdistro"),
-                    match word(status, "built_from_commit").as_str() {
-                        "" => "(none taken in yet)".to_string(),
-                        commit => commit.to_string(),
-                    }
-                );
+                let name = word(status, "rosdistro");
+                let commit = word(status, "built_from_commit");
+                if status.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    println!(
+                        "{name}: switched off, so nothing is taken in or built{}",
+                        if commit.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; last built from rosdistro commit {commit}")
+                        }
+                    );
+                } else {
+                    println!(
+                        "{name}: building from rosdistro commit {}",
+                        if commit.is_empty() {
+                            "(none taken in yet)"
+                        } else {
+                            &commit
+                        }
+                    );
+                }
                 if let Some(intake) = status.get("intake").filter(|intake| !intake.is_null()) {
                     let message = word(intake, "message");
                     println!(
