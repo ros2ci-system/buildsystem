@@ -427,6 +427,12 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (rosdistro, package)
     );
     CREATE TABLE docs_store (url text NOT NULL);",
+    // 17: the job that built each tool package. A tool package is built
+    // once and published for every target, so the targets share its job.
+    "CREATE TABLE tool_jobs (
+        build text PRIMARY KEY,
+        job_id bigint NOT NULL
+    );",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -1188,6 +1194,31 @@ impl Db {
                 })
             })
             .transpose()
+        })
+    }
+
+    /// The job that builds a tool package, by what it is built from.
+    pub fn tool_job(&self, build: &str) -> Result<Option<i64>, Error> {
+        self.with(|c| {
+            Ok(c.query(
+                "SELECT job_id FROM tool_jobs WHERE build = $1",
+                &[build.into()],
+            )?
+            .first()
+            .and_then(|row| row.int(0).ok()))
+        })
+    }
+
+    /// Records the job that builds a tool package, in place of any
+    /// earlier one.
+    pub fn set_tool_job(&self, build: &str, job_id: i64) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO tool_jobs (build, job_id) VALUES ($1, $2)
+                 ON CONFLICT (build) DO UPDATE SET job_id = excluded.job_id",
+                &[build.into(), job_id.into()],
+            )
+            .map(|_| ())
         })
     }
 

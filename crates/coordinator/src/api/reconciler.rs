@@ -45,6 +45,7 @@ use ci_http::server::{Request, Response};
 use ci_json::Value;
 use ci_protocol::Outcome;
 
+use super::archive::{tool_packages, TOOLS_ARCHIVE};
 use super::repositories::{build_list, difference, Place as StagePlace};
 use super::{did, json_ok, read_json, reject, str_field, Coordinator, Reject};
 use crate::db::{ArchivedRelease, Db, Intake, JobStatus, PackageBuild, TargetStage, Use};
@@ -254,6 +255,10 @@ struct Config {
     failed_retry_seconds: i64,
     check: Place,
     archive: Place,
+    /// Where the tool packages are built: the Python packages the
+    /// builds need that are not ROS packages. Without it the tools of a
+    /// rosdistro are left alone.
+    tools: Option<Place>,
     targets: Vec<Target>,
 }
 
@@ -387,12 +392,16 @@ impl Config {
         if !targets.iter().all(|target| seen.insert(&target.name)) {
             return Err("two targets have the same name".to_string());
         }
+        let rosdistro = text(value, "rosdistro")?;
+        if rosdistro == TOOLS_ARCHIVE {
+            return Err(format!("a distribution cannot be named {TOOLS_ARCHIVE:?}"));
+        }
         Ok(Config {
             enabled: value
                 .get("enabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
-            rosdistro: text(value, "rosdistro")?,
+            rosdistro,
             rosdistro_repository: text(value, "rosdistro_repository")?,
             rosdistro_branch: text(value, "rosdistro_branch")?,
             rosdistro_files: text(value, "rosdistro_files")?,
@@ -402,6 +411,11 @@ impl Config {
             failed_retry_seconds: number(value, "failed_retry_seconds", 86_400)?,
             check: place(part("check")?, "check")?,
             archive: place(part("archive")?, "archive")?,
+            tools: value
+                .get("tools")
+                .filter(|tools| !tools.is_null())
+                .map(|tools| place(tools, "tools"))
+                .transpose()?,
             targets,
         })
     }
@@ -457,6 +471,16 @@ struct Wanted {
     /// by package format, or nothing. For one target it holds only the
     /// settings for the format of that target's packages.
     build: String,
+    /// For a tool, which is not a ROS package: the packages its build
+    /// leaves, each with the whole version it carries. Empty for a ROS
+    /// package.
+    tool: Vec<(String, String)>,
+}
+
+impl Wanted {
+    fn is_tool(&self) -> bool {
+        !self.tool.is_empty()
+    }
 }
 
 /// Keeps of each package's build settings only those for one package
@@ -509,6 +533,10 @@ fn built_here(
     format: &str,
 ) -> (WantedPackages, BTreeMap<String, String>) {
     let mut wanted = waits_for(target, wanted);
+    // The tool packages are Debian packages.
+    if format != "deb" {
+        wanted.retain(|_, package| !package.is_tool());
+    }
     settings_for(&mut wanted, format);
     // What is not built here is set aside before anything is ordered.
     let not_built = not_built(target, &wanted, unresolved);
@@ -583,6 +611,10 @@ fn inputs_of(wanted: &Wanted, published: &BTreeMap<String, (String, i64)>) -> Op
     if !wanted.build.is_empty() {
         inputs.push('+');
         inputs.push_str(&wanted.build);
+    }
+    // A tool's packages carry versions that its entry can change.
+    for (name, version) in &wanted.tool {
+        inputs.push_str(&format!("+{name}={version}"));
     }
     for dep in &wanted.depends {
         let (version, revision) = published.get(dep)?;
@@ -894,6 +926,7 @@ impl Coordinator {
                 ("rosdistro", Value::from(config.rosdistro.as_str())),
                 ("rosdistro_url", Value::from(config.rosdistro_url(commit))),
                 ("archived", Value::Array(archived)),
+                ("archived_tools", Value::Array(self.archived_tools(config)?)),
                 ("targets", Value::Array(targets)),
             ],
             None,
@@ -904,6 +937,21 @@ impl Coordinator {
             .map_err(|e| e.to_string())?;
         eprintln!("reconciler: rosdistro commit {commit}: release check is job {job_id}");
         Ok(())
+    }
+
+    /// The tools the archive holds, as the release check is told them.
+    /// None if tool packages are not built.
+    fn archived_tools(&self, config: &Config) -> Result<Vec<Value>, String> {
+        if config.tools.is_none() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .db
+            .archived_releases(TOOLS_ARCHIVE)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .filter_map(|tool| ci_json::parse(&tool.record).ok())
+            .collect())
     }
 
     fn finish_intake(&self, intake: &Intake, state: &str, detail: Value) -> Result<(), String> {
@@ -955,6 +1003,12 @@ impl Coordinator {
                 Value::Array(list(&results, "unsupported").to_vec()),
             ),
         ];
+        // The tools of the rosdistro, if tool packages are built.
+        let tools: &[Value] = match config.tools {
+            Some(_) => list(&results, "tools"),
+            None => &[],
+        };
+        detail.push(("tools", Value::Array(tools.to_vec())));
         let succeeded = job.outcome.as_deref() == Some(Outcome::Success.as_str())
             && word(&results, "status") == "success";
         if !succeeded {
@@ -1004,6 +1058,27 @@ impl Coordinator {
             entry.push(("job_id", Value::Int(job_id)));
             archive_jobs.push(Value::object(entry));
         }
+        for tool in tools {
+            if word(tool, "state") != "new" {
+                continue;
+            }
+            let mut parameters = vec![("job", Value::from("tool_archive"))];
+            let mut entry = vec![("tool", Value::from(word(tool, "name")))];
+            for name in ["name", "url", "version", "tag", "commit", "debian_version"] {
+                // A tool need not have a Debian version of its own.
+                let Some(value) = tool.get(name).filter(|value| !value.is_null()) else {
+                    continue;
+                };
+                parameters.push((name, value.clone()));
+                entry.push((name, value.clone()));
+            }
+            let job_id = self.submit_internal(
+                &config.archive,
+                &job_with(&config.archive.job, parameters, None),
+            )?;
+            entry.push(("job_id", Value::Int(job_id)));
+            archive_jobs.push(Value::object(entry));
+        }
         let state = if archive_jobs.is_empty() {
             "done"
         } else {
@@ -1028,12 +1103,34 @@ impl Coordinator {
         }
         let mut failure = None;
         for (entry, job) in jobs {
-            let release = format!("{} {}", word(entry, "repository"), word(entry, "version"));
+            let is_tool = entry.get("tool").is_some();
+            let release = match is_tool {
+                true => format!(
+                    "the tool {} {}",
+                    word(entry, "name"),
+                    word(entry, "version")
+                ),
+                false => format!("{} {}", word(entry, "repository"), word(entry, "version")),
+            };
             if job.outcome.as_deref() != Some(Outcome::Success.as_str()) {
                 failure = Some(format!(
                     "{release}: the source archive job, {}, did not succeed",
                     job.id
                 ));
+                continue;
+            }
+            if is_tool {
+                let mut body = vec![("job_id", Value::Int(job.id))];
+                for name in ["name", "url", "version", "tag", "commit", "debian_version"] {
+                    if let Some(value) = entry.get(name) {
+                        body.push((name, value.clone()));
+                    }
+                }
+                if let Err(Reject(_, message)) =
+                    self.archive_tool("reconciler", &Value::object(body))
+                {
+                    failure = Some(format!("{release}: {message}"));
+                }
                 continue;
             }
             let mut body = vec![
@@ -1121,6 +1218,7 @@ impl Coordinator {
                         groups: strings(package, "groups"),
                         group_members: Vec::new(),
                         build: package.get("build").map(Value::to_json).unwrap_or_default(),
+                        tool: Vec::new(),
                     },
                 );
             }
@@ -1149,6 +1247,7 @@ impl Coordinator {
                 .into_iter()
                 .collect();
         }
+        self.add_tools(config, &detail, &mut wanted)?;
         let unresolved = list(&detail, "unsupported")
             .iter()
             .map(|entry| Unresolved {
@@ -1163,6 +1262,88 @@ impl Coordinator {
             })
             .collect();
         Ok(Some((intake.commit, wanted, unresolved)))
+    }
+
+    /// Adds the tools of an intake to the packages that are wanted,
+    /// each under its own name, with the packages its build leaves. A
+    /// tool waits for the tools that make what its packages need.
+    fn add_tools(
+        &self,
+        config: &Config,
+        detail: &Value,
+        wanted: &mut WantedPackages,
+    ) -> Result<(), String> {
+        if config.tools.is_none() {
+            return Ok(());
+        }
+        let named: Vec<(&str, &str)> = list(detail, "tools")
+            .iter()
+            .map(|tool| (word(tool, "name"), word(tool, "version")))
+            .collect();
+        if named.is_empty() {
+            return Ok(());
+        }
+        let archive = self
+            .db
+            .archived_releases_of(TOOLS_ARCHIVE, &named)
+            .map_err(|e| e.to_string())?;
+        let mut tools = Vec::new();
+        // Which tool makes each package.
+        let mut made_by: BTreeMap<String, String> = BTreeMap::new();
+        for (name, version) in named {
+            let Some(archived) = archive
+                .iter()
+                .find(|tool| tool.repository == name && tool.version == version)
+            else {
+                return Err(format!(
+                    "the tool {name} {version} is not in the source archive"
+                ));
+            };
+            if wanted.contains_key(name) {
+                return Err(format!("{name} is the name of a tool and of a ROS package"));
+            }
+            let record = ci_json::parse(&archived.record).map_err(|e| e.to_string())?;
+            let packages = tool_packages(&record)
+                .ok_or_else(|| format!("the record of the tool {name} {version} is not usable"))?;
+            for package in &packages {
+                made_by.insert(word(package, "name").to_string(), name.to_string());
+            }
+            tools.push((name.to_string(), archived.sha256.clone(), record, packages));
+        }
+        for (name, sha256, record, packages) in tools {
+            let depends: BTreeSet<String> = packages
+                .iter()
+                .flat_map(|package| strings(package, "depends"))
+                .filter_map(|needed| made_by.get(&needed))
+                .filter(|tool| **tool != name)
+                .cloned()
+                .collect();
+            wanted.insert(
+                name.clone(),
+                Wanted {
+                    repository: name,
+                    version: word(&record, "version").to_string(),
+                    url: word(&record, "url").to_string(),
+                    tag: word(&record, "tag").to_string(),
+                    sha256,
+                    depends: depends.into_iter().collect(),
+                    test_depends: Vec::new(),
+                    groups: Vec::new(),
+                    group_members: Vec::new(),
+                    build: String::new(),
+                    tool: packages
+                        .iter()
+                        .map(|package| {
+                            (
+                                word(package, "name").to_string(),
+                                word(package, "version").to_string(),
+                            )
+                        })
+                        .collect(),
+                },
+            );
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------
@@ -1266,20 +1447,24 @@ impl Coordinator {
                 };
                 match job {
                     Some(job) if job.outcome.as_deref() == Some(Outcome::Success.as_str()) => {
-                        let body = Value::object([
+                        // A tool's packages have names and versions of
+                        // their own; a ROS package's follow the target.
+                        let tool = &wanted[name].tool;
+                        let names = match tool.is_empty() {
+                            true => Value::strings(
+                                target
+                                    .names
+                                    .iter()
+                                    .map(|n| n.replace("{name}", &name.replace('_', "-"))),
+                            ),
+                            false => Value::strings(tool.iter().map(|(name, _)| name.as_str())),
+                        };
+                        let mut body = vec![
                             ("job_id", Value::Int(job.id)),
                             ("package", Value::from(name.as_str())),
                             ("version", Value::from(row.version.as_str())),
                             ("revision", Value::Int(row.revision)),
-                            (
-                                "names",
-                                Value::strings(
-                                    target
-                                        .names
-                                        .iter()
-                                        .map(|n| n.replace("{name}", &name.replace('_', "-"))),
-                                ),
-                            ),
+                            ("names", names),
                             // The builds of its dependencies that the
                             // index listed when this build was queued.
                             (
@@ -1291,7 +1476,20 @@ impl Coordinator {
                                         .map(|(name, build)| (name, Value::from(build))),
                                 ),
                             ),
-                        ]);
+                        ];
+                        if !tool.is_empty() {
+                            body.push((
+                                "versions",
+                                Value::Object(
+                                    tool.iter()
+                                        .map(|(name, version)| {
+                                            (name.clone(), Value::from(version.as_str()))
+                                        })
+                                        .collect(),
+                                ),
+                            ));
+                        }
+                        let body = Value::object(body);
                         let result =
                             self.publish_without_index("reconciler", &target.repository, &body);
                         match result {
@@ -1299,7 +1497,7 @@ impl Coordinator {
                                 // The documentation the build left, if
                                 // this target builds it. Without it the
                                 // package is published all the same.
-                                if target.docs {
+                                if target.docs && tool.is_empty() {
                                     match self.take_docs(
                                         &config.rosdistro,
                                         name,
@@ -1421,9 +1619,10 @@ impl Coordinator {
                     .depends
                     .iter()
                     .any(|dep| !up_to_date.contains(dep));
+                // A tool's job is shared by the targets, and is left.
                 let queued = rows
                     .get(name)
-                    .filter(|row| behind && row.status == "queued");
+                    .filter(|row| behind && row.status == "queued" && !wanted[name].is_tool());
                 if let Some((before, job_id)) = queued.and_then(|row| Some((row, row.job_id?))) {
                     if self.db.cancel_queued_job(job_id).map_err(err)? {
                         let mut row = before.clone();
@@ -1497,16 +1696,20 @@ impl Coordinator {
                 .db
                 .allocate_revision(&target.repository, name, &package.version)
                 .map_err(err)?;
-            let description = self.build_description(
-                config,
-                target,
-                commit,
-                wanted,
-                distribution,
-                name,
-                revision,
-            )?;
-            let job_id = self.submit_internal(&target.place, &description)?;
+            let job_id = if package.is_tool() {
+                self.tool_job(config, target, name, package)?
+            } else {
+                let description = self.build_description(
+                    config,
+                    target,
+                    commit,
+                    wanted,
+                    distribution,
+                    name,
+                    revision,
+                )?;
+                self.submit_internal(&target.place, &description)?
+            };
             row.state = "building".to_string();
             row.status = "queued".to_string();
             row.inputs = inputs;
@@ -1747,7 +1950,8 @@ impl Coordinator {
     fn distribution(wanted: &WantedPackages) -> Value {
         let mut releases: BTreeMap<&str, (&Wanted, Vec<&str>)> = BTreeMap::new();
         let mut groups: BTreeMap<&str, Vec<(String, Value)>> = BTreeMap::new();
-        for (name, package) in wanted {
+        // The tools are no part of a ROS distribution.
+        for (name, package) in wanted.iter().filter(|(_, package)| !package.is_tool()) {
             releases
                 .entry(&package.repository)
                 .or_insert((package, Vec::new()))
@@ -1778,6 +1982,90 @@ impl Coordinator {
                 })
                 .collect(),
         )
+    }
+
+    /// The job that builds a tool. A tool is built once and its
+    /// packages serve every target, so a target takes the job another
+    /// target queued for the same source and versions, unless that job
+    /// failed; then, or if there is none yet, one is queued.
+    fn tool_job(
+        &self,
+        config: &Config,
+        target: &Target,
+        name: &str,
+        tool: &Wanted,
+    ) -> Result<i64, String> {
+        let err = |e: ci_postgres::Error| e.to_string();
+        let place = config
+            .tools
+            .as_ref()
+            .ok_or("there is no place to build tool packages")?;
+        let build = format!(
+            "{name} {} {} {}",
+            tool.version,
+            tool.sha256,
+            tool.tool
+                .iter()
+                .map(|(name, version)| format!("{name}={version}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        if let Some(job_id) = self.db.tool_job(&build).map_err(err)? {
+            let usable = self.db.job_status(job_id).map_err(err)?.is_some_and(|job| {
+                job.state != "finished" || job.outcome.as_deref() == Some(Outcome::Success.as_str())
+            });
+            if usable {
+                return Ok(job_id);
+            }
+        }
+        let key = self
+            .signing_key
+            .as_ref()
+            .ok_or("the coordinator has no signing key")?
+            .public_key_armored();
+        let suite = self
+            .db
+            .repository(&target.repository)
+            .map_err(err)?
+            .ok_or_else(|| format!("repository {} is gone", target.repository))?
+            .suite;
+        let parameters = vec![
+            ("project", Value::from(name)),
+            ("version", Value::from(tool.version.as_str())),
+            (
+                "packages",
+                Value::Array(
+                    tool.tool
+                        .iter()
+                        .map(|(name, version)| {
+                            Value::object([
+                                ("name", Value::from(name.as_str())),
+                                ("version", Value::from(version.as_str())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            // Where the tools this one needs are, to see that what was
+            // built installs: the repository of the target that asked
+            // first.
+            (
+                "repositories",
+                Value::Array(vec![Value::object([
+                    ("url", Value::from(target.repository_url.as_str())),
+                    ("suite", Value::from(suite)),
+                    ("key", Value::from(key)),
+                ])]),
+            ),
+        ];
+        let inputs = Value::Array(vec![Value::object([
+            ("name", Value::from("source.tar.gz")),
+            ("url", Value::from(format!("archive:{}", tool.sha256))),
+        ])]);
+        let job_id =
+            self.submit_internal(place, &job_with(&place.job, parameters, Some(inputs)))?;
+        self.db.set_tool_job(&build, job_id).map_err(err)?;
+        Ok(job_id)
     }
 
     /// The format of the packages a target builds, as build settings
@@ -2281,6 +2569,7 @@ mod tests {
 
     fn wanted(version: &str, depends: &[&str]) -> Wanted {
         Wanted {
+            tool: Vec::new(),
             repository: "repo".to_string(),
             version: version.to_string(),
             url: String::new(),
@@ -2399,6 +2688,40 @@ mod tests {
         let mut other = set.clone();
         settings_for(&mut other, "conda");
         assert_eq!(other["a"].build, "");
+    }
+
+    #[test]
+    fn a_tool_is_built_for_debian_targets_only_and_its_versions_are_inputs() {
+        let mut tool = wanted("1.1.1", &[]);
+        tool.tool = vec![
+            ("python3-a-tool".to_string(), "1.1.1-100".to_string()),
+            ("python3-a-tool-modules".to_string(), "1.1.1-1".to_string()),
+        ];
+        let published = BTreeMap::new();
+        let inputs = inputs_of(&tool, &published).unwrap();
+        // One word after the version, so that what a build was built
+        // against is still read from the words after it.
+        assert_eq!(inputs.split(' ').count(), 2);
+        assert_eq!(built_against(&inputs), "");
+        // Another Debian version is another build.
+        let mut again = tool.clone();
+        again.tool[0].1 = "1.1.1-101".to_string();
+        assert_ne!(inputs_of(&again, &published).unwrap(), inputs);
+
+        let all: WantedPackages = [
+            ("a_tool".to_string(), tool),
+            ("a_package".to_string(), wanted("1.0.0", &[])),
+        ]
+        .into_iter()
+        .collect();
+        let (deb, _) = built_here(&target(""), &all, &[], "deb");
+        assert_eq!(deb.keys().collect::<Vec<_>>(), ["a_package", "a_tool"]);
+        let (rpm, not_built) = built_here(&target(""), &all, &[], "rpm");
+        assert_eq!(rpm.keys().collect::<Vec<_>>(), ["a_package"]);
+        assert!(not_built.is_empty());
+        // The tools are no part of what a job is told the distribution holds.
+        let distribution = Coordinator::distribution(&all);
+        assert_eq!(distribution.as_array().unwrap().len(), 1);
     }
 
     #[test]

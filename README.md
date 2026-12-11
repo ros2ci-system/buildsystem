@@ -484,6 +484,22 @@ ci-admin rebuild --package rcutils
   health gate still counts every package of the distribution, so such a
   target needs a gate it can pass. A key in `skip_keys` counts as
   resolved.
+- **Tool packages.** The builds, and some of the packages they make,
+  need Python packages that are not ROS packages and belong to no ROS
+  distribution, such as catkin_pkg and the parts of colcon. A rosdistro
+  lists them in `tools.yaml`, each with its source repository, version
+  and tag. With `tools` in the reconciler's settings, a place and a job
+  as `check` and `archive` have, the release check looks at them too,
+  each new one is archived, and each is built by that job and published
+  into every target's repository that holds Debian packages. A tool's
+  packages carry the versions the project itself gives them, with
+  nothing of a target and no rebuild counter in them; the counter only
+  tells one build of them from another. A tool is built once: the
+  targets share the job. It waits for the tools that make what its
+  packages need, and is shown among the packages under its own name.
+  A ROS package does not wait for a tool. Without `tools` in the
+  settings the file is not acted on. An architecture other than the one
+  the tools are built on does not get them yet.
 - **Build settings.** A release entry in the rosdistro may say, under
   `build` and by package name, how the build of a package differs from
   the build every package gets: `cmake_args`, arguments given to CMake

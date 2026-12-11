@@ -2928,6 +2928,126 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     assert_eq!(build("low", "success"), 10);
     assert_eq!(build("high", "success"), 8);
     wait_for(&["high up_to_date 8", "low up_to_date 10"]);
+
+    // Tool packages: a rosdistro's tools are checked with its releases,
+    // archived, built where the tools are built and published under the
+    // versions their packages carry.
+    let with_tools = often.replace(
+        r#""check":"#,
+        &format!(r#""tools": {}, "check":"#, place("tools")),
+    );
+    let (status, reply) = c.admin(
+        "PUT",
+        "/admin/v1/reconciler",
+        Some(ci_json::parse(&with_tools).unwrap()),
+    );
+    assert_eq!(status, 200, "{reply:?}");
+    let (status, reply) = c.admin("POST", "/admin/v1/reconciler/intake", None);
+    assert_eq!(status, 200, "{reply:?}");
+    let (job, parameters, _) = next_job();
+    assert_eq!(str_of(&parameters, "job"), "release_check");
+    assert!(parameters
+        .get("archived_tools")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let tool_commit = "7".repeat(40);
+    let tool_packages = r#"[{"name": "python3-a-tool", "version": "1.1.1-100", "section": "a_tool",
+               "depends": ["python3-a-tool-modules", "python3-yaml"]},
+              {"name": "python3-a-tool-modules", "version": "1.1.1-1", "section": "a_tool_modules",
+               "depends": []}]"#;
+    let tool = format!(
+        r#""name": "a_tool", "url": "https://example.invalid/a_tool.git", "version": "1.1.1",
+           "tag": "1.1.1", "commit": "{tool_commit}", "debian_version": null,
+           "packages": {tool_packages}"#
+    );
+    let results = format!(
+        r#"{{"status": "success", "problems": [], "moved_tags": [], "releases": [
+              {{"repository": "repo", "url": "https://example.invalid/repo.git", "version": "1.0.0",
+                "tag": "1.0.0", "commit": "{source_commit}", "state": "archived", "skipped": [],
+                "packages": {packages}}}],
+            "tools": [{{{tool}, "state": "new"}}]}}"#
+    );
+    finish_with(job, "success", &[("results.json", results.as_bytes())]);
+
+    let (job, parameters, _) = next_job();
+    assert_eq!(str_of(&parameters, "job"), "tool_archive");
+    assert_eq!(str_of(&parameters, "name"), "a_tool");
+    assert_eq!(str_of(&parameters, "commit"), tool_commit);
+    assert!(parameters.get("debian_version").is_none());
+    let tool_tarball = b"the tool";
+    let record = format!(
+        r#"{{"kind": "tool", {tool}, "sha256": "{}", "size": 8}}"#,
+        hex_encode(&sha256(tool_tarball))
+    );
+    finish_with(
+        job,
+        "success",
+        &[
+            ("source.tar.gz", tool_tarball),
+            ("record.json", record.as_bytes()),
+        ],
+    );
+
+    // The build of the tool: where tools are built, from its tarball,
+    // told which packages it must leave.
+    let (job, parameters, description) = next_job();
+    assert_eq!(str_of(&parameters, "project"), "a_tool");
+    assert_eq!(str_of(&parameters, "version"), "1.1.1");
+    assert_eq!(str_of(&description, "image"), "registry.example/tools");
+    let expected = parameters.get("packages").unwrap().as_array().unwrap();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(str_of(&expected[0], "version"), "1.1.1-100");
+    let input = &description.get("inputs").unwrap().as_array().unwrap()[0];
+    assert_eq!(
+        str_of(input, "url"),
+        format!("archive:{}", hex_encode(&sha256(tool_tarball)))
+    );
+    let metadata = r#"{"version": 1, "format": "deb", "packages": [
+        {"file": "packages/python3-a-tool_1.1.1-100_all.deb", "kind": "binary",
+         "fields": [["Package", "python3-a-tool"], ["Version", "1.1.1-100"], ["Architecture", "all"]]},
+        {"file": "packages/python3-a-tool-modules_1.1.1-1_all.deb", "kind": "binary",
+         "fields": [["Package", "python3-a-tool-modules"], ["Version", "1.1.1-1"],
+                    ["Architecture", "all"]]}]}"#;
+    finish_with(
+        job,
+        "success",
+        &[
+            ("packages/python3-a-tool_1.1.1-100_all.deb", b"tool"),
+            (
+                "packages/python3-a-tool-modules_1.1.1-1_all.deb",
+                b"modules",
+            ),
+            ("repo-metadata.json", metadata.as_bytes()),
+        ],
+    );
+    wait_for(&[
+        "a_tool up_to_date 1",
+        "high up_to_date 8",
+        "low up_to_date 10",
+    ]);
+    // Its packages are listed under their own versions, beside the ROS
+    // packages, and reach testing with them.
+    let listed = |stage: &str| {
+        let path = format!("/test-apt/{stage}/dists/resolute/main/binary-amd64/Packages");
+        String::from_utf8(c.call(&repo_url, "GET", &path, None, None).1).unwrap()
+    };
+    let has_tool = |index: &str| {
+        index.contains("Package: python3-a-tool\nVersion: 1.1.1-100\nArchitecture: all\n")
+            && index.contains("Package: python3-a-tool-modules\nVersion: 1.1.1-1\n")
+    };
+    assert!(has_tool(&listed("building")), "{}", listed("building"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !has_tool(&listed("testing")) {
+        assert!(Instant::now() < deadline, "testing: {}", listed("testing"));
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(listed("testing").contains("Package: ros-rolling-high\n"));
+    // Nothing more is queued: the tool is built once.
+    thread::sleep(Duration::from_secs(3));
+    let (_, reply) = c.worker("/worker/v1/claim", &session, Value::object::<&str>([]));
+    assert!(reply.get("job").unwrap().is_null());
     let _ = fs::remove_file(&key_path);
 }
 

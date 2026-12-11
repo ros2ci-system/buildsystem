@@ -62,6 +62,65 @@ fn is_plain_text(text: &str) -> bool {
     !text.is_empty() && text.len() <= 512 && !text.chars().any(char::is_control)
 }
 
+/// Where the tarballs of the tool packages are kept in the archive, in
+/// place of a ROS distribution: they belong to none. No distribution
+/// can have this name.
+pub(super) const TOOLS_ARCHIVE: &str = "tools";
+
+/// The part of a Debian version after the dash, or a part put before or
+/// after a project's own version.
+fn is_version_part(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 32
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".+~".contains(c))
+}
+
+/// Whether this is the name of a Debian package.
+fn is_debian_name(text: &str) -> bool {
+    (2..=128).contains(&text.len())
+        && text.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "+.-".contains(c))
+}
+
+/// The packages a tool's source makes, as the release check or the tool
+/// archive job described them: each with its name, its whole version,
+/// the section of `stdeb.cfg` it is from and the packages it needs.
+/// Written again with only what is understood. `None` if one is not
+/// described properly, or if there is none.
+pub(super) fn tool_packages(tool: &Value) -> Option<Vec<Value>> {
+    let mut packages = Vec::new();
+    for package in tool.get("packages")?.as_array()? {
+        let field = |name: &str| package.get(name).and_then(Value::as_str).unwrap_or("");
+        let (name, version, section) = (field("name"), field("version"), field("section"));
+        let (upstream, debian) = version.rsplit_once('-')?;
+        let depends: Vec<&str> = package
+            .get("depends")
+            .and_then(Value::as_array)
+            .unwrap_or_default()
+            .iter()
+            .map(|name| name.as_str().filter(|name| is_debian_name(name)))
+            .collect::<Option<_>>()?;
+        if !is_debian_name(name)
+            || !is_version(upstream)
+            || !is_version_part(debian)
+            || !is_plain_text(section)
+        {
+            return None;
+        }
+        packages.push(Value::object([
+            ("name", Value::from(name)),
+            ("version", Value::from(version)),
+            ("section", Value::from(section)),
+            ("depends", Value::strings(depends)),
+        ]));
+    }
+    (!packages.is_empty()).then_some(packages)
+}
+
 /// The package formats a build setting can be for, and the settings.
 pub(super) const BUILD_FORMATS: [&str; 2] = ["deb", "rpm"];
 const BUILD_SETTINGS: [&str; 3] = ["cmake_args", "compiler_flags", "undefine_macros"];
@@ -452,6 +511,154 @@ impl Coordinator {
             admin,
             format_args!(
                 "archived {repository} {version} of {rosdistro} from commit {commit} as {}",
+                tarball.sha256
+            ),
+        );
+        Ok(Response::json(201, release.record))
+    }
+
+    /// Takes the tarball a tool archive job made into the archive. The
+    /// reconciler calls this.
+    ///
+    /// A tool belongs to no ROS distribution; its tarball is kept under
+    /// [`TOOLS_ARCHIVE`] where a release's is kept under its
+    /// distribution. The caller states which tool it is and which
+    /// commit it must be, and the job's own description has to agree.
+    pub(super) fn archive_tool(&self, admin: &str, body: &Value) -> Result<Response, Reject> {
+        let job_id = int_field(body, "job_id")?;
+        let name = str_field(body, "name")?;
+        let version = str_field(body, "version")?;
+        let url = str_field(body, "url")?;
+        let tag = str_field(body, "tag")?;
+        let commit = str_field(body, "commit")?;
+        let debian_version = body.get("debian_version").and_then(Value::as_str);
+        if !is_ros_name(name)
+            || !is_version(version)
+            || !is_plain_text(url)
+            || !is_plain_text(tag)
+            || !is_commit(commit)
+            || debian_version.is_some_and(|text| !is_version_part(text))
+        {
+            return Err(reject(400, "the tool is not described properly"));
+        }
+        let job = self
+            .db
+            .job_status(job_id)?
+            .ok_or_else(|| reject(404, "no such job"))?;
+        if job.state != "finished" || job.outcome.as_deref() != Some(Outcome::Success.as_str()) {
+            return Err(Reject(
+                409,
+                format!("job {job_id} has not succeeded, so there is nothing to archive"),
+            ));
+        }
+        let artifact = |path: &str| {
+            job.artifacts
+                .iter()
+                .find(|a| a.path == path)
+                .ok_or_else(|| Reject(400, format!("job {job_id} has no {path}")))
+        };
+        let tarball = artifact(TARBALL_ARTIFACT)?;
+        if artifact(RECORD_ARTIFACT)?.size as u64 > MAX_RECORD {
+            return Err(reject(
+                400,
+                "the job's description of the tool is too large",
+            ));
+        }
+        let artifact_dir = self.artifact_dir(job_id, job.attempt);
+        let described = ci_json::parse_bytes(&fs::read(artifact_dir.join(RECORD_ARTIFACT))?)
+            .map_err(|e| Reject(400, format!("{RECORD_ARTIFACT}: {e}")))?;
+        let stated = |name: &str| described.get(name).and_then(Value::as_str).unwrap_or("");
+        for (what, expected) in [
+            ("kind", "tool"),
+            ("name", name),
+            ("version", version),
+            ("url", url),
+            ("tag", tag),
+            ("commit", commit),
+        ] {
+            if stated(what) != expected {
+                return Err(Reject(
+                    400,
+                    format!(
+                        "job {job_id} archived {what} {:?}, not {expected:?}",
+                        stated(what)
+                    ),
+                ));
+            }
+        }
+        if described.get("debian_version").and_then(Value::as_str) != debian_version {
+            return Err(Reject(
+                400,
+                format!("job {job_id} archived the tool with another Debian version"),
+            ));
+        }
+        if !stated("sha256").eq_ignore_ascii_case(&tarball.sha256) {
+            return Err(Reject(
+                400,
+                format!("job {job_id} describes a tarball other than the one it uploaded"),
+            ));
+        }
+        let packages = tool_packages(&described)
+            .ok_or_else(|| reject(400, "a package of the tool is not described properly"))?;
+
+        let record = Value::object([
+            ("kind", Value::from("tool")),
+            ("name", Value::from(name)),
+            ("version", Value::from(version)),
+            ("url", Value::from(url)),
+            ("tag", Value::from(tag)),
+            ("commit", Value::from(commit)),
+            (
+                "debian_version",
+                debian_version.map_or(Value::Null, Value::from),
+            ),
+            ("sha256", Value::from(tarball.sha256.as_str())),
+            ("size", Value::Int(tarball.size)),
+            ("packages", Value::Array(packages)),
+            ("job_id", Value::Int(job_id)),
+        ])
+        .to_json();
+        let _guard = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = self.db.archived_release(TOOLS_ARCHIVE, name, version)? {
+            // The same commit gives the same tarball. What may differ is
+            // the Debian version its packages are to carry; the record
+            // is brought up to date. Anything else is refused.
+            if existing.commit != commit || existing.sha256 != tarball.sha256 {
+                return Err(Reject(
+                    409,
+                    format!(
+                        "the tool {name} {version} is already archived, from commit {} as {}",
+                        existing.commit, existing.sha256
+                    ),
+                ));
+            }
+            if record != existing.record {
+                self.db
+                    .complete_archive_record(TOOLS_ARCHIVE, name, version, &record)?;
+                did(
+                    admin,
+                    format_args!("updated the record of the tool {name} {version}"),
+                );
+            }
+            return Ok(Response::json(200, record));
+        }
+        place(
+            &artifact_dir.join(TARBALL_ARTIFACT),
+            &self.archive_path(&tarball.sha256),
+        )?;
+        let release = ArchivedRelease {
+            rosdistro: TOOLS_ARCHIVE.to_string(),
+            repository: name.to_string(),
+            version: version.to_string(),
+            commit: commit.to_string(),
+            sha256: tarball.sha256.clone(),
+            record,
+        };
+        self.db.archive_release(&release, job_id, job.attempt)?;
+        did(
+            admin,
+            format_args!(
+                "archived the tool {name} {version} from commit {commit} as {}",
                 tarball.sha256
             ),
         );
