@@ -115,6 +115,7 @@ function jobKind(summary) {
   const parameters = summary.parameters || {};
   if (typeof parameters.job === 'string') return words(parameters.job);
   if (parameters.package) return 'package build';
+  if (parameters.project) return 'tool build';
   if (summary.kind === 'image_build') return 'image build';
   return 'other';
 }
@@ -125,8 +126,11 @@ function jobTitle(summary) {
   const parameters = summary.parameters || {};
   const kind = jobKind(summary);
   if (kind === 'other') return (summary.command || []).join(' ');
+  // A package build names its package; a tool build its project; a
+  // source archive job its repository; a tool archive job its tool.
+  const named = parameters.package ? '' : (parameters.project || parameters.repository || parameters.name);
   const subject = parameters.package
-    || (parameters.repository ? `${parameters.repository} ${parameters.version || ''}`.trim() : '');
+    || (typeof named === 'string' && named ? `${named} ${parameters.version || ''}`.trim() : '');
   const distro = parameters.rosdistro ? ` (${parameters.rosdistro})` : '';
   return subject ? `${kind}: ${subject}${distro}` : `${kind}${distro}`;
 }

@@ -48,6 +48,12 @@ fn is_package_name(text: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// The name of a tool, which is a Python project's and may have dashes
+/// where a ROS package's may not. It also names a directory.
+fn is_tool_name(text: &str) -> bool {
+    !text.starts_with('-') && !text.is_empty() && is_package_name(&text.replace('-', "_"))
+}
+
 /// An upstream version, or the suffix that follows the rebuild counter.
 fn is_version_text(text: &str) -> bool {
     text.len() <= 64
@@ -532,7 +538,13 @@ impl Coordinator {
             .filter(|value| !value.is_null())
             .map(built_against_text)
             .transpose()?;
-        if !is_package_name(package) || version.is_empty() || !is_version_text(version) {
+        // Packages with versions of their own are a tool's, and a tool
+        // is named as its project is.
+        let named = match body.get("versions") {
+            None | Some(Value::Null) => is_package_name(package),
+            Some(_) => is_tool_name(package),
+        };
+        if !named || version.is_empty() || !is_version_text(version) {
             return Err(reject(400, "\"package\" or \"version\" is malformed"));
         }
         // For packages that carry versions of their own: each name with
@@ -1077,6 +1089,8 @@ mod tests {
     #[test]
     fn names_and_versions() {
         assert!(is_package_name("ament_cmake_core"));
+        assert!(is_tool_name("colcon-core") && is_tool_name("catkin_pkg"));
+        assert!(!is_tool_name("-x") && !is_tool_name("a/b") && !is_tool_name("Colcon"));
         assert!(
             !is_package_name("ament-cmake") && !is_package_name("../x") && !is_package_name("")
         );

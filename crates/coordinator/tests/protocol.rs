@@ -2958,7 +2958,7 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
               {"name": "python3-a-tool-modules", "version": "1.1.1-1", "section": "a_tool_modules",
                "depends": []}]"#;
     let tool = format!(
-        r#""name": "a_tool", "url": "https://example.invalid/a_tool.git", "version": "1.1.1",
+        r#""name": "a-tool", "url": "https://example.invalid/a_tool.git", "version": "1.1.1",
            "tag": "1.1.1", "commit": "{tool_commit}", "debian_version": "100",
            "upstream_version_suffix": null, "packages": {tool_packages}"#
     );
@@ -2973,7 +2973,7 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
 
     let (job, parameters, _) = next_job();
     assert_eq!(str_of(&parameters, "job"), "tool_archive");
-    assert_eq!(str_of(&parameters, "name"), "a_tool");
+    assert_eq!(str_of(&parameters, "name"), "a-tool");
     assert_eq!(str_of(&parameters, "commit"), tool_commit);
     // What the entry says about versions is passed on; what it leaves
     // unsaid is not.
@@ -2996,7 +2996,7 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     // The build of the tool: where tools are built, from its tarball,
     // told which packages it must leave.
     let (job, parameters, description) = next_job();
-    assert_eq!(str_of(&parameters, "project"), "a_tool");
+    assert_eq!(str_of(&parameters, "project"), "a-tool");
     assert_eq!(str_of(&parameters, "version"), "1.1.1");
     assert_eq!(str_of(&parameters, "debian_version"), "100");
     assert!(parameters.get("upstream_version_suffix").is_none());
@@ -3028,7 +3028,7 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         ],
     );
     wait_for(&[
-        "a_tool up_to_date 1",
+        "a-tool up_to_date 1",
         "high up_to_date 8",
         "low up_to_date 10",
     ]);
