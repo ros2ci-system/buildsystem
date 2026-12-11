@@ -186,20 +186,29 @@ Commands:
       Lists the packages whose documentation is held: the version and
       job it is from, its size, and whether the store has it.
   reconcile-config <file>
-      Gives the reconciler its settings, a JSON file: the rosdistro to
-      follow, the release check and source archive jobs, and the targets
-      to build for. From then on it takes in each new rosdistro commit
+      Gives the reconciler its settings for one distribution, a JSON
+      file: the distribution's name, the rosdistro to follow, the release
+      check and source archive jobs, and the targets to build for. A
+      second file with another name adds a distribution; one with the
+      same name replaces that distribution's settings. From then on it takes in each new rosdistro commit
       and builds and publishes what is missing, in dependency order.
-  reconcile-status [--all] [--json]
-      Shows the rosdistro commit being built from, the state of the
-      packages of each target, and where its testing stage stands.
+  reconcile-status [--rosdistro <name>] [--all] [--json]
+      Shows, for each distribution or for the one named, the rosdistro
+      commit being built from, the state of the packages of each target,
+      and where its testing stage stands.
       Without --all, only packages that are not up to date are listed.
-  reconcile-now
+  reconcile-now [--rosdistro <name>]
       Makes the reconciler take the rosdistro in again now, even if its
-      commit has not changed.
-  rebuild --package <package> [--target <target>]
-      Has a package built again, on one target or on all. Everything that
-      depends on it is then built again too.
+      commit has not changed: for one distribution, or for every one.
+  rebuild --package <package> [--target <target>] [--rosdistro <name>]
+      Has a package built again, on one target or on all targets of a
+      distribution. Everything that depends on it is then built again
+      too. With more than one distribution, say which with --rosdistro
+      or name a target.
+  remove-distribution <name>
+      Removes the reconciler's settings for a distribution, so that
+      nothing more is built for it. Its repositories, its builds and
+      its records stay.
   generate-signing-key --user-id <text> --output <file>
       Makes the key that signs repository indexes and writes it to a new
       file that only you can read. It talks to no coordinator and needs
@@ -221,9 +230,10 @@ Commands:
   repository <name> [--stage building|testing|main]
       Prints a repository's settings and what its building stage lists,
       as JSON. With --stage, prints what that stage lists.
-  promote [--to <record>] [--yes] [--all]
-      Makes main list what testing lists, on every target of the
-      distribution together. It first shows what would be added, updated
+  promote [--rosdistro <name>] [--to <record>] [--yes] [--all]
+      Makes main list what testing lists, on every target of a
+      distribution together; with more than one distribution, --rosdistro
+      says which. It first shows what would be added, updated
       and removed on each target, and asks before it does anything; --yes
       answers for you. With --to, sets main back to what it listed after
       an earlier promotion instead. Each promotion is recorded with who
@@ -1255,22 +1265,43 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
         }
         "reconcile-now" => {
             let (options, positional) = parse_args(args, &[])?;
-            only_options(&options, &[])?;
+            only_options(&options, &["rosdistro"])?;
             if !positional.is_empty() {
                 return Err(format!("unexpected argument {:?}", positional[0]));
             }
-            admin.json("POST", "/admin/v1/reconciler/intake", None)?;
+            let body = match option(&options, "rosdistro") {
+                Ok(name) => Value::object([("rosdistro", Value::from(name))]),
+                Err(_) => Value::Object(Vec::new()),
+            };
+            admin.json("POST", "/admin/v1/reconciler/intake", Some(&body))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "remove-distribution" => {
+            let (options, positional) = parse_args(args, &[])?;
+            only_options(&options, &[])?;
+            let name = positional.first().ok_or("a distribution is required")?;
+            admin.json(
+                "DELETE",
+                &format!(
+                    "/admin/v1/reconciler/distributions/{}",
+                    ci_http::percent_encode(name)
+                ),
+                None,
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         "rebuild" => {
             let (options, positional) = parse_args(args, &[])?;
-            only_options(&options, &["package", "target"])?;
+            only_options(&options, &["package", "target", "rosdistro"])?;
             if !positional.is_empty() {
                 return Err(format!("unexpected argument {:?}", positional[0]));
             }
             let mut body = vec![("package", Value::from(option(&options, "package")?))];
             if let Ok(target) = option(&options, "target") {
                 body.push(("target", Value::from(target)));
+            }
+            if let Ok(rosdistro) = option(&options, "rosdistro") {
+                body.push(("rosdistro", Value::from(rosdistro)));
             }
             admin.json(
                 "POST",
@@ -1281,11 +1312,25 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
         }
         "reconcile-status" => {
             let (options, positional) = parse_args(args, &["all", "json"])?;
-            only_options(&options, &["all", "json"])?;
+            only_options(&options, &["all", "json", "rosdistro"])?;
             if !positional.is_empty() {
                 return Err(format!("unexpected argument {:?}", positional[0]));
             }
-            let status = admin.json("GET", "/admin/v1/reconciler", None)?;
+            let mut status = admin.json("GET", "/admin/v1/reconciler", None)?;
+            if let Ok(only) = option(&options, "rosdistro") {
+                let kept: Vec<Value> = status
+                    .get("distributions")
+                    .and_then(Value::as_array)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|d| d.get("rosdistro").and_then(Value::as_str) == Some(only))
+                    .cloned()
+                    .collect();
+                if kept.is_empty() {
+                    return Err(format!("there is no distribution named {only}"));
+                }
+                status = Value::object([("distributions", Value::Array(kept))]);
+            }
             if options.iter().any(|(name, _)| name == "json") {
                 print!("{}", status.to_json_pretty());
                 return Ok(ExitCode::SUCCESS);
@@ -1305,89 +1350,91 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                     .unwrap_or_default()
                     .to_vec()
             };
-            println!(
-                "{}: building from rosdistro commit {}",
-                word(&status, "rosdistro"),
-                match word(&status, "built_from_commit").as_str() {
-                    "" => "(none taken in yet)".to_string(),
-                    commit => commit.to_string(),
-                }
-            );
-            if let Some(intake) = status.get("intake").filter(|intake| !intake.is_null()) {
-                let message = word(intake, "message");
+            for status in &list(&status, "distributions") {
                 println!(
-                    "last looked at commit {}: {}{}",
-                    word(intake, "commit"),
-                    word(intake, "state"),
-                    if message.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({message})")
+                    "{}: building from rosdistro commit {}",
+                    word(status, "rosdistro"),
+                    match word(status, "built_from_commit").as_str() {
+                        "" => "(none taken in yet)".to_string(),
+                        commit => commit.to_string(),
                     }
                 );
-                for problem in list(intake, "problems") {
+                if let Some(intake) = status.get("intake").filter(|intake| !intake.is_null()) {
+                    let message = word(intake, "message");
                     println!(
-                        "  PROBLEM: {} {}: {}",
-                        word(&problem, "repository"),
-                        word(&problem, "package"),
-                        word(&problem, "message")
-                    );
-                }
-                for moved in list(intake, "moved_tags") {
-                    println!(
-                        "  MOVED TAG: {} {}: archived as {}, now {}",
-                        word(&moved, "repository"),
-                        word(&moved, "version"),
-                        word(&moved, "archived_commit"),
-                        word(&moved, "commit_now")
-                    );
-                }
-            }
-            for target in list(&status, "targets") {
-                let counts: Vec<String> = target
-                    .get("counts")
-                    .and_then(Value::as_object)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|(state, n)| format!("{} {state}", n.as_i64().unwrap_or(0)))
-                    .collect();
-                let packages = list(&target, "packages");
-                println!(
-                    "{}: {} packages: {}",
-                    word(&target, "name"),
-                    packages.len(),
-                    counts.join(", ")
-                );
-                if let Some(testing) = target.get("testing") {
-                    println!(
-                        "  testing: {}{}",
-                        match word(testing, "status").as_str() {
-                            "" => "not looked at yet".to_string(),
-                            status => status.to_string(),
-                        },
-                        match word(testing, "promoted_at").as_str() {
-                            "" => String::new(),
-                            at => format!("; last promoted {at}"),
+                        "last looked at commit {}: {}{}",
+                        word(intake, "commit"),
+                        word(intake, "state"),
+                        if message.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({message})")
                         }
                     );
-                }
-                for package in packages {
-                    let state = word(&package, "state");
-                    if state == "up_to_date" && !all {
-                        continue;
+                    for problem in list(intake, "problems") {
+                        println!(
+                            "  PROBLEM: {} {}: {}",
+                            word(&problem, "repository"),
+                            word(&problem, "package"),
+                            word(&problem, "message")
+                        );
                     }
+                    for moved in list(intake, "moved_tags") {
+                        println!(
+                            "  MOVED TAG: {} {}: archived as {}, now {}",
+                            word(&moved, "repository"),
+                            word(&moved, "version"),
+                            word(&moved, "archived_commit"),
+                            word(&moved, "commit_now")
+                        );
+                    }
+                }
+                for target in list(status, "targets") {
+                    let counts: Vec<String> = target
+                        .get("counts")
+                        .and_then(Value::as_object)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|(state, n)| format!("{} {state}", n.as_i64().unwrap_or(0)))
+                        .collect();
+                    let packages = list(&target, "packages");
                     println!(
-                        "  {:<10} {:<36} {}-{} job {} {}",
-                        state,
-                        word(&package, "package"),
-                        word(&package, "version"),
-                        package.get("revision").and_then(Value::as_i64).unwrap_or(0),
-                        package
-                            .get("job_id")
-                            .and_then(Value::as_i64)
-                            .map_or("-".to_string(), |id| id.to_string()),
-                        word(&package, "message")
+                        "{}: {} packages: {}",
+                        word(&target, "name"),
+                        packages.len(),
+                        counts.join(", ")
                     );
+                    if let Some(testing) = target.get("testing") {
+                        println!(
+                            "  testing: {}{}",
+                            match word(testing, "status").as_str() {
+                                "" => "not looked at yet".to_string(),
+                                status => status.to_string(),
+                            },
+                            match word(testing, "promoted_at").as_str() {
+                                "" => String::new(),
+                                at => format!("; last promoted {at}"),
+                            }
+                        );
+                    }
+                    for package in packages {
+                        let state = word(&package, "state");
+                        if state == "up_to_date" && !all {
+                            continue;
+                        }
+                        println!(
+                            "  {:<10} {:<36} {}-{} job {} {}",
+                            state,
+                            word(&package, "package"),
+                            word(&package, "version"),
+                            package.get("revision").and_then(Value::as_i64).unwrap_or(0),
+                            package
+                                .get("job_id")
+                                .and_then(Value::as_i64)
+                                .map_or("-".to_string(), |id| id.to_string()),
+                            word(&package, "message")
+                        );
+                    }
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -1575,7 +1622,7 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
         }
         "promote" => {
             let (options, positional) = parse_args(args, &["yes", "all"])?;
-            only_options(&options, &["to", "yes", "all"])?;
+            only_options(&options, &["rosdistro", "to", "yes", "all"])?;
             if !positional.is_empty() {
                 return Err(format!("unexpected argument {:?}", positional[0]));
             }
@@ -1587,10 +1634,14 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                 ),
                 Err(_) => Value::Null,
             };
+            let mut asked = vec![("to", to.clone())];
+            if let Ok(rosdistro) = option(&options, "rosdistro") {
+                asked.push(("rosdistro", Value::from(rosdistro)));
+            }
             let shown = admin.json(
                 "POST",
                 "/admin/v1/promotions",
-                Some(&Value::object([("to", to.clone())])),
+                Some(&Value::object(asked.clone())),
             )?;
             let list = |value: &Value, name: &str| -> Vec<String> {
                 value
@@ -1610,8 +1661,15 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                     .to_string()
             };
             match &to {
-                Value::Null => println!("Main would list what testing lists now:"),
-                to => println!("Main would be set back to record {}:", to.to_json()),
+                Value::Null => println!(
+                    "Main of {} would list what testing lists now:",
+                    word(&shown, "rosdistro")
+                ),
+                to => println!(
+                    "Main of {} would be set back to record {}:",
+                    word(&shown, "rosdistro"),
+                    to.to_json()
+                ),
             }
             for target in shown
                 .get("targets")
@@ -1653,7 +1711,10 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                 return Ok(ExitCode::SUCCESS);
             }
             if !has("yes") {
-                print!("Change main now? Type yes to go on: ");
+                print!(
+                    "Change main of {} now? Type yes to go on: ",
+                    word(&shown, "rosdistro")
+                );
                 written(io::stdout().flush()).map_err(|e| e.to_string())?;
                 let mut answer = String::new();
                 io::stdin()
@@ -1667,13 +1728,15 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
             let done = admin.json(
                 "POST",
                 "/admin/v1/promotions",
-                Some(&Value::object([
-                    ("to", to),
-                    ("mark", Value::from(word(&shown, "mark"))),
-                ])),
+                Some(&Value::object(
+                    asked
+                        .into_iter()
+                        .chain([("mark", Value::from(word(&shown, "mark")))]),
+                )),
             )?;
             println!(
-                "Main was changed. This is record {}.",
+                "Main of {} was changed. This is record {}.",
+                word(&shown, "rosdistro"),
                 done.get("record").and_then(Value::as_i64).unwrap_or(0)
             );
             Ok(ExitCode::SUCCESS)

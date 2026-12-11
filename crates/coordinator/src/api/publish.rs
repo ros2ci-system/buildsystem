@@ -484,7 +484,7 @@ impl Coordinator {
         self.publish_machines(publisher, &shown, &mut done)?;
 
         let mut distributions = Vec::new();
-        if let Some((name, summary, whole)) = self.distribution_documents()? {
+        for (name, summary, whole) in self.distribution_documents()? {
             publisher.document(&format!("data/distributions/{name}.json"), whole, &mut done)?;
             distributions.push(summary);
         }

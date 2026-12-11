@@ -43,6 +43,9 @@ Usage: ci-scale <command> [options]
       [--fail-file <file>] [--health-seconds <n>]
       Stands in for the rosdistro's git server, which answers at
       http://<addr>/rosdistro.git with one branch, main, and for workers.
+      For several distributions that share the workers, give each as
+      --distribution <name>=<file>, with the name the reconciler's
+      settings give it; its git server is http://<addr>/<name>/rosdistro.git.
       A worker's pool is that of its token. Jobs finish at once, or after
       --job-millis. The builds of the packages named in the fail file,
       one a line, fail; the file is read for every build, so it can
@@ -187,7 +190,6 @@ fn run(command: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn stand_in(options: &Options) -> Result<(), String> {
-    let path = options.required("distribution")?;
     let coordinator = Url::parse(options.required("coordinator")?).map_err(|e| e.to_string())?;
     let mut groups = Vec::new();
     for text in options.all("workers") {
@@ -215,16 +217,42 @@ fn stand_in(options: &Options) -> Result<(), String> {
     let git_listen = options.required("git-listen")?;
     let listener =
         TcpListener::bind(git_listen).map_err(|e| format!("cannot listen on {git_listen}: {e}"))?;
-    let distribution = read_distribution(path)?;
-    eprintln!(
-        "the distribution is at commit {}; its git server is http://{git_listen}/rosdistro.git",
-        distribution.commit()
-    );
+    // One distribution as a file, or several, each as name=file.
+    let mut distributions = Vec::new();
+    for given in options.all("distribution") {
+        let (name, path) = match given.split_once('=') {
+            Some((name, path)) => (Some(name.to_string()), path),
+            None => (None, given),
+        };
+        let distribution = read_distribution(path)?;
+        match &name {
+            Some(name) => eprintln!(
+                "the distribution {name} is at commit {}; its git server is http://{git_listen}/{name}/rosdistro.git",
+                distribution.commit()
+            ),
+            None => eprintln!(
+                "the distribution is at commit {}; its git server is http://{git_listen}/rosdistro.git",
+                distribution.commit()
+            ),
+        }
+        distributions.push(worker::Followed {
+            name,
+            path: PathBuf::from(path),
+            now: RwLock::new(Arc::new(distribution)),
+        });
+    }
+    if distributions.is_empty() {
+        return Err("--distribution is required".to_string());
+    }
+    if distributions.len() > 1 && distributions.iter().any(|d| d.name.is_none()) {
+        return Err(
+            "with several distributions, each is given as --distribution <name>=<file>".to_string(),
+        );
+    }
     let shared = Arc::new(Shared {
         coordinator,
         connector: Connector::with_public_roots(None).map_err(|e| e.to_string())?,
-        distribution_path: PathBuf::from(path),
-        distribution: RwLock::new(Arc::new(distribution)),
+        distributions,
         job_time: Duration::from_millis(options.number("job-millis", 0)?),
         fail_path: options.get("fail-file").map(PathBuf::from),
         health_every: match options.number("health-seconds", 0)? {
@@ -233,7 +261,7 @@ fn stand_in(options: &Options) -> Result<(), String> {
         },
         counters: Counters::default(),
     });
-    shared.follow_distribution();
+    shared.follow_distributions();
     shared.serve_git_refs(listener);
     let mut number = 0;
     for group in groups {

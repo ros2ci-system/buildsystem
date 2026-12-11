@@ -45,11 +45,25 @@ pub struct Counters {
     pub errors: AtomicU64,
 }
 
+/// A distribution, read again whenever its file changes.
+pub struct Followed {
+    /// The name the reconciler's settings give it, if it was given one.
+    pub name: Option<String>,
+    pub path: PathBuf,
+    pub now: RwLock<Arc<Distribution>>,
+}
+
+impl Followed {
+    fn distribution(&self) -> Arc<Distribution> {
+        Arc::clone(&self.now.read().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 pub struct Shared {
     pub coordinator: Url,
     pub connector: Connector,
-    pub distribution_path: PathBuf,
-    pub distribution: RwLock<Arc<Distribution>>,
+    /// The distributions it stands in for. One alone needs no name.
+    pub distributions: Vec<Followed>,
     pub job_time: Duration,
     /// A file that names the packages whose builds are to fail, one a
     /// line. It is read for every build, so it can change during a run.
@@ -61,59 +75,73 @@ pub struct Shared {
 }
 
 impl Shared {
-    fn distribution(&self) -> Arc<Distribution> {
-        Arc::clone(&self.distribution.read().unwrap_or_else(|e| e.into_inner()))
+    /// The distribution of a name. A distribution that was given no
+    /// name answers to every name.
+    fn distribution(&self, name: &str) -> Option<Arc<Distribution>> {
+        self.distributions
+            .iter()
+            .find(|followed| followed.name.as_deref().is_none_or(|own| own == name))
+            .map(Followed::distribution)
     }
 
-    /// Reads the distribution again whenever its file changes.
-    pub fn follow_distribution(self: &Arc<Self>) {
+    /// Reads each distribution again whenever its file changes.
+    pub fn follow_distributions(self: &Arc<Self>) {
         let shared = Arc::clone(self);
         thread::spawn(move || {
-            let modified = |shared: &Shared| -> Option<SystemTime> {
-                fs::metadata(&shared.distribution_path)
-                    .ok()?
-                    .modified()
-                    .ok()
+            let modified = |followed: &Followed| -> Option<SystemTime> {
+                fs::metadata(&followed.path).ok()?.modified().ok()
             };
-            let mut seen = modified(&shared);
+            let mut seen: Vec<Option<SystemTime>> =
+                shared.distributions.iter().map(modified).collect();
             loop {
                 thread::sleep(Duration::from_millis(500));
-                let now = modified(&shared);
-                if now == seen {
-                    continue;
-                }
-                let read = fs::read_to_string(&shared.distribution_path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|text| Distribution::parse(&text));
-                match read {
-                    Ok(distribution) => {
-                        eprintln!(
-                            "the distribution is now at commit {}",
-                            distribution.commit()
-                        );
-                        *shared
-                            .distribution
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner()) = Arc::new(distribution);
-                        seen = now;
+                for (followed, seen) in shared.distributions.iter().zip(&mut seen) {
+                    let now = modified(followed);
+                    if now == *seen {
+                        continue;
                     }
-                    // Probably half written; the next look reads it whole.
-                    Err(message) => eprintln!("cannot read the distribution: {message}"),
+                    let read = fs::read_to_string(&followed.path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|text| Distribution::parse(&text));
+                    let what = match &followed.name {
+                        Some(name) => format!("the distribution {name}"),
+                        None => "the distribution".to_string(),
+                    };
+                    match read {
+                        Ok(distribution) => {
+                            eprintln!("{what} is now at commit {}", distribution.commit());
+                            *followed.now.write().unwrap_or_else(|e| e.into_inner()) =
+                                Arc::new(distribution);
+                            *seen = now;
+                        }
+                        // Probably half written; the next look reads it whole.
+                        Err(message) => eprintln!("cannot read {what}: {message}"),
+                    }
                 }
             }
         });
     }
 
     /// Answers the first request of a git fetch with one branch, `main`,
-    /// at the distribution's commit.
+    /// at the distribution's commit. A distribution with a name is at
+    /// `/<name>/rosdistro.git`.
     pub fn serve_git_refs(self: &Arc<Self>, listener: TcpListener) {
         let shared = Arc::clone(self);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let mut request = [0u8; 4096];
-                let _ = stream.read(&mut request);
-                let commit = shared.distribution().commit();
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]);
+                let path = request.split(' ').nth(1).unwrap_or("");
+                let name = path.trim_start_matches('/').split('/').next().unwrap_or("");
+                let Some(distribution) = shared.distribution(name) else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                };
+                let commit = distribution.commit();
                 let packet = |text: String| format!("{:04x}{text}", text.len() + 4);
                 let body = [
                     packet("# service=git-upload-pack\n".to_string()),
@@ -275,15 +303,23 @@ impl Shared {
         arch: &str,
         report_interval: Duration,
     ) -> Result<(), String> {
-        let distribution = self.distribution();
+        // Every job of the reconciler says which distribution it is for.
+        let rosdistro = parameters
+            .get("rosdistro")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let distribution = self
+            .distribution(rosdistro)
+            .ok_or_else(|| format!("there is no distribution named {rosdistro:?}"));
         let kind = parameters.get("job").and_then(Value::as_str).unwrap_or("");
         let (answer, counter): (Result<Files, String>, _) = match kind {
             "release_check" => (
-                Ok(answers::release_check(&distribution, parameters)),
+                distribution.map(|distribution| answers::release_check(&distribution, parameters)),
                 &self.counters.checks,
             ),
             "source_archive" => (
-                answers::source_archive(&distribution, parameters),
+                distribution
+                    .and_then(|distribution| answers::source_archive(&distribution, parameters)),
                 &self.counters.archives,
             ),
             _ => {
@@ -298,7 +334,9 @@ impl Shared {
                 let answer = if fails {
                     Err(format!("{package} was told to fail"))
                 } else {
-                    answers::package_build(&distribution, parameters, arch)
+                    distribution.and_then(|distribution| {
+                        answers::package_build(&distribution, parameters, arch)
+                    })
                 };
                 (answer, &self.counters.builds)
             }

@@ -729,6 +729,7 @@ impl Coordinator {
     /// publishing.
     fn main_promotion(
         &self,
+        rosdistro: &str,
         places: &[Place],
         record: Option<i64>,
     ) -> Result<(Vec<Place>, Vec<Difference>, String), Reject> {
@@ -740,6 +741,16 @@ impl Coordinator {
                 .promotion(id)?
                 .filter(|promotion| promotion.stage == Stage::Main.as_str())
                 .ok_or_else(|| reject(404, "no such record of main"))?;
+            // A record is of one distribution's main, and not another's.
+            if promotion.rosdistro != rosdistro {
+                return Err(Reject(
+                    409,
+                    format!(
+                        "record {id} is of the main of {}, not of {rosdistro}",
+                        promotion.rosdistro
+                    ),
+                ));
+            }
             if promotion.missing > 0 {
                 return Err(Reject(
                     409,
@@ -807,7 +818,7 @@ impl Coordinator {
         };
         let confirmed = body.get("mark").and_then(Value::as_str);
         let _guard = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
-        let (places, differences, mark) = self.main_promotion(places, record)?;
+        let (places, differences, mark) = self.main_promotion(rosdistro, places, record)?;
         let mut targets = Vec::new();
         let mut totals = [0usize; 3];
         for ((target, repository, arch), (_, lines)) in places.iter().zip(&differences) {
@@ -825,6 +836,7 @@ impl Coordinator {
         }
         let changes = totals.iter().sum::<usize>();
         let mut reply = vec![
+            ("rosdistro", Value::from(rosdistro)),
             ("mark", Value::from(mark.as_str())),
             ("changes", Value::Int(changes as i64)),
             ("targets", Value::Array(targets)),

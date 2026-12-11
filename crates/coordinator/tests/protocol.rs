@@ -9,6 +9,7 @@
 //! may create databases. Each test gets its own database and its own
 //! coordinator process, and drops the database afterwards.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{TcpListener, TcpStream};
@@ -2568,7 +2569,8 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     };
     let states = || {
         let (_, status) = c.admin("GET", "/admin/v1/reconciler", None);
-        let target = &status.get("targets").unwrap().as_array().unwrap()[0];
+        let distribution = &status.get("distributions").unwrap().as_array().unwrap()[0];
+        let target = &distribution.get("targets").unwrap().as_array().unwrap()[0];
         target
             .get("packages")
             .unwrap()
@@ -2626,7 +2628,8 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     };
     let testing_status = || {
         let (_, status) = c.admin("GET", "/admin/v1/reconciler", None);
-        let target = &status.get("targets").unwrap().as_array().unwrap()[0];
+        let distribution = &status.get("distributions").unwrap().as_array().unwrap()[0];
+        let target = &distribution.get("targets").unwrap().as_array().unwrap()[0];
         str_of(target.get("testing").unwrap(), "status").to_string()
     };
     let wait_for_testing_status = |start: &str| {
@@ -5861,7 +5864,8 @@ fn a_target_leaves_out_what_it_cannot_build_and_keeps_the_documentation() {
     };
     let package_rows = || {
         let (_, status) = c.admin("GET", "/admin/v1/reconciler", None);
-        let target = &status.get("targets").unwrap().as_array().unwrap()[0];
+        let distribution = &status.get("distributions").unwrap().as_array().unwrap()[0];
+        let target = &distribution.get("targets").unwrap().as_array().unwrap()[0];
         target
             .get("packages")
             .unwrap()
@@ -6095,4 +6099,613 @@ fn a_target_leaves_out_what_it_cannot_build_and_keeps_the_documentation() {
     );
     assert!(!c.data_dir.join("docs/rolling/.new-base").exists());
     let _ = fs::remove_file(&key_path);
+}
+
+/// Two distributions beside each other: each has its own rosdistro, its
+/// own intakes, its own target and its own repository, and nothing that
+/// is done to one touches the other.
+#[test]
+fn two_distributions_are_built_side_by_side() {
+    let key_path = std::env::temp_dir().join(format!("ros2ci-test-key-2d-{}", std::process::id()));
+    let key =
+        ci_openpgp::SigningKey::generate("Test <test@example.invalid>", 1_795_000_000).unwrap();
+    fs::write(&key_path, key.to_file_text()).unwrap();
+    let repo_url = format!("http://127.0.0.1:{}", free_port());
+    let store = Store::start();
+    let Some(c) = Coordinator::start(&[
+        "--signing-key",
+        key_path.to_str().unwrap(),
+        "--reconcile-interval-seconds",
+        "1",
+        "--repo-listen",
+        repo_url.strip_prefix("http://").unwrap(),
+        "--publish-url",
+        &store.url,
+        "--publish-interval-seconds",
+        "1",
+    ]) else {
+        return;
+    };
+    for name in ["rolling-apt", "jazzy-apt"] {
+        let (status, reply) = c.admin(
+            "POST",
+            "/admin/v1/repositories",
+            Some(Value::object([
+                ("name", Value::from(name)),
+                ("format", Value::from("apt")),
+                ("suite", Value::from("resolute")),
+                ("version_suffix", Value::from("resolute")),
+                ("architectures", Value::strings(["amd64"])),
+                ("source_arch", Value::from("amd64")),
+            ])),
+        );
+        assert_eq!(status, 201, "{reply:?}");
+    }
+    let rolling_git = serve_git_refs("c0ffee0000000000000000000000000000000001");
+    let jazzy_git = serve_git_refs("c0ffee0000000000000000000000000000000002");
+    // The settings of a distribution, with one target.
+    let config = |rosdistro: &str, git: &str, target: &str, repository: &str| {
+        let text = format!(
+            r#"{{"rosdistro": "{rosdistro}", "rosdistro_repository": "{git}",
+                "rosdistro_branch": "main",
+                "rosdistro_files": "https://files.example.invalid/{rosdistro}", "poll_seconds": 3600,
+                "build_retries": 0, "retry_backoff_seconds": 1,
+                "check": {{"pool": "release", "os": "linux", "arch": "amd64",
+                    "job": {{"image": "registry.example/check", "command": ["run"], "timeout_seconds": 60}}}},
+                "archive": {{"pool": "release", "os": "linux", "arch": "amd64",
+                    "job": {{"image": "registry.example/archive", "command": ["run"], "timeout_seconds": 60}}}},
+                "targets": [{{"name": "{target}", "repository": "{repository}",
+                              "repository_url": "http://repo.example.invalid/{repository}",
+                              "platform": {{"os": "ubuntu", "version": "resolute"}},
+                              "names": ["ros-{rosdistro}-{{name}}"],
+                              "pool": "release", "os": "linux", "arch": "amd64",
+                              "job": {{"image": "registry.example/build", "command": ["run"],
+                                       "timeout_seconds": 60}}}}]}}"#
+        );
+        ci_json::parse(&text).unwrap()
+    };
+    let configure = |config: Value| c.admin("PUT", "/admin/v1/reconciler", Some(config));
+    let (status, reply) = configure(config(
+        "rolling",
+        &rolling_git,
+        "rolling-ubuntu",
+        "rolling-apt",
+    ));
+    assert_eq!(status, 200, "{reply:?}");
+    // A target and a repository belong to one distribution.
+    let (status, reply) = configure(config("jazzy", &jazzy_git, "rolling-ubuntu", "jazzy-apt"));
+    assert_eq!(status, 400, "{reply:?}");
+    assert_eq!(
+        str_of(&reply, "error"),
+        "rolling has a target named rolling-ubuntu already"
+    );
+    let (status, reply) = configure(config("jazzy", &jazzy_git, "jazzy-ubuntu", "rolling-apt"));
+    assert_eq!(status, 400, "{reply:?}");
+    assert_eq!(
+        str_of(&reply, "error"),
+        "target jazzy-ubuntu: the repository rolling-apt holds the packages of rolling"
+    );
+    let (status, reply) = configure(config("jazzy", &jazzy_git, "jazzy-ubuntu", "jazzy-apt"));
+    assert_eq!(status, 200, "{reply:?}");
+
+    // The test is the worker, and the one worker of both distributions.
+    let session = c.register("release", "linux", "amd64");
+    let claim = || {
+        let (status, reply) = c.worker("/worker/v1/claim", &session, Value::object::<&str>([]));
+        assert_eq!(status, 200, "{reply:?}");
+        let job = reply.get("job").unwrap();
+        (!job.is_null()).then(|| {
+            (
+                (
+                    job.get("job_id").unwrap().as_i64().unwrap(),
+                    job.get("attempt").unwrap().as_i64().unwrap(),
+                ),
+                job.get("description")
+                    .unwrap()
+                    .get("parameters")
+                    .unwrap()
+                    .clone(),
+            )
+        })
+    };
+    let finish_with = |job: (i64, i64), files: &[(&str, &[u8])]| {
+        let mut listed = Vec::new();
+        for (path, data) in files {
+            let target = format!(
+                "/worker/v1/jobs/{}/attempts/{}/artifacts/{path}",
+                job.0, job.1
+            );
+            assert_eq!(
+                c.call(&c.worker_url, "PUT", &target, Some(&session), Some(data))
+                    .0,
+                200
+            );
+            listed.push(Value::object([
+                ("path", Value::from(*path)),
+                ("size", Value::Int(data.len() as i64)),
+                ("sha256", Value::from(hex_encode(&sha256(data)))),
+            ]));
+        }
+        assert_eq!(c.finish(&session, job, "success", listed).0, 200);
+    };
+    // The version each distribution's rosdistro releases of the one
+    // repository there is.
+    let released: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::from([
+        ("rolling".to_string(), "1.0.0".to_string()),
+        ("jazzy".to_string(), "2.0.0".to_string()),
+    ]));
+    let archived: RefCell<BTreeSet<(String, String)>> = RefCell::new(BTreeSet::new());
+    let tarball = |rosdistro: &str, version: &str| format!("{rosdistro} source {version}");
+    let packages = |version: &str| {
+        format!(
+            r#"[{{"name": "pkg", "path": "pkg", "version": "{version}", "build_type": "ament_cmake",
+                  "depends": [], "test_depends": [], "groups": []}}]"#
+        )
+    };
+    // A tools check that finds no tools, and the distribution whose
+    // rosdistro a tools check reads.
+    const NO_TOOLS: &str = r#"{"status": "success", "tools": [], "binaries": [], "problems": [], "moved_tool_tags": []}"#;
+    let tools_of = |parameters: &Value| {
+        let url = str_of(parameters, "rosdistro_url");
+        let rest = url.strip_prefix("https://files.example.invalid/").unwrap();
+        rest.split('/').next().unwrap().to_string()
+    };
+    // Does every job there is, as a worker would, and returns what the
+    // jobs were: the kind, the distribution, and for a build its target
+    // and rebuild counter. It stops when nothing has come for a while.
+    let work = || {
+        let mut did = Vec::new();
+        let mut idle_since = Instant::now();
+        while idle_since.elapsed() < Duration::from_secs(4) {
+            let Some((job, parameters)) = claim() else {
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            };
+            let rosdistro = parameters
+                .get("rosdistro")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let version = released
+                .borrow()
+                .get(&rosdistro)
+                .cloned()
+                .unwrap_or_default();
+            match parameters.get("job").and_then(Value::as_str) {
+                Some("release_check") => {
+                    assert_eq!(
+                        str_of(&parameters, "rosdistro_url"),
+                        format!(
+                            "https://files.example.invalid/{rosdistro}/c0ffee000000000000000000000000000000000{}",
+                            if rosdistro == "rolling" { 1 } else { 2 }
+                        )
+                    );
+                    // The check is told only this distribution's releases.
+                    for known in parameters.get("archived").unwrap().as_array().unwrap() {
+                        assert!(archived
+                            .borrow()
+                            .contains(&(rosdistro.clone(), str_of(known, "version").to_string())));
+                    }
+                    let state = match archived
+                        .borrow()
+                        .contains(&(rosdistro.clone(), version.clone()))
+                    {
+                        true => "archived",
+                        false => "new",
+                    };
+                    let results = format!(
+                        r#"{{"status": "success", "problems": [], "moved_tags": [], "releases": [
+                             {{"repository": "repo", "url": "https://example.invalid/repo.git",
+                               "version": "{version}", "tag": "{version}", "commit": "{}",
+                               "state": "{state}", "skipped": [], "packages": {}}}]}}"#,
+                        "5".repeat(40),
+                        packages(&version)
+                    );
+                    finish_with(job, &[("results.json", results.as_bytes())]);
+                    did.push(format!("check {rosdistro}"));
+                }
+                Some("source_archive") => {
+                    let source = tarball(&rosdistro, &version);
+                    let record = format!(
+                        r#"{{"repository": "repo", "url": "https://example.invalid/repo.git",
+                            "version": "{version}", "tag": "{version}", "commit": "{}",
+                            "sha256": "{}", "skipped": [], "packages": {}}}"#,
+                        "5".repeat(40),
+                        hex_encode(&sha256(source.as_bytes())),
+                        packages(&version)
+                    );
+                    finish_with(
+                        job,
+                        &[
+                            ("source.tar.gz", source.as_bytes()),
+                            ("record.json", record.as_bytes()),
+                        ],
+                    );
+                    archived.borrow_mut().insert((rosdistro.clone(), version));
+                    did.push(format!("archive {rosdistro}"));
+                }
+                Some("tools_check") => {
+                    finish_with(job, &[("results.json", NO_TOOLS.as_bytes())]);
+                    did.push(format!("tools {}", tools_of(&parameters)));
+                }
+                _ => {
+                    assert_eq!(str_of(&parameters, "package"), "pkg");
+                    let target = str_of(&parameters, "target");
+                    assert_eq!(target, format!("{rosdistro}-ubuntu"));
+                    let revision = parameters.get("revision").unwrap().as_i64().unwrap();
+                    let metadata = format!(
+                        r#"{{"version": 1, "format": "deb", "packages": [{{"file": "packages/p.deb",
+                            "kind": "binary", "fields": [["Package", "ros-{rosdistro}-pkg"],
+                            ["Version", "{version}-{revision}resolute"], ["Architecture", "amd64"]]}}]}}"#
+                    );
+                    finish_with(
+                        job,
+                        &[
+                            ("packages/p.deb", tarball(&rosdistro, &version).as_bytes()),
+                            ("repo-metadata.json", metadata.as_bytes()),
+                        ],
+                    );
+                    did.push(format!("build {target} {revision}"));
+                }
+            }
+            idle_since = Instant::now();
+        }
+        did.sort();
+        did
+    };
+    // What a stage of a repository lists, as a client reads its index.
+    let stage = |repository: &str, stage: &str| -> Vec<String> {
+        let (status, index) = c.call(
+            &repo_url,
+            "GET",
+            &format!("/{repository}/{stage}/dists/resolute/main/binary-amd64/Packages"),
+            None,
+            None,
+        );
+        assert_eq!(status, 200);
+        let index = String::from_utf8(index).unwrap();
+        let names = index.lines().filter_map(|l| l.strip_prefix("Package: "));
+        let versions = index.lines().filter_map(|l| l.strip_prefix("Version: "));
+        names
+            .zip(versions)
+            .map(|(name, version)| format!("{name} {version}"))
+            .collect()
+    };
+    let wait_for_stage = |repository: &str, name: &str, wanted: &[&str]| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while stage(repository, name) != wanted {
+            assert!(
+                Instant::now() < deadline,
+                "{name} of {repository} lists {:?}",
+                stage(repository, name)
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+    // Each distribution of the status, by its name.
+    let distributions = || -> BTreeMap<String, Value> {
+        let (status, reply) = c.admin("GET", "/admin/v1/reconciler", None);
+        assert_eq!(status, 200, "{reply:?}");
+        reply
+            .get("distributions")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| (str_of(d, "rosdistro").to_string(), d.clone()))
+            .collect()
+    };
+    let target_of = |rosdistro: &str| {
+        let distribution = distributions().remove(rosdistro).unwrap();
+        let targets = distribution.get("targets").unwrap().as_array().unwrap();
+        assert_eq!(targets.len(), 1);
+        targets[0].clone()
+    };
+    // The one package of a distribution: its state, version, rebuild
+    // counter and job.
+    let package_of = |rosdistro: &str| {
+        let target = target_of(rosdistro);
+        let package = &target.get("packages").unwrap().as_array().unwrap()[0];
+        format!(
+            "{} {}-{} job {}",
+            str_of(package, "state"),
+            str_of(package, "version"),
+            package.get("revision").unwrap().as_i64().unwrap(),
+            package.get("job_id").unwrap().as_i64().unwrap()
+        )
+    };
+
+    // Each distribution takes its own rosdistro in and builds its own
+    // release into its own repository.
+    assert_eq!(
+        work(),
+        [
+            "archive jazzy",
+            "archive rolling",
+            "build jazzy-ubuntu 1",
+            "build rolling-ubuntu 1",
+            "check jazzy",
+            "check rolling"
+        ]
+    );
+    wait_for_stage(
+        "rolling-apt",
+        "testing",
+        &["ros-rolling-pkg 1.0.0-1resolute"],
+    );
+    wait_for_stage("jazzy-apt", "testing", &["ros-jazzy-pkg 2.0.0-1resolute"]);
+    assert_eq!(
+        stage("rolling-apt", "building"),
+        ["ros-rolling-pkg 1.0.0-1resolute"]
+    );
+    assert_eq!(
+        stage("jazzy-apt", "building"),
+        ["ros-jazzy-pkg 2.0.0-1resolute"]
+    );
+    let status = distributions();
+    assert_eq!(status.keys().collect::<Vec<_>>(), ["jazzy", "rolling"]);
+    assert_eq!(
+        str_of(&status["rolling"], "built_from_commit"),
+        "c0ffee0000000000000000000000000000000001"
+    );
+    assert_eq!(
+        str_of(&status["jazzy"], "built_from_commit"),
+        "c0ffee0000000000000000000000000000000002"
+    );
+    let jazzy_before = package_of("jazzy");
+    assert!(jazzy_before.starts_with("up_to_date 2.0.0-1 job "));
+
+    // A release in one distribution queues no build in the other.
+    released
+        .borrow_mut()
+        .insert("rolling".to_string(), "1.1.0".to_string());
+    let intake = |body: Value| c.admin("POST", "/admin/v1/reconciler/intake", Some(body));
+    let (status, reply) = intake(Value::object([("rosdistro", Value::from("humble"))]));
+    assert_eq!(status, 404, "{reply:?}");
+    let (status, reply) = intake(Value::object([("rosdistro", Value::from("rolling"))]));
+    assert_eq!(status, 200, "{reply:?}");
+    assert_eq!(
+        work(),
+        ["archive rolling", "build rolling-ubuntu 1", "check rolling"]
+    );
+    wait_for_stage(
+        "rolling-apt",
+        "testing",
+        &["ros-rolling-pkg 1.1.0-1resolute"],
+    );
+    assert_eq!(package_of("jazzy"), jazzy_before);
+    assert_eq!(
+        stage("jazzy-apt", "testing"),
+        ["ros-jazzy-pkg 2.0.0-1resolute"]
+    );
+
+    // A rebuild says which distribution, or names a target, which
+    // belongs to one.
+    let rebuild = |body: Vec<(&str, Value)>| {
+        let mut members = vec![("package", Value::from("pkg"))];
+        members.extend(body);
+        c.admin(
+            "POST",
+            "/admin/v1/reconciler/rebuild",
+            Some(Value::object(members)),
+        )
+    };
+    let (status, reply) = rebuild(vec![]);
+    assert_eq!(status, 400, "{reply:?}");
+    assert_eq!(
+        str_of(&reply, "error"),
+        "\"rosdistro\" must say which distribution: jazzy, rolling"
+    );
+    let (status, reply) = rebuild(vec![
+        ("rosdistro", Value::from("jazzy")),
+        ("target", Value::from("rolling-ubuntu")),
+    ]);
+    assert_eq!(status, 404, "{reply:?}");
+    let rolling_before = package_of("rolling");
+    let (status, reply) = rebuild(vec![("rosdistro", Value::from("jazzy"))]);
+    assert_eq!(status, 200, "{reply:?}");
+    assert_eq!(reply.get("targets").unwrap().as_i64(), Some(1));
+    assert_eq!(work(), ["build jazzy-ubuntu 2"]);
+    wait_for_stage("jazzy-apt", "testing", &["ros-jazzy-pkg 2.0.0-2resolute"]);
+    assert_eq!(package_of("rolling"), rolling_before);
+
+    // Main is promoted for one distribution, which the call names.
+    let promote = |body: Vec<(&str, Value)>| {
+        c.admin("POST", "/admin/v1/promotions", Some(Value::object(body)))
+    };
+    let (status, reply) = promote(vec![]);
+    assert_eq!(status, 400, "{reply:?}");
+    let promote_main = |rosdistro: &str, to: Option<i64>| {
+        let mut body = vec![("rosdistro", Value::from(rosdistro))];
+        body.extend(to.map(|to| ("to", Value::Int(to))));
+        let (status, shown) = promote(body.clone());
+        assert_eq!(status, 200, "{shown:?}");
+        assert_eq!(str_of(&shown, "rosdistro"), rosdistro);
+        let targets = shown.get("targets").unwrap().as_array().unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(str_of(&targets[0], "target"), format!("{rosdistro}-ubuntu"));
+        body.push(("mark", Value::from(str_of(&shown, "mark"))));
+        let (status, reply) = promote(body);
+        assert_eq!(status, 200, "{reply:?}");
+        reply.get("record").unwrap().as_i64().unwrap()
+    };
+    let rolling_first = promote_main("rolling", None);
+    assert_eq!(
+        stage("rolling-apt", "main"),
+        ["ros-rolling-pkg 1.1.0-1resolute"]
+    );
+    assert!(stage("jazzy-apt", "main").is_empty());
+    let jazzy_first = promote_main("jazzy", None);
+    assert_eq!(
+        stage("jazzy-apt", "main"),
+        ["ros-jazzy-pkg 2.0.0-2resolute"]
+    );
+    // A record is of one distribution's main.
+    let (status, reply) = promote(vec![
+        ("rosdistro", Value::from("jazzy")),
+        ("to", Value::Int(rolling_first)),
+    ]);
+    assert_eq!(status, 409, "{reply:?}");
+    assert_eq!(
+        str_of(&reply, "error"),
+        format!("record {rolling_first} is of the main of rolling, not of jazzy")
+    );
+    // Rolling goes on and is set back; jazzy's main stays as it is.
+    let (status, reply) = rebuild(vec![("target", Value::from("rolling-ubuntu"))]);
+    assert_eq!(status, 200, "{reply:?}");
+    assert_eq!(work(), ["build rolling-ubuntu 2"]);
+    wait_for_stage(
+        "rolling-apt",
+        "testing",
+        &["ros-rolling-pkg 1.1.0-2resolute"],
+    );
+    promote_main("rolling", None);
+    assert_eq!(
+        stage("rolling-apt", "main"),
+        ["ros-rolling-pkg 1.1.0-2resolute"]
+    );
+    promote_main("rolling", Some(rolling_first));
+    assert_eq!(
+        stage("rolling-apt", "main"),
+        ["ros-rolling-pkg 1.1.0-1resolute"]
+    );
+    assert_eq!(
+        stage("jazzy-apt", "main"),
+        ["ros-jazzy-pkg 2.0.0-2resolute"]
+    );
+    assert_eq!(
+        stage("jazzy-apt", "testing"),
+        ["ros-jazzy-pkg 2.0.0-2resolute"]
+    );
+
+    let rolling_after = package_of("rolling");
+
+    // A hold is on one target, and so on one distribution.
+    let (status, reply) = c.admin(
+        "POST",
+        "/admin/v1/reconciler/targets/jazzy-ubuntu/hold",
+        Some(Value::object([("held", Value::Bool(true))])),
+    );
+    assert_eq!(status, 200, "{reply:?}");
+    let held = |rosdistro: &str| {
+        target_of(rosdistro)
+            .get("testing")
+            .unwrap()
+            .get("held")
+            .unwrap()
+            .as_bool()
+            .unwrap()
+    };
+    assert!(held("jazzy") && !held("rolling"));
+
+    // The site has a document for each distribution, and the overview
+    // lists both, each with its own commit and its own record of main.
+    let document = |name: &'static str| {
+        store.wait_for("the distribution's document", move |store| {
+            store
+                .json(&format!("data/distributions/{name}.json"))
+                .filter(|d| {
+                    d.get("main").is_some_and(|main| !main.is_null())
+                        && d.get("targets").unwrap().as_array().unwrap()[0]
+                            .get("testing")
+                            .unwrap()
+                            .get("held")
+                            .unwrap()
+                            .as_bool()
+                            == Some(name == "jazzy")
+                })
+        })
+    };
+    let jazzy = document("jazzy");
+    let rolling = document("rolling");
+    assert_eq!(
+        jazzy.get("main").unwrap().get("record").unwrap().as_i64(),
+        Some(jazzy_first)
+    );
+    assert_eq!(str_of(rolling.get("main").unwrap(), "kind"), "set_back");
+    for (document, name, commit) in [(&jazzy, "jazzy", 2), (&rolling, "rolling", 1)] {
+        assert_eq!(str_of(document, "name"), name);
+        assert_eq!(
+            str_of(document, "built_from_commit"),
+            format!("c0ffee000000000000000000000000000000000{commit}")
+        );
+        let targets = document.get("targets").unwrap().as_array().unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(str_of(&targets[0], "name"), format!("{name}-ubuntu"));
+        assert_eq!(
+            document.get("packages").unwrap().as_array().unwrap().len(),
+            1
+        );
+    }
+    let overview = store.json("data/overview.json").unwrap();
+    let listed: Vec<&str> = overview
+        .get("distributions")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| str_of(d, "name"))
+        .collect();
+    assert_eq!(listed, ["jazzy", "rolling"]);
+
+    // The tools are shared, so one distribution takes them in at a
+    // time: the second one's tools check is not queued until the first
+    // one's tools are in. Each then has its own release check, which
+    // finds nothing new, so nothing is built.
+    let tools = r#"{"pool": "release", "os": "linux", "arch": "amd64",
+        "job": {"image": "registry.example/tools", "command": ["run"], "timeout_seconds": 60}}"#;
+    for (rosdistro, git) in [("jazzy", &jazzy_git), ("rolling", &rolling_git)] {
+        let mut members = config(
+            rosdistro,
+            git,
+            &format!("{rosdistro}-ubuntu"),
+            &format!("{rosdistro}-apt"),
+        )
+        .as_object()
+        .unwrap()
+        .to_vec();
+        members.push((
+            "tools".to_string(),
+            ci_json::parse(&format!(r#"{{"check": {tools}, "deb": {tools}}}"#)).unwrap(),
+        ));
+        let (status, reply) = configure(Value::Object(members));
+        assert_eq!(status, 200, "{reply:?}");
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (job, parameters) = loop {
+        if let Some(claimed) = claim() {
+            break claimed;
+        }
+        assert!(Instant::now() < deadline, "no tools check was queued");
+        thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(str_of(&parameters, "job"), "tools_check");
+    let first = tools_of(&parameters);
+    let second = if first == "jazzy" { "rolling" } else { "jazzy" };
+    thread::sleep(Duration::from_secs(4));
+    assert!(claim().is_none(), "two distributions took tools in at once");
+    finish_with(job, &[("results.json", NO_TOOLS.as_bytes())]);
+    assert_eq!(
+        work(),
+        [
+            "check jazzy".to_string(),
+            "check rolling".to_string(),
+            format!("tools {second}")
+        ]
+    );
+    assert_eq!(package_of("rolling"), rolling_after);
+
+    // A distribution's settings are removed; what it built stays.
+    let remove = || c.admin("DELETE", "/admin/v1/reconciler/distributions/jazzy", None);
+    assert_eq!(remove().0, 200);
+    assert_eq!(remove().0, 404);
+    assert_eq!(distributions().keys().collect::<Vec<_>>(), ["rolling"]);
+    assert_eq!(
+        stage("jazzy-apt", "main"),
+        ["ros-jazzy-pkg 2.0.0-2resolute"]
+    );
+    // With one distribution left, a call need not name it.
+    let (status, reply) = promote(vec![]);
+    assert_eq!(status, 200, "{reply:?}");
+    assert_eq!(str_of(&reply, "rosdistro"), "rolling");
 }

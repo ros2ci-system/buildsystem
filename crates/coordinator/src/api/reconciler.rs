@@ -770,25 +770,73 @@ struct Progress {
 }
 
 impl Coordinator {
-    fn reconciler_config(&self) -> Result<Option<Config>, String> {
-        let Some(stored) = self.db.reconciler_config().map_err(|e| e.to_string())? else {
-            return Ok(None);
-        };
-        let value = ci_json::parse(&stored).map_err(|e| e.to_string())?;
-        Config::parse(&value).map(Some)
+    /// The settings of every distribution, in the order of their names.
+    fn reconciler_configs(&self) -> Result<Vec<Config>, String> {
+        self.db
+            .reconciler_configs()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|stored| {
+                let value = ci_json::parse(stored).map_err(|e| e.to_string())?;
+                Config::parse(&value)
+            })
+            .collect()
     }
 
-    /// One step of the reconciler. Called every few seconds.
-    pub fn reconcile(&self) -> Result<(), String> {
-        let Some(config) = self.reconciler_config()? else {
-            return Ok(());
-        };
-        if !config.enabled {
-            return Ok(());
+    /// The settings of the distribution a call is about. A call need not
+    /// name the distribution while there is only one.
+    fn distribution_named(&self, name: Option<&str>) -> Result<Config, Reject> {
+        let mut configs = self
+            .reconciler_configs()
+            .map_err(|message| Reject(500, message))?;
+        if configs.is_empty() {
+            return Err(reject(404, "the reconciler is not configured"));
         }
+        match name {
+            Some(name) => configs
+                .into_iter()
+                .find(|config| config.rosdistro == name)
+                .ok_or_else(|| Reject(404, format!("there is no distribution named {name}"))),
+            None if configs.len() == 1 => Ok(configs.remove(0)),
+            None => Err(Reject(
+                400,
+                format!(
+                    "\"rosdistro\" must say which distribution: {}",
+                    configs
+                        .iter()
+                        .map(|config| config.rosdistro.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )),
+        }
+    }
+
+    /// One step of the reconciler. Called every few seconds. Each
+    /// distribution has its own step, and trouble in one does not keep
+    /// the others from theirs.
+    pub fn reconcile(&self) -> Result<(), String> {
+        let configs = self.reconciler_configs()?;
         let _guard = self.reconciling.lock().unwrap_or_else(|e| e.into_inner());
-        self.intake_step(&config)?;
-        let Some((commit, wanted, unresolved)) = self.wanted_packages(&config)? else {
+        let mut trouble = Vec::new();
+        for config in configs.iter().filter(|config| config.enabled) {
+            if let Err(message) = self.reconcile_distribution(config) {
+                trouble.push(match configs.len() {
+                    1 => message,
+                    _ => format!("{}: {message}", config.rosdistro),
+                });
+            }
+        }
+        match trouble.is_empty() {
+            true => Ok(()),
+            false => Err(trouble.join("; ")),
+        }
+    }
+
+    /// One step for one distribution.
+    fn reconcile_distribution(&self, config: &Config) -> Result<(), String> {
+        self.intake_step(config)?;
+        let Some((commit, wanted, unresolved)) = self.wanted_packages(config)? else {
             return Ok(());
         };
         let mut done = Done::default();
@@ -800,13 +848,7 @@ impl Coordinator {
         let (mine_before, all_before) = (Db::thread_use(), self.db.total_use());
         let mut progress = Vec::new();
         for target in &config.targets {
-            progress.push(self.finished_builds(
-                &config,
-                target,
-                &wanted,
-                &unresolved,
-                &mut done,
-            )?);
+            progress.push(self.finished_builds(config, target, &wanted, &unresolved, &mut done)?);
         }
         let published = Instant::now();
         let repositories: BTreeSet<&str> = config
@@ -833,7 +875,7 @@ impl Coordinator {
             // queued.
             let distribution = OnceCell::new();
             waiting.push(self.queue_builds(
-                &config,
+                config,
                 target,
                 &commit,
                 progress,
@@ -846,7 +888,7 @@ impl Coordinator {
         for (target, waiting) in config.targets.iter().zip(waiting) {
             let stage = stages.get(&target.name).cloned().unwrap_or_default();
             self.promote_testing(
-                &config,
+                config,
                 target,
                 &wanted,
                 &unresolved,
@@ -865,7 +907,8 @@ impl Coordinator {
         }
         if done.published + done.failed + done.queued > 0 {
             eprintln!(
-                "reconciler: step: published {} builds in {} ms, {} failed, wrote {} indexes in {} ms, queued {} builds in {} ms",
+                "reconciler: {}: step: published {} builds in {} ms, {} failed, wrote {} indexes in {} ms, queued {} builds in {} ms",
+                config.rosdistro,
                 done.published,
                 (published - started).as_millis(),
                 done.failed,
@@ -937,7 +980,10 @@ impl Coordinator {
         let err = |e: ci_postgres::Error| e.to_string();
         let with_tools = config.tools_check.is_some();
         let tools = match with_tools {
-            true => self.db.latest_intake_of(true).map_err(err)?,
+            true => self
+                .db
+                .latest_intake_of(&config.rosdistro, true)
+                .map_err(err)?,
             false => None,
         };
         match &tools {
@@ -949,7 +995,10 @@ impl Coordinator {
             }
             _ => {}
         }
-        let releases = self.db.latest_intake_of(false).map_err(err)?;
+        let releases = self
+            .db
+            .latest_intake_of(&config.rosdistro, false)
+            .map_err(err)?;
         match &releases {
             Some(intake) if intake.state == "checking" => {
                 return self.intake_checked(config, intake)
@@ -975,11 +1024,25 @@ impl Coordinator {
             true => tools,
             false => releases,
         };
-        let asked = self.db.take_intake_request().map_err(err)?;
+        // The tools are shared by the distributions, so one distribution
+        // takes them in at a time; the next then finds them archived. It
+        // looks again at its next step, with what it was asked kept.
+        if with_tools
+            && self
+                .db
+                .tools_intake_elsewhere(&config.rosdistro)
+                .map_err(err)?
+        {
+            return Ok(());
+        }
+        let asked = self
+            .db
+            .take_intake_request(&config.rosdistro)
+            .map_err(err)?;
         if !asked
             && !self
                 .db
-                .reconciler_poll_due(config.poll_seconds)
+                .reconciler_poll_due(&config.rosdistro, config.poll_seconds)
                 .map_err(err)?
         {
             return Ok(());
@@ -1071,9 +1134,12 @@ impl Coordinator {
         );
         let job_id = self.submit_internal(place, &description)?;
         self.db
-            .start_intake(commit, job_id, true)
+            .start_intake(&config.rosdistro, commit, job_id, true)
             .map_err(|e| e.to_string())?;
-        eprintln!("reconciler: rosdistro commit {commit}: tools check is job {job_id}");
+        eprintln!(
+            "reconciler: {}: rosdistro commit {commit}: tools check is job {job_id}",
+            config.rosdistro
+        );
         Ok(())
     }
 
@@ -1210,9 +1276,12 @@ impl Coordinator {
         let description = job_with(&config.check.job, parameters, None);
         let job_id = self.submit_internal(&config.check, &description)?;
         self.db
-            .start_intake(commit, job_id, false)
+            .start_intake(&config.rosdistro, commit, job_id, false)
             .map_err(|e| e.to_string())?;
-        eprintln!("reconciler: rosdistro commit {commit}: release check is job {job_id}");
+        eprintln!(
+            "reconciler: {}: rosdistro commit {commit}: release check is job {job_id}",
+            config.rosdistro
+        );
         Ok(())
     }
 
@@ -1419,9 +1488,12 @@ impl Coordinator {
         config: &Config,
     ) -> Result<Option<(String, WantedPackages, Vec<Unresolved>)>, String> {
         let err = |e: ci_postgres::Error| e.to_string();
-        let releases = self.db.last_done_intake().map_err(err)?;
+        let releases = self.db.last_done_intake(&config.rosdistro).map_err(err)?;
         let tools = match config.tools_check {
-            Some(_) => self.db.last_done_tools_intake().map_err(err)?,
+            Some(_) => self
+                .db
+                .last_done_tools_intake(&config.rosdistro)
+                .map_err(err)?,
             None => None,
         };
         let parsed = |intake: &Option<Intake>| match intake {
@@ -2494,6 +2566,9 @@ impl Coordinator {
     ) -> Result<Response, Reject> {
         let body = read_json(request)?;
         let config = Config::parse(&body).map_err(|message| Reject(400, message))?;
+        if !super::is_label(&config.rosdistro) {
+            return Err(reject(400, "\"rosdistro\" must be a short lower-case name"));
+        }
         for target in &config.targets {
             if self.db.repository(&target.repository)?.is_none() {
                 return Err(Reject(
@@ -2505,7 +2580,44 @@ impl Coordinator {
                 ));
             }
         }
-        self.db.set_reconciler_config(&body.to_json())?;
+        // A target and a repository belong to one distribution: a
+        // package's builds are kept by target, and a repository's stages
+        // list one build of each package. No step runs meanwhile.
+        let _guard = self.reconciling.lock().unwrap_or_else(|e| e.into_inner());
+        let others = self
+            .reconciler_configs()
+            .map_err(|message| Reject(500, message))?;
+        for other in others
+            .iter()
+            .filter(|other| other.rosdistro != config.rosdistro)
+        {
+            for target in &config.targets {
+                if other.targets.iter().any(|t| t.name == target.name) {
+                    return Err(Reject(
+                        400,
+                        format!(
+                            "{} has a target named {} already",
+                            other.rosdistro, target.name
+                        ),
+                    ));
+                }
+                if other
+                    .targets
+                    .iter()
+                    .any(|t| t.repository == target.repository)
+                {
+                    return Err(Reject(
+                        400,
+                        format!(
+                            "target {}: the repository {} holds the packages of {}",
+                            target.name, target.repository, other.rosdistro
+                        ),
+                    ));
+                }
+            }
+        }
+        self.db
+            .set_reconciler_config(&config.rosdistro, &body.to_json())?;
         did(
             admin,
             format_args!(
@@ -2520,14 +2632,33 @@ impl Coordinator {
         Ok(json_ok(Value::object([("configured", Value::Bool(true))])))
     }
 
-    /// Where everything stands: the last intake and every package of
-    /// every target.
+    /// Where everything stands: for each distribution, the last intake
+    /// and every package of every target.
     pub(super) fn reconciler_status(&self) -> Result<Response, Reject> {
-        let config = self
-            .reconciler_config()
-            .map_err(|message| Reject(500, message))?
-            .ok_or_else(|| reject(404, "the reconciler is not configured"))?;
-        let intake = match self.db.latest_intake()? {
+        let configs = self
+            .reconciler_configs()
+            .map_err(|message| Reject(500, message))?;
+        if configs.is_empty() {
+            return Err(reject(404, "the reconciler is not configured"));
+        }
+        let distributions = configs
+            .iter()
+            .map(|config| self.distribution_status(config))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json_ok(Value::object([
+            (
+                "last_step_milliseconds",
+                Value::Int(
+                    self.reconcile_millis
+                        .load(std::sync::atomic::Ordering::Relaxed) as i64,
+                ),
+            ),
+            ("distributions", Value::Array(distributions)),
+        ])))
+    }
+
+    fn distribution_status(&self, config: &Config) -> Result<Value, Reject> {
+        let intake = match self.db.latest_intake(&config.rosdistro)? {
             Some(intake) => {
                 let detail = ci_json::parse(&intake.detail).unwrap_or(Value::Null);
                 Value::object([
@@ -2547,7 +2678,7 @@ impl Coordinator {
         };
         let built_from = self
             .db
-            .last_done_intake()?
+            .last_done_intake(&config.rosdistro)?
             .map_or(Value::Null, |intake| Value::from(intake.commit));
         let stages = self.db.target_stages()?;
         let mut targets = Vec::new();
@@ -2608,26 +2739,18 @@ impl Coordinator {
                 ),
             ]));
         }
-        Ok(json_ok(Value::object([
+        Ok(Value::object([
             ("enabled", Value::Bool(config.enabled)),
-            ("rosdistro", Value::from(config.rosdistro)),
+            ("rosdistro", Value::from(config.rosdistro.as_str())),
             ("intake", intake),
             ("built_from_commit", built_from),
-            (
-                "last_step_milliseconds",
-                Value::Int(
-                    self.reconcile_millis
-                        .load(std::sync::atomic::Ordering::Relaxed) as i64,
-                ),
-            ),
             ("targets", Value::Array(targets)),
-        ])))
+        ]))
     }
 
-    /// What the site shows of the distribution the reconciler follows:
+    /// What the site shows of each distribution the reconciler follows:
     /// its name, a summary for the overview, and the whole document with
-    /// every package on every target. `None` when the reconciler has no
-    /// settings.
+    /// every package on every target.
     ///
     /// In the whole document a package is a name and one entry for each
     /// target, in the order of `targets`. An entry is `null` when the
@@ -2636,12 +2759,16 @@ impl Coordinator {
     /// testing and main stages list. A stage's value is `null` when it
     /// does not list the package and `1` when it lists the same build
     /// as the stage before it.
-    pub(super) fn distribution_documents(&self) -> Result<Option<(String, Value, Value)>, String> {
+    pub(super) fn distribution_documents(&self) -> Result<Vec<(String, Value, Value)>, String> {
+        self.reconciler_configs()?
+            .iter()
+            .map(|config| self.distribution_document(config))
+            .collect()
+    }
+
+    fn distribution_document(&self, config: &Config) -> Result<(String, Value, Value), String> {
         let err = |e: ci_postgres::Error| e.to_string();
-        let Some(config) = self.reconciler_config()? else {
-            return Ok(None);
-        };
-        let intake = match self.db.latest_intake().map_err(err)? {
+        let intake = match self.db.latest_intake(&config.rosdistro).map_err(err)? {
             Some(intake) => {
                 let detail = ci_json::parse(&intake.detail).unwrap_or(Value::Null);
                 Value::object([
@@ -2656,15 +2783,13 @@ impl Coordinator {
         };
         let built_from = self
             .db
-            .last_done_intake()
+            .last_done_intake(&config.rosdistro)
             .map_err(err)?
             .map_or(Value::Null, |intake| Value::from(intake.commit));
         let main = self
             .db
-            .promotions(Stage::Main, 20)
+            .last_promotion(Stage::Main, &config.rosdistro)
             .map_err(err)?
-            .into_iter()
-            .find(|record| record.rosdistro == config.rosdistro)
             .map_or(Value::Null, |record| {
                 Value::object([
                     ("record", Value::Int(record.id)),
@@ -2799,11 +2924,7 @@ impl Coordinator {
         let summary = Value::object(head(summaries));
         let mut whole = head(targets);
         whole.push(("packages", Value::Array(packages)));
-        Ok(Some((
-            config.rosdistro.clone(),
-            summary,
-            Value::object(whole),
-        )))
+        Ok((config.rosdistro.clone(), summary, Value::object(whole)))
     }
 
     /// Makes the published build of a package count as out of date, so
@@ -2816,13 +2937,37 @@ impl Coordinator {
         let body = read_json(request)?;
         let package = str_field(&body, "package")?;
         let target = body.get("target").and_then(Value::as_str);
-        let changed = self.db.mark_package_stale(package, target)?;
+        let rosdistro = body.get("rosdistro").and_then(Value::as_str);
+        // A target says which distribution; without one it is the
+        // package on every target of the distribution that is named.
+        let configs = self
+            .reconciler_configs()
+            .map_err(|message| Reject(500, message))?;
+        let config = match target {
+            Some(target) => configs
+                .into_iter()
+                .find(|config| {
+                    config.targets.iter().any(|t| t.name == target)
+                        && rosdistro.is_none_or(|name| name == config.rosdistro)
+                })
+                .ok_or_else(|| reject(404, "no such target"))?,
+            None => self.distribution_named(rosdistro)?,
+        };
+        let mut changed = 0;
+        for name in config.targets.iter().map(|t| t.name.as_str()) {
+            if target.is_none_or(|target| target == name) {
+                changed += self.db.mark_package_stale(package, Some(name))?;
+            }
+        }
         if changed == 0 {
             return Err(reject(404, "no published build of that package"));
         }
         did(
             admin,
-            format_args!("asked for a rebuild of {package} on {changed} target(s)"),
+            format_args!(
+                "asked for a rebuild of {package} of {} on {changed} target(s)",
+                config.rosdistro
+            ),
         );
         Ok(json_ok(Value::object([(
             "targets",
@@ -2838,10 +2983,7 @@ impl Coordinator {
         request: &mut Request<'_>,
     ) -> Result<Response, Reject> {
         let body = read_json(request)?;
-        let config = self
-            .reconciler_config()
-            .map_err(|message| Reject(500, message))?
-            .ok_or_else(|| reject(404, "the reconciler is not configured"))?;
+        let config = self.distribution_named(body.get("rosdistro").and_then(Value::as_str))?;
         let places: Vec<StagePlace> = config
             .targets
             .iter()
@@ -2873,13 +3015,15 @@ impl Coordinator {
         if reason.len() > 500 || reason.chars().any(char::is_control) {
             return Err(reject(400, "\"reason\" must be a line of text"));
         }
-        let config = self
-            .reconciler_config()
-            .map_err(|message| Reject(500, message))?
-            .ok_or_else(|| reject(404, "the reconciler is not configured"))?;
-        if !config.targets.iter().any(|t| t.name == target) {
+        let configs = self
+            .reconciler_configs()
+            .map_err(|message| Reject(500, message))?;
+        let Some(config) = configs
+            .iter()
+            .find(|config| config.targets.iter().any(|t| t.name == target))
+        else {
             return Err(reject(404, "no such target"));
-        }
+        };
         self.db.hold_target_stage(
             target,
             held,
@@ -2889,22 +3033,56 @@ impl Coordinator {
         did(
             admin,
             format_args!(
-                "{} the testing stage of {target}",
-                if held { "holds" } else { "no longer holds" }
+                "{} the testing stage of {target} of {}",
+                if held { "holds" } else { "no longer holds" },
+                config.rosdistro
             ),
         );
         Ok(json_ok(Value::object([("held", Value::Bool(held))])))
     }
 
-    /// Makes the reconciler look at the rosdistro again now, and take
-    /// its commit in again even if it is the one it last looked at.
-    pub(super) fn retry_intake(&self, admin: &str) -> Result<Response, Reject> {
-        self.db.ask_for_intake()?;
+    /// Makes the reconciler look at a distribution's rosdistro again
+    /// now, and take its commit in again even if it is the one it last
+    /// looked at. Without a distribution named, it is every one.
+    pub(super) fn retry_intake(
+        &self,
+        admin: &str,
+        request: &mut Request<'_>,
+    ) -> Result<Response, Reject> {
+        // The call had no body before it could name a distribution.
+        let body = read_json(request).unwrap_or(Value::Null);
+        let rosdistro = body.get("rosdistro").and_then(Value::as_str);
+        if self.db.ask_for_intake(rosdistro)? == 0 {
+            return Err(match rosdistro {
+                Some(name) => Reject(404, format!("there is no distribution named {name}")),
+                None => reject(404, "the reconciler is not configured"),
+            });
+        }
         did(
             admin,
-            format_args!("asked the reconciler to take the rosdistro in again"),
+            format_args!(
+                "asked the reconciler to take the rosdistro of {} in again",
+                rosdistro.unwrap_or("every distribution")
+            ),
         );
         Ok(json_ok(Value::object([("asked", Value::Bool(true))])))
+    }
+
+    /// Removes a distribution's settings, so that the reconciler leaves
+    /// it alone. Its repositories, its builds and its records stay.
+    pub(super) fn remove_distribution(&self, admin: &str, name: &str) -> Result<Response, Reject> {
+        let _guard = self.reconciling.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.db.remove_reconciler_config(name)? {
+            return Err(Reject(
+                404,
+                format!("there is no distribution named {name}"),
+            ));
+        }
+        did(
+            admin,
+            format_args!("removed the reconciler's settings for {name}"),
+        );
+        Ok(json_ok(Value::object([("removed", Value::Bool(true))])))
     }
 }
 

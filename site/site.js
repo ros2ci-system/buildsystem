@@ -434,23 +434,23 @@ function targetRows(distribution, controls) {
       el('td', { class: 'wrap', text: target.testing.status || 'not promoted yet' }),
       controls ? el('td', {}, target.testing.held
         ? button('Release testing', 'small', () => ask({
-          title: `Release testing on ${target.name}`,
+          title: `Release testing on ${target.name} of ${distribution.name}`,
           text: 'Testing follows the builds of this target again.',
           need: 'operator', confirm: 'Release testing',
           run: async (token) => {
             await call(token, 'POST', `/admin/v1/reconciler/targets/${encodeURIComponent(target.name)}/hold`, { held: false });
-            return `Testing on ${target.name} is released.`;
+            return `Testing on ${target.name} of ${distribution.name} is released.`;
           },
         }))
         : button('Hold testing', 'small', () => ask({
-          title: `Hold testing on ${target.name}`,
+          title: `Hold testing on ${target.name} of ${distribution.name}`,
           text: 'Nothing is promoted to the testing stage of this target until it is released. Builds go on.',
           need: 'operator', confirm: 'Hold testing',
           fields: [{ name: 'reason', label: 'Why', type: 'text', help: 'Shown beside the target.' }],
           run: async (token, values) => {
             await call(token, 'POST', `/admin/v1/reconciler/targets/${encodeURIComponent(target.name)}/hold`,
               { held: true, reason: values.reason.trim() });
-            return `Testing on ${target.name} is held.`;
+            return `Testing on ${target.name} of ${distribution.name} is held.`;
           },
         }))) : null);
   });
@@ -499,7 +499,8 @@ function readingPanel(distribution, redraw) {
   el('p', { class: 'note', text: 'The index of each repository is signed; the packages are not signed one by one. dnf is set up accordingly.' })));
 }
 
-const TARGET_HEADINGS = ['Target',
+// Made anew for each table: a heading cell is in one table only.
+const targetHeadings = () => ['Target',
   ...['Up to date', 'Building', 'Queued', 'Failed', 'Blocked', 'Not built here'].map((text) => el('th', { scope: 'col', class: 'n', text })),
   'Testing stage'];
 
@@ -535,12 +536,7 @@ async function home() {
       tile('system.html', 'System', o.problems ? plural(o.problems, 'problem', 'problems') : 'No problems',
         o.problems ? 'see what is wrong' : 'coordinator, database and workers', o.problems > 0)),
   ];
-  for (const distribution of o.distributions) {
-    parts.push(el('section', { class: 'panel' },
-      distributionHead(distribution, el('h2', {},
-        el('a', { href: `distribution.html?name=${encodeURIComponent(distribution.name)}`, text: distribution.name }))),
-      table(TARGET_HEADINGS, targetRows(distribution))));
-  }
+  parts.push(...distributionPanels(o.distributions));
   if (jobs) {
     const recent = [...jobs.value.running, ...jobs.value.finished]
       .filter((job) => jobKind(job.summary) !== 'package build').slice(0, 10);
@@ -552,16 +548,33 @@ async function home() {
   return parts;
 }
 
+// Every distribution, each with its targets and a way to its own page.
+function distributionPanels(distributions) {
+  return distributions.map((distribution) => el('section', { class: 'panel' },
+    distributionHead(distribution, el('h2', {},
+      el('a', { href: `distribution.html?name=${encodeURIComponent(distribution.name)}`, text: distribution.name }),
+      distribution.enabled === false ? el('span', { class: 'quiet', text: ' (switched off)' }) : null)),
+    table(targetHeadings(), targetRows(distribution))));
+}
+
+async function distributions() {
+  const overview = await fetchJson('data/overview.json');
+  const listed = overview ? overview.value.distributions : [];
+  if (!listed.length) return [el('h1', { text: 'Distributions' }), el('p', { class: 'note', text: 'No distribution is being built.' })];
+  return [
+    el('h1', { text: 'Distributions' }),
+    el('p', { class: 'quiet', text: `${plural(listed.length, 'distribution is', 'distributions are')} built here. Each has its own rosdistro, targets, repositories and main.` }),
+    ...distributionPanels(listed),
+  ];
+}
+
 // What the distribution page remembers between refreshes.
 const distributionView = { filter: 'all', search: '', page: 0, picked: null, written: null, parts: null };
 
 async function distribution() {
-  let name = query.get('name');
-  if (!name) {
-    const overview = await fetchJson('data/overview.json');
-    name = overview && overview.value.distributions.length ? overview.value.distributions[0].name : null;
-    if (!name) return [el('h1', { text: 'Distributions' }), el('p', { class: 'note', text: 'No distribution is being built.' })];
-  }
+  // Without a name there is nothing to say which one: the list.
+  const name = query.get('name');
+  if (!name) return distributions();
   const fetched = await fetchJson(`data/distributions/${encodeURIComponent(name)}.json`);
   if (!fetched) return [el('h1', { text: name }), el('p', { class: 'note', text: 'Nothing is published about this distribution.' })];
   const d = fetched.value;
@@ -609,17 +622,17 @@ async function distribution() {
       reply.targets.map((target) => el('tr', {}, el('td', { text: target.target }),
         [target.added, target.updated, target.removed].map((lines) => el('td', { class: 'n', text: count(lines.length) }))))),
     el('p', { class: 'note-plain', text: reply.changes
-      ? 'Main changes on every target together. If testing or main changes before you confirm, the request is refused and the difference must be looked at again.'
-      : 'Nothing would change: main already lists exactly that.' }));
+      ? `Main of ${d.name} changes on every target of ${d.name} together, and on no other distribution. If testing or main changes before you confirm, the request is refused and the difference must be looked at again.`
+      : `Nothing would change: main of ${d.name} already lists exactly that.` }));
   const promote = (title, text, fields, to) => ask({
     title, text, need: 'admin', confirm: 'Show what would change', fields,
     run: async (token, values) => {
-      const target = to ? { to: values.record } : {};
+      const target = to ? { rosdistro: d.name, to: values.record } : { rosdistro: d.name };
       if (to && !Number.isInteger(values.record)) throw new Error('Give the number of a record of main.');
       const shown = await call(token, 'POST', '/admin/v1/promotions', target);
       return {
         more: difference(shown),
-        confirm: to ? 'Set main back' : 'Promote main',
+        confirm: to ? `Set main of ${d.name} back` : `Promote main of ${d.name}`,
         run: async () => {
           const reply = await call(token, 'POST', '/admin/v1/promotions', { ...target, mark: shown.mark });
           return `Main of ${d.name} ${to ? `set back to record ${values.record}` : 'promoted'}: record ${reply.record}.`;
@@ -629,25 +642,25 @@ async function distribution() {
   });
   const controls = control.api ? el('div', { class: 'filters' },
     button('Take rosdistro in again', '', () => ask({
-      title: 'Take the rosdistro in again now',
-      text: 'The reconciler reads the rosdistro again, even if its commit has not changed, and builds what is missing.',
+      title: `Take the rosdistro of ${d.name} in again now`,
+      text: `The reconciler reads the rosdistro of ${d.name} again, even if its commit has not changed, and builds what is missing. Other distributions are left alone.`,
       need: 'operator', confirm: 'Take in',
       run: async (token) => {
-        await call(token, 'POST', '/admin/v1/reconciler/intake', {});
-        return 'The reconciler is taking the rosdistro in again.';
+        await call(token, 'POST', '/admin/v1/reconciler/intake', { rosdistro: d.name });
+        return `The reconciler is taking the rosdistro of ${d.name} in again.`;
       },
     })),
-    button('Set main back', '', () => promote('Set main back to an earlier record',
-      'Main lists again what it listed at that record, on every target. The builds of the last records of main are kept for this.',
-      [{ name: 'record', label: 'Record of main', type: 'number', help: d.main ? `Main is at record ${d.main.record} now.` : '' }], true)),
-    button('Promote testing to main', 'primary', () => promote('Promote testing to main',
-      'Main will list what testing lists now, on every target. The difference is shown before anything changes.', [], false))) : null;
+    button('Set main back', '', () => promote(`Set main of ${d.name} back to an earlier record`,
+      `Main of ${d.name} lists again what it listed at that record, on every target of ${d.name}. The builds of the last records of main are kept for this.`,
+      [{ name: 'record', label: `Record of main of ${d.name}`, type: 'number', help: d.main ? `Main of ${d.name} is at record ${d.main.record} now.` : '' }], true)),
+    button('Promote testing to main', 'primary', () => promote(`Promote testing to main of ${d.name}`,
+      `Main of ${d.name} will list what testing lists now, on every target of ${d.name}. The difference is shown before anything changes.`, [], false))) : null;
   const parts = [
     distributionHead(d, el('h1', { text: d.name })),
     controls,
     ...controlParts(),
     el('section', { class: 'panel' }, el('h2', { text: 'Targets' }),
-      table(control.api ? [...TARGET_HEADINGS, 'Control'] : TARGET_HEADINGS, targetRows(d, control.api))),
+      table(control.api ? [...targetHeadings(), 'Control'] : targetHeadings(), targetRows(d, control.api))),
     readingPanel(d, redraw),
   ];
   if (picked) {
@@ -660,12 +673,12 @@ async function distribution() {
             text: `Documentation of ${documented[picked[0]]}`,
           }) : null,
           control.api ? button('Rebuild this package', '', () => ask({
-            title: `Rebuild ${picked[0]} and everything that depends on it, on all targets`,
-            text: 'The package is built again on every target, and then each package that depends on it, in order.',
+            title: `Rebuild ${picked[0]} of ${d.name} and everything that depends on it, on all targets of ${d.name}`,
+            text: `The package is built again on every target of ${d.name}, and then each package that depends on it, in order. Other distributions are left alone.`,
             need: 'operator', confirm: 'Rebuild',
             run: async (token) => {
-              const reply = await call(token, 'POST', '/admin/v1/reconciler/rebuild', { package: picked[0] });
-              return `Rebuild of ${picked[0]} asked for on ${plural(reply.targets, 'target', 'targets')}.`;
+              const reply = await call(token, 'POST', '/admin/v1/reconciler/rebuild', { package: picked[0], rosdistro: d.name });
+              return `Rebuild of ${picked[0]} of ${d.name} asked for on ${plural(reply.targets, 'target', 'targets')}.`;
             },
           })) : null,
           button('Close', '', () => { view.picked = null; redraw(); }))),
@@ -1457,7 +1470,7 @@ async function submit() {
   return parts;
 }
 
-const pages = { index: home, distribution, jobs, job, workers, system, worker, submit };
+const pages = { index: home, distributions, distribution, jobs, job, workers, system, worker, submit };
 let drawing = false;
 let refreshSeconds = ['system', 'workers'].includes(document.body.dataset.page) ? HEALTH_REFRESH_SECONDS : REFRESH_SECONDS;
 let timer = null;

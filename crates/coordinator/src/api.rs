@@ -843,7 +843,10 @@ impl Coordinator {
             ("POST", ["admin", "v1", "reconciler", "rebuild"]) => {
                 self.rebuild_package(admin, request)
             }
-            ("POST", ["admin", "v1", "reconciler", "intake"]) => self.retry_intake(admin),
+            ("POST", ["admin", "v1", "reconciler", "intake"]) => self.retry_intake(admin, request),
+            ("DELETE", ["admin", "v1", "reconciler", "distributions", name]) => {
+                self.remove_distribution(admin, name)
+            }
             ("POST", ["admin", "v1", "archive"]) => self.archive_release(admin, request),
             ("GET", ["admin", "v1", "archive", rosdistro]) => self.archived_releases(rosdistro),
             ("POST", ["admin", "v1", "repositories"]) => self.create_repository(admin, request),

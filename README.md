@@ -253,11 +253,13 @@ ci-admin promote --to 12        # sets main back to what record 12 left
   build was queued. The reconciler records it; `ci-admin publish` takes
   it as `--built-against`. A build that does not say is never promoted.
 - **Main.** `ci-admin promote` makes main list what testing lists, on
-  every target of the distribution together. It shows what would be
+  every target of a distribution together, and on no other
+  distribution's; `--rosdistro` says which when there are several. It shows what would be
   added, updated and removed, and does it only when told to, and only if
   neither testing nor main changed since it was shown. Each promotion is
   recorded with who made it and the list it left. `--to` sets main back
-  to an earlier record, which is itself recorded.
+  to an earlier record, which is itself recorded. A record is of one
+  distribution's main, and another's cannot be set back to it.
 
 - **The rebuild counter.** `next-revision` hands out 1 for the first build
   of a version of a package and one more each time after. The build is
@@ -421,6 +423,21 @@ ci-admin reconcile-status
 ci-admin rebuild --package rcutils
 ```
 
+- **Several distributions.** The settings are for one distribution,
+  which they name; a second file with another name adds a distribution,
+  and one with the same name replaces that distribution's settings.
+  Each distribution has its own rosdistro, intakes, targets and
+  repositories, and its own main. A target and a repository belong to
+  one distribution, and settings that name another's are refused. A
+  step takes each distribution in turn, and trouble in one does not
+  keep the others from theirs. `reconcile-now`, `rebuild` and `promote`
+  take `--rosdistro`; with more than one distribution `rebuild` and
+  `promote` must be told which, and `reconcile-now` without it means
+  every one. `reconcile-status` shows each, or the one named.
+  `ci-admin remove-distribution <name>` removes a distribution's
+  settings and leaves its repositories, builds and records. The tools
+  are shared: one distribution takes them in at a time, and a tool is
+  built once for all.
 - **Intake.** It asks the rosdistro's git server which commit the branch
   is at. For a new commit it runs the release check as a job, and then a
   source archive job for each new release. Builds go on from the last
@@ -644,7 +661,8 @@ ci-coordinator ... --publish-url https://store.example/bucket/folder \
   store that fails, or a coordinator that stops, delays publishing and
   loses none of it. Given a `--publish-url` it has not published to
   before, the coordinator publishes every job again.
-- **The pages** are `index.html`, `distribution.html?name=<name>`,
+- **The pages** are `index.html`, `distributions.html`, which lists
+  each distribution with its targets, `distribution.html?name=<name>`,
   `jobs.html`, `job.html?id=<id>`, `workers.html`, `worker.html?machine=<name>`,
   `system.html` and `submit.html`. They are plain files
   with relative addresses, so they work from any folder of any static
@@ -1195,6 +1213,25 @@ A repository from the commit before stages, with 1,000 builds, was
 upgraded in place: the same 3,400 files, the same package lists in the
 building stage, testing filled by the reconciler's first step, and the
 old files removed once nothing listed them.
+
+Several distributions were tested on 2026-12-11 with the 2,000 packages
+split across two, 1,000 each from different seeds, on the same five
+targets each (ten targets, six repositories) and 100 stand-in workers
+that both distributions share. `ci-scale run` takes each as
+`--distribution <name>=<file>` and serves its rosdistro at
+`/<name>/rosdistro.git`.
+
+| Step | Result |
+|---|---|
+| Full build of both from nothing | 10,000 builds, 5,000 for each, in 7 min; both were built at the same time |
+| What each repository holds | 1,000 packages for each architecture in building and in testing, and no file of the other distribution among 34,000 |
+| New version of the lowest package of one | 4,800 rebuilds in 5 min 40 s, all of that distribution: the 960 packages `ci-scale bump` named, on its five targets. No job was queued for the other, and none of its package rows changed |
+| `ci-admin promote` without `--rosdistro` | Refused: it must say which distribution |
+| `ci-admin promote --rosdistro rolling` | 5,000 builds into main on that distribution's five targets; the other's main stayed empty |
+| Coordinator | 82 s of processor time and 232 MB for the full build; the longest step queued 480 builds in 5.7 s |
+
+The machine was swapping throughout, so the times say only that two
+distributions cost no more than one of the same total size.
 
 Publishing was tested with the same distribution on 2026-12-07, into a
 Garage store on the same machine: the build from nothing and a mass rebuild

@@ -438,6 +438,17 @@ const MIGRATIONS: &[&str] = &[
     // release check runs with tools that are built from them.
     "ALTER TABLE intakes ADD COLUMN kind text NOT NULL DEFAULT 'releases'
         CHECK (kind IN ('releases', 'tools'));",
+    // 19: several distributions. The reconciler has settings for each
+    // distribution, by its name, and an intake is of one distribution.
+    // What there was belongs to the one distribution there was.
+    "ALTER TABLE reconciler ADD COLUMN rosdistro text;
+    UPDATE reconciler SET rosdistro = config::jsonb ->> 'rosdistro';
+    ALTER TABLE reconciler DROP COLUMN id;
+    ALTER TABLE reconciler ADD PRIMARY KEY (rosdistro);
+    ALTER TABLE intakes ADD COLUMN rosdistro text NOT NULL DEFAULT '';
+    UPDATE intakes SET rosdistro = (SELECT rosdistro FROM reconciler LIMIT 1)
+        WHERE EXISTS (SELECT 1 FROM reconciler);
+    CREATE INDEX intakes_of ON intakes (rosdistro, kind, id);",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -2026,6 +2037,26 @@ impl Db {
         })
     }
 
+    /// The last promotion of a stage for a distribution.
+    pub fn last_promotion(
+        &self,
+        stage: Stage,
+        rosdistro: &str,
+    ) -> Result<Option<Promotion>, Error> {
+        self.with(|c| {
+            c.query(
+                &format!(
+                    "{PROMOTION_SELECT} WHERE r.stage = $1 AND r.rosdistro = $2
+                     ORDER BY r.id DESC LIMIT 1"
+                ),
+                &[stage.as_str().into(), rosdistro.into()],
+            )?
+            .first()
+            .map(promotion_from_row)
+            .transpose()
+        })
+    }
+
     pub fn promotion(&self, id: i64) -> Result<Option<Promotion>, Error> {
         self.with(|c| {
             c.query(&format!("{PROMOTION_SELECT} WHERE r.id = $1"), &[id.into()])?
@@ -2263,72 +2294,88 @@ impl Db {
         })
     }
 
-    pub fn reconciler_config(&self) -> Result<Option<String>, Error> {
+    /// The reconciler's settings for every distribution, in the order
+    /// of their names.
+    pub fn reconciler_configs(&self) -> Result<Vec<String>, Error> {
         self.with(|c| {
-            c.query("SELECT config FROM reconciler WHERE id = 1", &[])?
-                .first()
+            c.query("SELECT config FROM reconciler ORDER BY rosdistro", &[])?
+                .iter()
                 .map(|row| row.text(0).map(str::to_string))
-                .transpose()
+                .collect()
         })
     }
 
-    /// Stores the reconciler's settings, and makes it look at the
-    /// rosdistro at once.
-    pub fn set_reconciler_config(&self, config: &str) -> Result<(), Error> {
+    /// Stores the reconciler's settings for a distribution, and makes it
+    /// look at the distribution's rosdistro at once.
+    pub fn set_reconciler_config(&self, rosdistro: &str, config: &str) -> Result<(), Error> {
         self.with(|c| {
             c.execute(
-                "INSERT INTO reconciler (id, config) VALUES (1, $1)
-                 ON CONFLICT (id) DO UPDATE SET config = excluded.config, polled_at = NULL",
-                &[config.into()],
+                "INSERT INTO reconciler (rosdistro, config) VALUES ($1, $2)
+                 ON CONFLICT (rosdistro)
+                 DO UPDATE SET config = excluded.config, polled_at = NULL",
+                &[rosdistro.into(), config.into()],
             )
             .map(|_| ())
         })
     }
 
-    /// Whether it is time to ask the rosdistro for its commit again. If
-    /// it is, the time of asking is recorded.
-    pub fn reconciler_poll_due(&self, seconds: i64) -> Result<bool, Error> {
+    /// Removes the reconciler's settings for a distribution. Whether
+    /// there were any.
+    pub fn remove_reconciler_config(&self, rosdistro: &str) -> Result<bool, Error> {
+        self.with(|c| {
+            Ok(c.execute(
+                "DELETE FROM reconciler WHERE rosdistro = $1",
+                &[rosdistro.into()],
+            )? > 0)
+        })
+    }
+
+    /// Whether it is time to ask a distribution's rosdistro for its
+    /// commit again. If it is, the time of asking is recorded.
+    pub fn reconciler_poll_due(&self, rosdistro: &str, seconds: i64) -> Result<bool, Error> {
         self.with(|c| {
             Ok(c.execute(
                 "UPDATE reconciler SET polled_at = now()
-                 WHERE id = 1 AND (polled_at IS NULL
-                     OR polled_at < now() - $1::bigint * interval '1 second')",
-                &[seconds.into()],
+                 WHERE rosdistro = $1 AND (polled_at IS NULL
+                     OR polled_at < now() - $2::bigint * interval '1 second')",
+                &[rosdistro.into(), seconds.into()],
             )? > 0)
         })
     }
 
-    /// Records that someone asked for the rosdistro to be taken in again.
-    pub fn ask_for_intake(&self) -> Result<(), Error> {
-        self.with(|c| {
-            c.execute(
-                "UPDATE reconciler SET intake_asked = true WHERE id = 1",
-                &[],
-            )
-            .map(|_| ())
+    /// Records that someone asked for a distribution's rosdistro to be
+    /// taken in again, or every distribution's. How many were asked for.
+    pub fn ask_for_intake(&self, rosdistro: Option<&str>) -> Result<u64, Error> {
+        self.with(|c| match rosdistro {
+            Some(rosdistro) => c.execute(
+                "UPDATE reconciler SET intake_asked = true WHERE rosdistro = $1",
+                &[rosdistro.into()],
+            ),
+            None => c.execute("UPDATE reconciler SET intake_asked = true", &[]),
         })
     }
 
-    /// Whether someone asked for the rosdistro to be taken in again.
-    /// Asking is used up by this.
-    pub fn take_intake_request(&self) -> Result<bool, Error> {
+    /// Whether someone asked for a distribution's rosdistro to be taken
+    /// in again. Asking is used up by this.
+    pub fn take_intake_request(&self, rosdistro: &str) -> Result<bool, Error> {
         self.with(|c| {
             Ok(c.execute(
-                "UPDATE reconciler SET intake_asked = false WHERE id = 1 AND intake_asked",
-                &[],
+                "UPDATE reconciler SET intake_asked = false
+                 WHERE rosdistro = $1 AND intake_asked",
+                &[rosdistro.into()],
             )? > 0)
         })
     }
 
-    fn intake_where(&self, condition: &str) -> Result<Option<Intake>, Error> {
+    fn intake_where(&self, rosdistro: &str, condition: &str) -> Result<Option<Intake>, Error> {
         self.with(|c| {
             c.query(
                 &format!(
                     "SELECT id, commit_id, state, check_job, detail,
                             to_char(created_at AT TIME ZONE 'UTC', {TIMESTAMP}), kind
-                     FROM intakes {condition} ORDER BY id DESC LIMIT 1"
+                     FROM intakes WHERE rosdistro = $1 {condition} ORDER BY id DESC LIMIT 1"
                 ),
-                &[],
+                &[rosdistro.into()],
             )?
             .first()
             .map(|row| {
@@ -2346,39 +2393,69 @@ impl Db {
         })
     }
 
-    /// The rosdistro commit the reconciler looked at last.
-    pub fn latest_intake(&self) -> Result<Option<Intake>, Error> {
-        self.intake_where("")
+    /// The rosdistro commit the reconciler looked at last for a
+    /// distribution.
+    pub fn latest_intake(&self, rosdistro: &str) -> Result<Option<Intake>, Error> {
+        self.intake_where(rosdistro, "")
     }
 
-    /// The last intake of the rosdistro's releases, or of its tools.
-    pub fn latest_intake_of(&self, tools: bool) -> Result<Option<Intake>, Error> {
-        self.intake_where(match tools {
-            true => "WHERE kind = 'tools'",
-            false => "WHERE kind = 'releases'",
-        })
+    /// The last intake of a distribution's releases, or of its tools.
+    pub fn latest_intake_of(&self, rosdistro: &str, tools: bool) -> Result<Option<Intake>, Error> {
+        self.intake_where(
+            rosdistro,
+            match tools {
+                true => "AND kind = 'tools'",
+                false => "AND kind = 'releases'",
+            },
+        )
     }
 
     /// The last rosdistro commit whose releases were taken in whole.
-    pub fn last_done_intake(&self) -> Result<Option<Intake>, Error> {
-        self.intake_where("WHERE state = 'done' AND kind = 'releases'")
+    pub fn last_done_intake(&self, rosdistro: &str) -> Result<Option<Intake>, Error> {
+        self.intake_where(rosdistro, "AND state = 'done' AND kind = 'releases'")
     }
 
     /// The last rosdistro commit whose tools were taken in whole.
-    pub fn last_done_tools_intake(&self) -> Result<Option<Intake>, Error> {
-        self.intake_where("WHERE state = 'done' AND kind = 'tools'")
+    pub fn last_done_tools_intake(&self, rosdistro: &str) -> Result<Option<Intake>, Error> {
+        self.intake_where(rosdistro, "AND state = 'done' AND kind = 'tools'")
     }
 
-    pub fn start_intake(&self, commit: &str, check_job: i64, tools: bool) -> Result<(), Error> {
+    /// Whether another distribution is taking tools in: checking them or
+    /// archiving them. The tools are shared, so one distribution takes
+    /// them in at a time, and the next finds them archived.
+    pub fn tools_intake_elsewhere(&self, rosdistro: &str) -> Result<bool, Error> {
+        self.with(|c| {
+            Ok(!c
+                .query(
+                    "SELECT 1 FROM intakes WHERE rosdistro <> $1 AND kind = 'tools'
+                         AND state IN ('checking', 'archiving') LIMIT 1",
+                    &[rosdistro.into()],
+                )?
+                .is_empty())
+        })
+    }
+
+    pub fn start_intake(
+        &self,
+        rosdistro: &str,
+        commit: &str,
+        check_job: i64,
+        tools: bool,
+    ) -> Result<(), Error> {
         let kind = match tools {
             true => "tools",
             false => "releases",
         };
         self.with(|c| {
             c.execute(
-                "INSERT INTO intakes (commit_id, state, check_job, kind)
-                 VALUES ($1, 'checking', $2, $3)",
-                &[commit.into(), check_job.into(), kind.into()],
+                "INSERT INTO intakes (rosdistro, commit_id, state, check_job, kind)
+                 VALUES ($1, $2, 'checking', $3, $4)",
+                &[
+                    rosdistro.into(),
+                    commit.into(),
+                    check_job.into(),
+                    kind.into(),
+                ],
             )
             .map(|_| ())
         })
