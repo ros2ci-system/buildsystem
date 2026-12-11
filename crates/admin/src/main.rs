@@ -256,6 +256,10 @@ Commands:
       of a dependency that this one was built against, or none says it
       has no such dependency. A build published without either is never
       promoted to testing, because nothing says what it belongs beside.
+      For packages that carry versions of their own, such as the tool
+      packages, each name is given with its version, whole, as
+      --name <name>=<version>; --version and --revision then only tell
+      this build from another of the same packages.
 
   --admin-url <url>    The coordinator's admin API. Defaults to the
                        CI_ADMIN_URL environment variable, then to
@@ -1507,17 +1511,33 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                     .parse()
                     .map_err(|_| format!("--{name} needs a whole number"))
             };
-            let names = options
+            // A name may come with the version its package carries, as
+            // <name>=<version>: then every name has to.
+            let given: Vec<(&str, Option<&str>)> = options
                 .iter()
                 .filter(|(name, _)| name == "name")
-                .map(|(_, value)| value.as_str());
+                .map(|(_, value)| match value.split_once('=') {
+                    Some((name, version)) => (name, Some(version)),
+                    None => (value.as_str(), None),
+                })
+                .collect();
             let mut body = vec![
                 ("job_id", Value::Int(number("job")?)),
                 ("package", Value::from(option(&options, "package")?)),
                 ("version", Value::from(option(&options, "version")?)),
                 ("revision", Value::Int(number("revision")?)),
-                ("names", Value::strings(names)),
+                ("names", Value::strings(given.iter().map(|(name, _)| *name))),
             ];
+            if given.iter().any(|(_, version)| version.is_some()) {
+                let mut versions = Vec::new();
+                for (name, version) in &given {
+                    let version = version.ok_or_else(|| {
+                        format!("--name {name} has no version, and another name has one")
+                    })?;
+                    versions.push((*name, Value::from(version)));
+                }
+                body.push(("versions", Value::object(versions)));
+            }
             let against: Vec<&str> = options
                 .iter()
                 .filter(|(name, _)| name == "built-against")

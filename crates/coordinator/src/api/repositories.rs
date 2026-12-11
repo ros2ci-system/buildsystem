@@ -56,6 +56,16 @@ fn is_version_text(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || ".+~".contains(c))
 }
 
+/// A package's version as its format writes it whole, with the part
+/// after the dash that an upstream version alone does not have.
+fn is_whole_version(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_digit())
+        && text.len() <= 64
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".+~-".contains(c))
+}
+
 /// The name of a binary or source package in either format.
 fn is_binary_name(text: &str) -> bool {
     !text.is_empty()
@@ -525,6 +535,37 @@ impl Coordinator {
         if !is_package_name(package) || version.is_empty() || !is_version_text(version) {
             return Err(reject(400, "\"package\" or \"version\" is malformed"));
         }
+        // For packages that carry versions of their own: each name with
+        // its version, whole. The rebuild counter still tells this
+        // build from another of the same packages.
+        let own_versions: Option<Vec<(String, String)>> = match body.get("versions") {
+            None | Some(Value::Null) => None,
+            Some(given) => Some(
+                given
+                    .as_object()
+                    .ok_or_else(|| reject(400, "\"versions\" must give a version for each name"))?
+                    .iter()
+                    .map(|(of, version)| {
+                        version
+                            .as_str()
+                            .filter(|text| is_whole_version(text))
+                            .map(|text| (of.clone(), text.to_string()))
+                            .ok_or_else(|| {
+                                reject(400, "\"versions\" must give a version for each name")
+                            })
+                    })
+                    .collect::<Result<_, _>>()?,
+            ),
+        };
+        if let Some(own) = &own_versions {
+            let named = |name: &String| own.iter().filter(|(of, _)| of == name).count() == 1;
+            if own.len() != names.len() || !names.iter().all(named) {
+                return Err(reject(
+                    400,
+                    "\"versions\" must give a version for each name, and for nothing else",
+                ));
+            }
+        }
         if names.is_empty() || !names.iter().all(|n| is_binary_name(n)) {
             return Err(reject(
                 400,
@@ -607,6 +648,7 @@ impl Coordinator {
                 arch: &job.arch,
                 names: &names,
                 version: &format!("{version}-{revision}{}", repository.version_suffix),
+                own_versions: own_versions.as_deref(),
                 artifacts: &job.artifacts,
             },
             &metadata,

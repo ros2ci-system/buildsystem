@@ -133,6 +133,11 @@ pub struct Build<'a> {
     pub names: &'a [String],
     /// The version every package must carry, rebuild counter included.
     pub version: &'a str,
+    /// For a build whose packages carry versions of their own, such as
+    /// a tool package that has the version of the one it stands in for:
+    /// each name with the version its package must carry. `version`
+    /// then only names the directory the files go in.
+    pub own_versions: Option<&'a [(String, String)]>,
     pub artifacts: &'a [Artifact],
 }
 
@@ -231,12 +236,19 @@ fn check_name(build: &Build<'_>, name: &str) -> Result<(), String> {
 }
 
 fn check_version(build: &Build<'_>, name: &str, version: &str) -> Result<(), String> {
-    if version == build.version {
+    let expected = match build.own_versions {
+        None => build.version,
+        Some(own) => own
+            .iter()
+            .find(|(of, _)| of == name)
+            .map(|(_, version)| version.as_str())
+            .ok_or_else(|| format!("no version was given for {name}"))?,
+    };
+    if version == expected {
         Ok(())
     } else {
         Err(format!(
-            "{name} has version {version:?}, not the expected {:?}",
-            build.version
+            "{name} has version {version:?}, not the expected {expected:?}"
         ))
     }
 }
@@ -1084,10 +1096,82 @@ mod tests {
                 arch,
                 names: &names,
                 version: "1.2.3-4resolute",
+                own_versions: None,
                 artifacts: &artifacts,
             },
             &deb_metadata(package, version),
         )
+    }
+
+    /// Two packages of one build, each with a version of its own, as
+    /// the tool packages have them.
+    fn own_version_plan(own: &[(&str, &str)]) -> Result<Vec<Planned>, String> {
+        let repository = repository(Format::Apt);
+        let artifacts = vec![
+            artifact("packages/python3-a-tool_1.1.1-100_all.deb", 100, 'd'),
+            artifact("packages/python3-a-tool-modules_1.1.1-1_all.deb", 200, 'c'),
+            artifact("repo-metadata.json", 1, '0'),
+        ];
+        let metadata = ci_json::parse(
+            r#"{"version": 1, "format": "deb", "packages": [
+            {"file": "packages/python3-a-tool_1.1.1-100_all.deb", "kind": "binary",
+             "fields": [["Package", "python3-a-tool"], ["Version", "1.1.1-100"],
+                        ["Architecture", "all"]]},
+            {"file": "packages/python3-a-tool-modules_1.1.1-1_all.deb", "kind": "binary",
+             "fields": [["Package", "python3-a-tool-modules"], ["Version", "1.1.1-1"],
+                        ["Architecture", "all"]]}
+        ]}"#,
+        )
+        .unwrap();
+        let names = names(&["python3-a-tool", "python3-a-tool-modules"]);
+        let own: Vec<(String, String)> = own
+            .iter()
+            .map(|(name, version)| (name.to_string(), version.to_string()))
+            .collect();
+        plan(
+            &Build {
+                repository: &repository,
+                package: "a_tool",
+                arch: "amd64",
+                names: &names,
+                version: "1.1.1-1resolute",
+                own_versions: Some(&own),
+                artifacts: &artifacts,
+            },
+            &metadata,
+        )
+    }
+
+    #[test]
+    fn deb_plan_takes_packages_with_versions_of_their_own() {
+        let planned = own_version_plan(&[
+            ("python3-a-tool", "1.1.1-100"),
+            ("python3-a-tool-modules", "1.1.1-1"),
+        ])
+        .unwrap();
+        let mut paths: Vec<&str> = planned.iter().map(|file| file.path.as_str()).collect();
+        paths.sort_unstable();
+        // The directory is the build's; the packages keep their versions.
+        assert_eq!(
+            paths,
+            [
+                "pool/amd64/a_tool/1.1.1-1resolute/python3-a-tool-modules_1.1.1-1_all.deb",
+                "pool/amd64/a_tool/1.1.1-1resolute/python3-a-tool_1.1.1-100_all.deb",
+            ]
+        );
+        assert!(planned
+            .iter()
+            .all(|file| file.section == "binary-amd64"
+                && file.metadata.contains("Architecture: all\n")));
+        // A package with another version than the one given for it, or
+        // with none given, is refused.
+        let wrong = own_version_plan(&[
+            ("python3-a-tool", "1.1.1-1"),
+            ("python3-a-tool-modules", "1.1.1-1"),
+        ]);
+        assert!(wrong.unwrap_err().contains("not the expected \"1.1.1-1\""));
+        let missing = own_version_plan(&[("python3-a-tool", "1.1.1-100")]);
+        assert!(missing.unwrap_err().contains("no version was given"));
     }
 
     #[test]
@@ -1210,6 +1294,7 @@ mod tests {
                 arch: job_arch,
                 names: &names,
                 version: "1.2.3-4.el10",
+                own_versions: None,
                 artifacts: &artifacts,
             },
             &rpm_metadata(name, arch, "4.el10"),
