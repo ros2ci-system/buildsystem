@@ -593,7 +593,9 @@ ci-admin rebuild --package rcutils
   between the documentation of packages; removing from the building
   stage a package that is no
   longer released (it leaves testing at the next promotion, and main at
-  the next promotion after that); rebuilding when the job image or the
+  the next promotion after that), and removing its documentation;
+  building documentation again when rosdoc2 changes and the package
+  does not; rebuilding when the job image or the
   job script changes.
 
 ### The site
@@ -1215,6 +1217,43 @@ compared with each other.
 - Not measured: a store that is far away. Each object is one request on
   its own connection, eight at a time, so a slow store makes the site fall
   behind; it does not slow the reconciler.
+
+### The core of a distribution, as packages
+
+The reconciler has built the core of Rolling from a rosdistro made for
+the test: the 350 packages of the 105 repositories of the core
+workspace, each at the version of its newest Rolling release and built
+from the tag of that version, with no release repository and no patch.
+It ran from 2026-12-09 to 2026-12-11 on one machine with 4 cores and
+8 GB of memory, which held the coordinator, PostgreSQL 17 and two
+workers.
+
+| | Ubuntu 26.04 amd64 | AlmaLinux 10 amd64 |
+|---|---|---|
+| ROS packages published, of 350 | 350 | 350 |
+| Tool packages and binaries published beside them | 31 tools, Connext | 2 tools |
+| Time in the jobs of the builds that are published | 9.2 hours | 5.5 hours |
+| Longest build | Fast DDS, 34 minutes | zenoh_cpp_vendor, 11 minutes |
+| Packages with documentation, of 350 | 338 | Not built there |
+| Every package the repository lists installs together | Yes, simulated: all 350 | Yes, simulated: all 700 package files |
+| Talker and listener, C++ and Python, in a new container | 11 of 11 messages, Cyclone DDS and Fast DDS | 11 of 11 messages, Cyclone DDS and Fast DDS |
+
+- The container for the last two rows had the distribution's own
+  package sources and the testing stage of the repository, and nothing
+  else. On AlmaLinux the distribution's own means CRB and EPEL too:
+  ROS packages need what only those have.
+- The builds did not run the packages' tests.
+- Of the 12 packages without documentation, 9 fail in rosdoc2 0.2.1,
+  the newest version that has a tag: iceoryx_hoofs, rviz_common and
+  seven packages of geometry2. The existing build farm runs the rosdoc2
+  of its main branch, which is not a release and so not a tool here
+  yet. Run by hand in the job image, that one documents tf2 and
+  tf2_ros_py and fails on iceoryx_hoofs, for which the existing farm
+  has no pages either; the others were not tried. Three packages were
+  built before a fault in the documentation step was mended, and get
+  theirs when they are built again.
+- Not done: any target on another architecture, and a rebuild of
+  everything on the job images that hold no tools.
 
 ### What has been tested where
 

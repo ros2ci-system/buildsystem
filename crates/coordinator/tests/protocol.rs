@@ -5634,3 +5634,465 @@ fn only_the_site_may_call_the_admin_api_from_a_browser() {
     assert_eq!(record.get("by_reconciler").unwrap().as_bool(), Some(false));
     assert!(record.get("rerun_of").unwrap().is_null());
 }
+
+/// A tar file of these files, as a build leaves its documentation.
+fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut builder = ci_tar::Builder::new(Vec::new());
+    for (path, data) in files {
+        builder.append_file(path, 0o644, data).unwrap();
+    }
+    builder.finish().unwrap()
+}
+
+#[test]
+fn a_target_leaves_out_what_it_cannot_build_and_keeps_the_documentation() {
+    let key_path = std::env::temp_dir().join(format!("ros2ci-test-key-d-{}", std::process::id()));
+    let key =
+        ci_openpgp::SigningKey::generate("Test <test@example.invalid>", 1_795_000_000).unwrap();
+    fs::write(&key_path, key.to_file_text()).unwrap();
+    let repo_url = format!("http://127.0.0.1:{}", free_port());
+    let store = Store::start();
+    let pages = Store::start();
+    let Some(c) = Coordinator::start(&[
+        "--signing-key",
+        key_path.to_str().unwrap(),
+        "--reconcile-interval-seconds",
+        "1",
+        "--repo-listen",
+        repo_url.strip_prefix("http://").unwrap(),
+        "--publish-url",
+        &store.url,
+        "--publish-interval-seconds",
+        "1",
+        "--docs-publish-url",
+        &pages.url,
+        "--docs-url",
+        "http://docs.example.invalid",
+    ]) else {
+        return;
+    };
+    let (status, reply) = c.admin(
+        "POST",
+        "/admin/v1/repositories",
+        Some(Value::object([
+            ("name", Value::from("test-apt")),
+            ("format", Value::from("apt")),
+            ("suite", Value::from("resolute")),
+            ("version_suffix", Value::from("resolute")),
+            ("architectures", Value::strings(["amd64"])),
+            ("source_arch", Value::from("amd64")),
+        ])),
+    );
+    assert_eq!(status, 201, "{reply:?}");
+
+    // One target, which need not build every package and whose builds
+    // also make the documentation.
+    let place = |job: &str| {
+        format!(
+            r#"{{"pool": "release", "os": "linux", "arch": "amd64",
+                "job": {{"image": "registry.example/{job}", "command": ["run"], "timeout_seconds": 60}}}}"#
+        )
+    };
+    let config = format!(
+        r#"{{"rosdistro": "rolling", "rosdistro_repository": "{}", "rosdistro_branch": "main",
+            "rosdistro_files": "https://files.example.invalid/rosdistro", "poll_seconds": 10,
+            "build_retries": 0, "retry_backoff_seconds": 1, "failed_retry_seconds": 0,
+            "check": {}, "archive": {},
+            "targets": [{{"name": "ubuntu", "repository": "test-apt",
+                          "repository_url": "http://repo.example.invalid/test-apt",
+                          "platform": {{"os": "ubuntu", "version": "resolute"}},
+                          "unresolved_keys": "unsupported", "docs": true,
+                          "names": ["ros-rolling-{{name}}"],
+                          "pool": "release", "os": "linux", "arch": "amd64",
+                          "job": {{"image": "registry.example/build", "command": ["run"],
+                                   "timeout_seconds": 60}}}}]}}"#,
+        serve_git_refs("c0ffee0000000000000000000000000000000002"),
+        place("check"),
+        place("archive"),
+    );
+    let (status, reply) = c.admin(
+        "PUT",
+        "/admin/v1/reconciler",
+        Some(ci_json::parse(&config).unwrap()),
+    );
+    assert_eq!(status, 200, "{reply:?}");
+
+    let session = c.register("release", "linux", "amd64");
+    let next_job = || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (status, reply) = c.worker("/worker/v1/claim", &session, Value::object::<&str>([]));
+            assert_eq!(status, 200, "{reply:?}");
+            let job = reply.get("job").unwrap();
+            if !job.is_null() {
+                return (
+                    (
+                        job.get("job_id").unwrap().as_i64().unwrap(),
+                        job.get("attempt").unwrap().as_i64().unwrap(),
+                    ),
+                    job.get("description")
+                        .unwrap()
+                        .get("parameters")
+                        .unwrap()
+                        .clone(),
+                );
+            }
+            assert!(Instant::now() < deadline, "the reconciler queued nothing");
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let finish_with = |job: (i64, i64), outcome: &str, files: &[(&str, &[u8])]| {
+        let mut listed = Vec::new();
+        for (path, data) in files {
+            let target = format!(
+                "/worker/v1/jobs/{}/attempts/{}/artifacts/{path}",
+                job.0, job.1
+            );
+            assert_eq!(
+                c.call(&c.worker_url, "PUT", &target, Some(&session), Some(data))
+                    .0,
+                200
+            );
+            listed.push(Value::object([
+                ("path", Value::from(*path)),
+                ("size", Value::Int(data.len() as i64)),
+                ("sha256", Value::from(hex_encode(&sha256(data)))),
+            ]));
+        }
+        assert_eq!(c.finish(&session, job, outcome, listed).0, 200);
+    };
+
+    // The release: "base" with build settings for both package formats;
+    // "vendor" with a key that has no rule on this platform, and
+    // "needs_vendor" behind it; a group with a member that can be built
+    // here and one that cannot; and "user", which depends on the group.
+    let package = |name: &str, depends: &str, more: &str| {
+        format!(
+            r#"{{"name": "{name}", "path": "{name}", "version": "1.0.0", "build_type": "ament_cmake",
+                 "depends": [{depends}], "test_depends": []{more}}}"#
+        )
+    };
+    let packages = format!(
+        "[{}]",
+        [
+            package(
+                "base",
+                r#""cmake""#,
+                r#", "groups": [], "build": {"deb": {"cmake_args": ["-DA=ON"]},
+                                             "rpm": {"compiler_flags": ["-O1"]}}"#
+            ),
+            package("vendor", r#""libfoo-dev""#, r#", "groups": []"#),
+            package("needs_vendor", r#""vendor""#, r#", "groups": []"#),
+            package("impl_a", r#""base""#, r#", "groups": ["impls"]"#),
+            package("impl_b", r#""vendor""#, r#", "groups": ["impls"]"#),
+            package("user", "", r#", "groups": [], "group_depends": ["impls"]"#),
+        ]
+        .join(", ")
+    );
+    let source_commit = "6".repeat(40);
+
+    // The release check is told that this platform need not resolve
+    // every key. It reports the key that does not resolve here, and one
+    // for a platform no target has.
+    let (job, parameters) = next_job();
+    assert_eq!(str_of(&parameters, "job"), "release_check");
+    let asked = parameters.get("targets").unwrap().as_array().unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(str_of(&asked[0], "os"), "ubuntu");
+    assert_eq!(asked[0].get("required").unwrap().as_bool(), Some(false));
+    let results = format!(
+        r#"{{"status": "success", "problems": [], "moved_tags": [], "unsupported": [
+              {{"package": "vendor", "os": "ubuntu", "version": "resolute", "key": "libfoo-dev"}},
+              {{"package": "base", "os": "rhel", "version": "10", "key": "libbar-devel"}}],
+            "releases": [
+              {{"repository": "repo", "url": "https://example.invalid/repo.git", "version": "1.0.0",
+                "tag": "1.0.0", "commit": "{source_commit}", "state": "new", "skipped": [],
+                "packages": {packages}}}]}}"#
+    );
+    finish_with(job, "success", &[("results.json", results.as_bytes())]);
+
+    // The archive job is told the build settings, and its record says
+    // them again.
+    let (job, parameters) = next_job();
+    assert_eq!(str_of(&parameters, "job"), "source_archive");
+    assert_eq!(
+        parameters.get("build").unwrap().to_json(),
+        r#"{"base":{"deb":{"cmake_args":["-DA=ON"]},"rpm":{"compiler_flags":["-O1"]}}}"#
+    );
+    let tarball = b"the source";
+    let record = format!(
+        r#"{{"repository": "repo", "url": "https://example.invalid/repo.git", "version": "1.0.0",
+            "tag": "1.0.0", "commit": "{source_commit}", "sha256": "{}", "skipped": [],
+            "packages": {packages}}}"#,
+        hex_encode(&sha256(tarball))
+    );
+    finish_with(
+        job,
+        "success",
+        &[
+            ("source.tar.gz", tarball),
+            ("record.json", record.as_bytes()),
+        ],
+    );
+
+    // A build: the package it must be for, and the documentation it
+    // leaves, if any. Returns its job and its parameters.
+    let build = |expected: &str, docs: Option<&[u8]>| {
+        let (job, parameters) = next_job();
+        assert_eq!(str_of(&parameters, "package"), expected);
+        assert_eq!(parameters.get("docs").unwrap().as_bool(), Some(true));
+        let revision = parameters.get("revision").unwrap().as_i64().unwrap();
+        let metadata = format!(
+            r#"{{"version": 1, "format": "deb", "packages": [{{"file": "packages/p.deb", "kind": "binary",
+                "fields": [["Package", "ros-rolling-{}"], ["Version", "1.0.0-{revision}resolute"],
+                           ["Architecture", "amd64"]]}}]}}"#,
+            expected.replace('_', "-")
+        );
+        let pages_name = format!("docs/{expected}.tar");
+        let mut files: Vec<(&str, &[u8])> = vec![
+            ("packages/p.deb", expected.as_bytes()),
+            ("repo-metadata.json", metadata.as_bytes()),
+        ];
+        if let Some(docs) = docs {
+            files.push((&pages_name, docs));
+        }
+        finish_with(job, "success", &files);
+        (job.0, parameters)
+    };
+    let package_rows = || {
+        let (_, status) = c.admin("GET", "/admin/v1/reconciler", None);
+        let target = &status.get("targets").unwrap().as_array().unwrap()[0];
+        target
+            .get("packages")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    format!("{} {}", str_of(p, "package"), str_of(p, "state")),
+                    str_of(p, "message").to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let wait_for = |wanted: &[&str]| {
+        let states =
+            || -> Vec<String> { package_rows().into_iter().map(|(state, _)| state).collect() };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while states() != wanted {
+            assert!(Instant::now() < deadline, "the packages are {:?}", states());
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let docs_held = || {
+        let (status, reply) = c.admin("GET", "/admin/v1/docs", None);
+        assert_eq!(status, 200, "{reply:?}");
+        reply
+            .get("docs")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                (
+                    str_of(d, "package").to_string(),
+                    d.get("job_id").unwrap().as_i64().unwrap(),
+                    d.get("files").unwrap().as_i64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let wait_for_docs = |wanted: &[(&str, i64, i64)]| {
+        let wanted: Vec<(String, i64, i64)> = wanted
+            .iter()
+            .map(|(package, job, files)| (package.to_string(), *job, *files))
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while docs_held() != wanted {
+            assert!(
+                Instant::now() < deadline,
+                "the documentation held is {:?}",
+                docs_held()
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+
+    // "base" is the only package that can be built at first: "user"
+    // waits for the member of its group that is built here.
+    let first = tar_of(&[
+        ("index.html", b"<p>base, first</p>"),
+        ("api/page.html", b"<p>a page</p>"),
+    ]);
+    let (base_job, parameters) = build("base", Some(&first));
+    // Its job is given the settings for its own package format only.
+    assert_eq!(
+        parameters.get("build").unwrap().to_json(),
+        r#"{"deb":{"cmake_args":["-DA=ON"]}}"#
+    );
+    // And the packages that are built for this target, with their
+    // groups: the packaging lists the members of a group from these.
+    let distribution = parameters.get("distribution").unwrap().as_array().unwrap();
+    assert_eq!(distribution.len(), 1);
+    assert_eq!(
+        distribution[0].get("packages").unwrap().to_json(),
+        r#"["base","impl_a","user"]"#
+    );
+    assert_eq!(
+        distribution[0].get("groups").unwrap().to_json(),
+        r#"{"impl_a":["impls"]}"#
+    );
+
+    // What cannot be built here says why, and so does what is behind it.
+    wait_for(&[
+        "base up_to_date",
+        "impl_a queued",
+        "impl_b unsupported",
+        "needs_vendor unsupported",
+        "user blocked",
+        "vendor unsupported",
+    ]);
+    let rows = package_rows();
+    let message = |package: &str| -> String {
+        rows.iter()
+            .find(|(state, _)| state.starts_with(&format!("{package} ")))
+            .unwrap()
+            .1
+            .clone()
+    };
+    assert_eq!(
+        message("vendor"),
+        "the rosdep key libfoo-dev has no package on ubuntu resolute"
+    );
+    assert_eq!(
+        message("impl_b"),
+        "it depends on vendor, which is not built for this target"
+    );
+    assert_eq!(
+        message("needs_vendor"),
+        "it depends on vendor, which is not built for this target"
+    );
+
+    // The pages of "base" are kept, and stored where readers find them:
+    // in a store of their own, not where the site is.
+    wait_for_docs(&[("base", base_job, 2)]);
+    let held = c.data_dir.join("docs/rolling/base");
+    assert_eq!(
+        fs::read(held.join("index.html")).unwrap(),
+        b"<p>base, first</p>"
+    );
+    pages.wait_for("the pages of base", |pages| {
+        pages
+            .body("rolling/base/index.html")
+            .filter(|_| pages.body("rolling/base/api/page.html").is_some())
+    });
+    assert!(store
+        .keys()
+        .iter()
+        .all(|key| !key.starts_with("rolling/") && !key.contains("page.html")));
+    let listed = store.wait_for("the list of documentation", |store| {
+        store.json("data/docs.json").filter(|listed| {
+            listed
+                .get("rosdistros")
+                .and_then(|r| r.get("rolling"))
+                .is_some_and(|rolling| rolling.get("base").is_some())
+        })
+    });
+    assert_eq!(str_of(&listed, "docs_url"), "http://docs.example.invalid");
+
+    // A build that leaves no documentation is published all the same.
+    // Then "user" is built, with one member of its group and not both.
+    build("impl_a", None);
+    build("user", None);
+    wait_for(&[
+        "base up_to_date",
+        "impl_a up_to_date",
+        "impl_b unsupported",
+        "needs_vendor unsupported",
+        "user up_to_date",
+        "vendor unsupported",
+    ]);
+    // Testing gets what was built; what is not built here does not hold
+    // it back.
+    let testing = || {
+        let (_, index) = c.call(
+            &repo_url,
+            "GET",
+            "/test-apt/testing/dists/resolute/main/binary-amd64/Packages",
+            None,
+            None,
+        );
+        let mut listed: Vec<String> = String::from_utf8(index)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("Package: ros-rolling-"))
+            .map(str::to_string)
+            .collect();
+        listed.sort();
+        listed
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while testing() != ["base", "impl-a", "user"] {
+        assert!(Instant::now() < deadline, "testing lists {:?}", testing());
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(docs_held(), [("base".to_string(), base_job, 2)]);
+
+    // The next build of "base" leaves other pages. They take the place
+    // of the first ones, here and in the store.
+    let rebuild_base = || {
+        let (status, reply) = c.admin(
+            "POST",
+            "/admin/v1/reconciler/rebuild",
+            Some(Value::object([("package", Value::from("base"))])),
+        );
+        assert_eq!(status, 200, "{reply:?}");
+    };
+    rebuild_base();
+    let second = tar_of(&[("index.html", b"<p>base, second</p>")]);
+    let (second_job, _) = build("base", Some(&second));
+    wait_for_docs(&[("base", second_job, 1)]);
+    assert!(!held.join("api/page.html").exists());
+    pages.wait_for("the second pages of base", |pages| {
+        pages
+            .body("rolling/base/index.html")
+            .filter(|body| body == b"<p>base, second</p>")
+            .filter(|_| pages.body("rolling/base/api/page.html").is_none())
+    });
+    let (impl_a_job, _) = build("impl_a", Some(&tar_of(&[("index.html", b"<p>impl_a</p>")])));
+    build("user", None);
+    wait_for_docs(&[("base", second_job, 1), ("impl_a", impl_a_job, 1)]);
+
+    // Documentation without a front page is not taken, and neither is a
+    // file that is no tar file. The build is published, and the pages of
+    // the build before stay.
+    rebuild_base();
+    build(
+        "base",
+        Some(&tar_of(&[("other.html", b"<p>no front page</p>")])),
+    );
+    build("impl_a", Some(b"not a tar file"));
+    build("user", None);
+    wait_for(&[
+        "base up_to_date",
+        "impl_a up_to_date",
+        "impl_b unsupported",
+        "needs_vendor unsupported",
+        "user up_to_date",
+        "vendor unsupported",
+    ]);
+    assert_eq!(
+        docs_held(),
+        [
+            ("base".to_string(), second_job, 1),
+            ("impl_a".to_string(), impl_a_job, 1)
+        ]
+    );
+    assert_eq!(
+        fs::read(held.join("index.html")).unwrap(),
+        b"<p>base, second</p>"
+    );
+    assert!(!c.data_dir.join("docs/rolling/.new-base").exists());
+    let _ = fs::remove_file(&key_path);
+}
