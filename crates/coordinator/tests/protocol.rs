@@ -6436,7 +6436,7 @@ fn two_distributions_are_built_side_by_side() {
                 "targets": [{{"name": "{target}", "repository": "{repository}",
                               "repository_url": "http://repo.example.invalid/{repository}",
                               "platform": {{"os": "ubuntu", "version": "resolute"}},
-                              "names": ["ros-{rosdistro}-{{name}}"],
+                              "names": ["ros-{rosdistro}-{{name}}"], "docs": true,
                               "pool": "release", "os": "linux", "arch": "amd64",
                               "job": {{"image": "registry.example/build", "command": ["run"],
                                        "timeout_seconds": 60}}}}]}}"#
@@ -6571,8 +6571,10 @@ fn two_distributions_are_built_side_by_side() {
                         r#"{{"status": "success", "problems": [], "moved_tags": [], "releases": [
                              {{"repository": "repo", "url": "https://example.invalid/repo.git",
                                "version": "{version}", "tag": "{version}", "commit": "{}",
-                               "state": "{state}", "skipped": [], "packages": {}}}]}}"#,
+                               "state": "{state}", "skipped": [], "docs": {}, "packages": {}}}]}}"#,
                         "5".repeat(40),
+                        // Jazzy's release says it has no documentation.
+                        rosdistro != "jazzy",
                         packages(&version)
                     );
                     finish_with(job, &[("results.json", results.as_bytes())]);
@@ -6606,6 +6608,13 @@ fn two_distributions_are_built_side_by_side() {
                     assert_eq!(str_of(&parameters, "package"), "pkg");
                     let target = str_of(&parameters, "target");
                     assert_eq!(target, format!("{rosdistro}-ubuntu"));
+                    // The pages of a package are built unless its
+                    // release says it has none to build.
+                    assert_eq!(
+                        parameters.get("docs").and_then(Value::as_bool),
+                        (rosdistro != "jazzy").then_some(true),
+                        "{rosdistro}"
+                    );
                     let revision = parameters.get("revision").unwrap().as_i64().unwrap();
                     let metadata = format!(
                         r#"{{"version": 1, "format": "deb", "packages": [{{"file": "packages/p.deb",

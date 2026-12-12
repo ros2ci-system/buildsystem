@@ -548,6 +548,11 @@ struct Wanted {
     /// by package format, or nothing. For one target it holds only the
     /// settings for the format of that target's packages.
     build: String,
+    /// Whether its documentation is built. A release may say that it
+    /// has none to build, as the real rosdistro does by giving a
+    /// repository no `doc` entry. It is no input of the build: the
+    /// packages are the same with or without their pages.
+    docs: bool,
     /// For a tool, which is not a ROS package: the packages its build
     /// leaves, each with the whole version it carries. Empty for a ROS
     /// package.
@@ -1632,6 +1637,13 @@ impl Coordinator {
             .iter()
             .map(|release| (word(release, "repository"), word(release, "version")))
             .collect();
+        // The repositories whose releases say that they have no
+        // documentation to build.
+        let undocumented: BTreeSet<&str> = list(&detail, "releases")
+            .iter()
+            .filter(|release| release.get("docs").and_then(Value::as_bool) == Some(false))
+            .map(|release| word(release, "repository"))
+            .collect();
         let archive: BTreeMap<(String, String), ArchivedRelease> = self
             .db
             .archived_releases_of(&config.rosdistro, &releases)
@@ -1677,6 +1689,7 @@ impl Coordinator {
                         groups: strings(package, "groups"),
                         group_members: Vec::new(),
                         build: package.get("build").map(Value::to_json).unwrap_or_default(),
+                        docs: !undocumented.contains(repository),
                         tool: Vec::new(),
                         overrides: Vec::new(),
                         fetch: String::new(),
@@ -1810,6 +1823,7 @@ impl Coordinator {
                     groups: Vec::new(),
                     group_members: Vec::new(),
                     build: String::new(),
+                    docs: false,
                     tool: packages
                         .iter()
                         .map(|package| {
@@ -1869,6 +1883,7 @@ impl Coordinator {
                     groups: Vec::new(),
                     group_members: Vec::new(),
                     build: String::new(),
+                    docs: false,
                     tool: packages
                         .iter()
                         .map(|package| {
@@ -2697,7 +2712,7 @@ impl Coordinator {
         if !target.tests {
             parameters.push(("test", Value::Bool(false)));
         }
-        if target.docs {
+        if target.docs && wanted[package].docs {
             parameters.push(("docs", Value::Bool(true)));
         }
         if !wanted[package].build.is_empty() {
@@ -3360,6 +3375,7 @@ mod tests {
             groups: Vec::new(),
             group_members: Vec::new(),
             build: String::new(),
+            docs: true,
         }
     }
 
