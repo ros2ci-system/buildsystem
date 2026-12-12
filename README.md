@@ -215,6 +215,29 @@ A repository has three stages, as the ROS repositories do. Each is a
 whole signed repository of its own, at `<name>/building`,
 `<name>/testing` and `<name>/main`:
 
+A repository is for one release of an operating system, and several
+are served under one name, as the repositories of the existing build
+farm are. `--served-as` gives that name; without it a repository is
+served under its own.
+
+| | Created as | Where a client reads its testing stage |
+|---|---|---|
+| apt | `--name ubuntu-resolute --served-as ubuntu --suite resolute` | `ubuntu/testing`, suite `resolute` |
+| apt | `--name ubuntu-noble --served-as ubuntu --suite noble` | `ubuntu/testing`, suite `noble` |
+| RPM | `--name rhel-10 --served-as rhel --release 10` | `rhel/testing/10/x86_64` |
+| RPM | `--name rhel-9 --served-as rhel --release 9` | `rhel/testing/9/x86_64` |
+
+The apt repositories under one name are the suites of one repository to
+a client: each has its own index under `dists/<suite>` in every stage,
+and they share the pool, where the version suffix in a build's
+directory tells their files apart. Each must therefore have a suite and
+a version suffix of its own. The RPM repositories under one name each
+have the directory `--release` names in every stage, with an index and
+a key of their own. What is served under one name is of one format.
+Inside the build system each is still a repository of its own, with its
+own stages, builds and rebuild counters, and a target names the one it
+builds for; only where they are served is shared.
+
 | Stage | What it lists | Who reads it | What changes it |
 |---|---|---|---|
 | building | Every build, as soon as it is published | Package builds, and nothing else | Every publish |
@@ -1253,6 +1276,26 @@ that both distributions share. `ci-scale run` takes each as
 
 The machine was swapping throughout, so the times say only that two
 distributions cost no more than one of the same total size.
+
+The same was tested on 2026-12-11 with the repositories shared and
+served as the existing build farm's are: the two distributions, 1,000
+packages each, on the same five targets each, into three repositories
+that both use, served under two names: `ubuntu`, with the suites
+`resolute` (two architectures) and `noble`, and `rhel`, with the
+release `10` (two architectures). Every package name is in both
+distributions.
+
+| Step | Result |
+|---|---|
+| Full build of both from nothing | 10,000 builds in 5 min 45 s, none failed |
+| What each suite and release lists | 1,000 packages of each distribution for each architecture, in building and in testing; `rhel/testing/10/<arch>` is served, and nothing under a repository's own name |
+| The pool the two suites share | 2,000 package directories for an architecture, each with a build for `resolute` and one for `noble` side by side |
+| New version of the lowest package of one | 4,800 rebuilds in 4 min: the 960 packages `ci-scale bump` named, on its five targets. No job was queued for the other, and none of its records changed |
+| `ci-admin promote` without `--rosdistro` | Refused |
+| `ci-admin promote --rosdistro rolling` | 5,000 builds into main, all of that distribution; main listed none of the other's until it was promoted too, which then added its 5,000 and changed none of the first's |
+| Coordinator | 3 min 31 s of processor time and 167 MB for all of it; the longest step queued 480 builds in 6.4 s |
+
+No tools were built in it: the stand-in workers do not answer tool jobs.
 
 Publishing was tested with the same distribution on 2026-12-07, into a
 Garage store on the same machine: the build from nothing and a mass rebuild

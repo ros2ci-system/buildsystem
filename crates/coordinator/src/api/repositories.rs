@@ -232,8 +232,10 @@ impl Coordinator {
         })
     }
 
-    fn repository_root(&self, name: &str) -> PathBuf {
-        self.settings.data_dir.join("repos").join(name)
+    /// The directory that holds every repository, each under the name
+    /// it is served as.
+    fn repositories_dir(&self) -> PathBuf {
+        self.settings.data_dir.join("repos")
     }
 
     fn load_repository(&self, name: &str) -> Result<Repository, Reject> {
@@ -285,12 +287,12 @@ impl Coordinator {
     /// the files of the builds that nothing lists any more.
     fn write_stages(&self, repository: &Repository, stages: &[Stage]) -> Result<(), Reject> {
         let name = repository.name.as_str();
-        let root = self.repository_root(name);
+        let root = repository.files_root(&self.repositories_dir());
         for stage in stages {
             let files = self.db.stage_files(name, *stage)?;
             repo::write_stage_index(
                 &root,
-                *stage,
+                &repository.stage_root(&self.repositories_dir(), *stage),
                 repository,
                 &files,
                 self.signing_key()?,
@@ -405,6 +407,38 @@ impl Coordinator {
                 "\"source_arch\" must be one of the architectures",
             ));
         }
+        // The name it is served under, which several repositories may
+        // share, each for one release of an operating system; and for
+        // RPM the directory of its release.
+        let served_as = body
+            .get("served_as")
+            .and_then(Value::as_str)
+            .unwrap_or(name);
+        if !is_label(served_as) {
+            return Err(reject(400, "\"served_as\" must be a short lower-case name"));
+        }
+        let release = body.get("release").and_then(Value::as_str).unwrap_or("");
+        let release_named = release.len() <= 16
+            && release
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.')
+            && !release.starts_with('.')
+            && !["building", "testing", "main", "pool", "dists"].contains(&release);
+        match format {
+            Format::Apt if !release.is_empty() => {
+                return Err(reject(
+                    400,
+                    "an apt repository has no \"release\": its suite is its release",
+                ))
+            }
+            Format::Rpm if !release_named => {
+                return Err(reject(
+                    400,
+                    "\"release\" must be a short name of digits, lower-case letters and dots",
+                ))
+            }
+            _ => {}
+        }
         let repository = Repository {
             name: name.to_string(),
             format,
@@ -412,8 +446,41 @@ impl Coordinator {
             version_suffix: version_suffix.to_string(),
             architectures,
             source_arch: source_arch.to_string(),
+            served_as: served_as.to_string(),
+            release: release.to_string(),
         };
         let _guard = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
+        // What is served under one name is one repository to a client:
+        // of one format, with one release in each place.
+        for other in self.db.repositories_served_as(served_as)? {
+            if other.name == name {
+                continue;
+            }
+            let clash = if other.format != format {
+                Some(format!("is {}", other.format.as_str()))
+            } else if format == Format::Apt && other.suite == suite {
+                Some(format!("has the suite {suite}"))
+            } else if format == Format::Apt && other.version_suffix == version_suffix {
+                // The files of the suites are in one pool, told apart
+                // by the suffix.
+                Some(format!("has the version suffix {version_suffix}"))
+            } else if format == Format::Rpm && (release.is_empty() || other.release.is_empty()) {
+                Some("is served there too, and each then needs a \"release\"".to_string())
+            } else if format == Format::Rpm && other.release == release {
+                Some(format!("has the release {release}"))
+            } else {
+                None
+            };
+            if let Some(clash) = clash {
+                return Err(Reject(
+                    409,
+                    format!(
+                        "{}, which is served as {served_as} already, {clash}",
+                        other.name
+                    ),
+                ));
+            }
+        }
         if !self.db.create_repository(&repository)? {
             return Err(reject(409, "a repository of that name exists"));
         }
@@ -448,6 +515,8 @@ impl Coordinator {
             ("version_suffix", Value::from(repository.version_suffix)),
             ("architectures", Value::strings(&repository.architectures)),
             ("source_arch", Value::from(repository.source_arch)),
+            ("served_as", Value::from(repository.served_as.as_str())),
+            ("release", Value::from(repository.release.as_str())),
             (
                 "key_fingerprint",
                 key.map_or(Value::Null, |k| Value::from(k.fingerprint_hex())),
@@ -712,7 +781,7 @@ impl Coordinator {
         // Files first, then the database, and the index after that: a
         // file that nothing lists yet is harmless, and an index never
         // lists a file that is not there.
-        let root = self.repository_root(name);
+        let root = repository.files_root(&self.repositories_dir());
         for file in &planned {
             place(&artifact_dir.join(&file.artifact), &root.join(&file.path))?;
         }

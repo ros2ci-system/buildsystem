@@ -212,9 +212,12 @@ impl Coordinator {
         let client = publisher.client();
         let name = repository.name.as_str();
         let db = |e: ci_postgres::Error| e.to_string();
-        let root = self.settings.data_dir.join("repos").join(name);
-        let stage_root = root.join(stage.as_str());
-        let key = |path: &str| format!("repos/{name}/{}/{path}", stage.as_str());
+        // In the store as on disk: under the name it is served as,
+        // with its release's directory if it has one.
+        let repositories = self.settings.data_dir.join("repos");
+        let root = repository.files_root(&repositories);
+        let stage_root = repository.stage_root(&repositories, stage);
+        let key = |path: &str| format!("repos/{}/{path}", repository.stage_path(stage));
         let mut sent = Sent::default();
 
         let have: HashMap<String, crate::db::StoredObject> = self
@@ -239,7 +242,7 @@ impl Coordinator {
             // Another stage's copy in the store is as good as the file,
             // and copying it there sends nothing.
             if let Some(other) = self.db.stage_storing(name, stage, path, hash).map_err(db)? {
-                let from = format!("repos/{name}/{}/{path}", other.as_str());
+                let from = format!("repos/{}/{path}", repository.stage_path(other));
                 if client.copy(&from, &key(path)).is_ok() {
                     return Ok(true);
                 }
@@ -315,6 +318,9 @@ impl Coordinator {
         let mut index = Vec::new();
         index_files(&stage_root, "", &mut index)
             .map_err(|e| format!("cannot read {}: {e}", stage_root.display()))?;
+        // An apt stage holds the indexes of every suite served under
+        // the name; each repository stores its own.
+        index.retain(|path| repository.owns_index_file(path));
         index.sort_by_key(|path| store_order(repository.format, path));
         for path in &index {
             let file_path = stage_root.join(path);

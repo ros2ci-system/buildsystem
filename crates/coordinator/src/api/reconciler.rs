@@ -3070,6 +3070,10 @@ impl Coordinator {
                 Some(repository) if !stored.is_empty() => Value::object([
                     ("format", Value::from(repository.format.as_str())),
                     ("suite", Value::from(repository.suite.as_str())),
+                    // Where it is served: under this name, and for RPM
+                    // in this directory of each stage.
+                    ("served_as", Value::from(repository.served_as.as_str())),
+                    ("release", Value::from(repository.release.as_str())),
                     ("stages", Value::strings(stored)),
                 ]),
                 _ => Value::Null,

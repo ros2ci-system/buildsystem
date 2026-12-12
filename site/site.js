@@ -471,7 +471,8 @@ function readingPanel(distribution, redraw) {
   for (const target of targets) {
     if (seen.has(target.repository)) continue;
     seen.add(target.repository);
-    const address = new URL(`repos/${target.repository}/${stage}`, document.baseURI).href;
+    const served = `repos/${target.read_as.served_as || target.repository}/${stage}${target.read_as.release ? `/${target.read_as.release}` : ''}`;
+    const address = new URL(served, document.baseURI).href;
     const name = target.repository;
     const text = target.read_as.format === 'apt'
       ? `sudo curl -fsSL -o /usr/share/keyrings/${name}.asc ${address}/key.asc\n`

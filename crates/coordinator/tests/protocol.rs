@@ -6211,6 +6211,173 @@ fn a_target_leaves_out_what_it_cannot_build_and_keeps_the_documentation() {
     let _ = fs::remove_file(&key_path);
 }
 
+/// Several repositories are served under one name, each for one release
+/// of an operating system, as the repositories of the existing build
+/// farm are: an apt one for each suite, an RPM one in a directory for
+/// each version.
+#[test]
+fn the_releases_of_an_operating_system_are_served_under_one_name() {
+    let key_path = std::env::temp_dir().join(format!("ros2ci-test-key-rel-{}", std::process::id()));
+    let key =
+        ci_openpgp::SigningKey::generate("Test <test@example.invalid>", 1_795_000_000).unwrap();
+    fs::write(&key_path, key.to_file_text()).unwrap();
+    let repo_url = format!("http://127.0.0.1:{}", free_port());
+    let Some(c) = Coordinator::start(&[
+        "--signing-key",
+        key_path.to_str().unwrap(),
+        "--repo-listen",
+        repo_url.strip_prefix("http://").unwrap(),
+    ]) else {
+        return;
+    };
+    let fetch = |path: &str| c.call(&repo_url, "GET", path, None, None);
+    let create = |text: &str| {
+        c.admin(
+            "POST",
+            "/admin/v1/repositories",
+            Some(ci_json::parse(text).unwrap()),
+        )
+    };
+    let apt = |name: &str, suite: &str, suffix: &str| {
+        format!(
+            r#"{{"name": "{name}", "format": "apt", "suite": "{suite}", "version_suffix": "{suffix}",
+                "architectures": ["amd64"], "source_arch": "amd64", "served_as": "ubuntu"}}"#
+        )
+    };
+    let rpm = |name: &str, release: &str| {
+        format!(
+            r#"{{"name": "{name}", "format": "rpm", "version_suffix": ".el{release}",
+                "architectures": ["amd64"], "source_arch": "amd64", "served_as": "rhel",
+                "release": "{release}"}}"#
+        )
+    };
+    assert_eq!(
+        create(&apt("ubuntu-resolute", "resolute", "resolute")).0,
+        201
+    );
+    assert_eq!(create(&apt("ubuntu-noble", "noble", "noble")).0, 201);
+    // One suite, and one version suffix, once under a name: the files
+    // of the suites are in one pool.
+    let (status, reply) = create(&apt("ubuntu-again", "noble", "other"));
+    assert_eq!(status, 409, "{reply:?}");
+    assert_eq!(
+        str_of(&reply, "error"),
+        "ubuntu-noble, which is served as ubuntu already, has the suite noble"
+    );
+    let (status, reply) = create(&apt("ubuntu-again", "jammy", "noble"));
+    assert_eq!(status, 409, "{reply:?}");
+    // What is served under a name is of one format.
+    let (status, reply) =
+        create(&rpm("rhel-10", "10").replace(r#""served_as": "rhel""#, r#""served_as": "ubuntu""#));
+    assert_eq!(status, 409, "{reply:?}");
+    assert_eq!(create(&rpm("rhel-10", "10")).0, 201);
+    assert_eq!(create(&rpm("rhel-9", "9")).0, 201);
+    let (status, reply) = create(&rpm("rhel-again", "9"));
+    assert_eq!(status, 409, "{reply:?}");
+    // An RPM repository that shares its name has a directory of its own.
+    let (status, reply) = create(&rpm("rhel-plain", "").replace(r#", "release": """#, ""));
+    assert_eq!(status, 409, "{reply:?}");
+    let (status, reply) = create(&rpm("rhel-bad", "testing"));
+    assert_eq!(status, 400, "{reply:?}");
+
+    // Each is a signed repository at once, where a client of the
+    // existing farm would look for it, and nowhere under its own name.
+    for stage in ["building", "testing", "main"] {
+        for suite in ["resolute", "noble"] {
+            let (status, release) = fetch(&format!("/ubuntu/{stage}/dists/{suite}/Release"));
+            assert_eq!(status, 200, "{stage} {suite}");
+            let release = String::from_utf8(release).unwrap();
+            assert!(release.contains(&format!("Origin: ubuntu\nLabel: ubuntu\nSuite: {suite}\n")));
+        }
+        for release in ["9", "10"] {
+            let path = format!("/rhel/{stage}/{release}/x86_64/repodata/repomd.xml");
+            assert_eq!(fetch(&path).0, 200, "{path}");
+            assert_eq!(fetch(&format!("/rhel/{stage}/{release}/key.asc")).0, 200);
+        }
+        assert_eq!(
+            fetch(&format!("/rhel/{stage}/x86_64/repodata/repomd.xml")).0,
+            404
+        );
+        assert_eq!(
+            fetch(&format!("/ubuntu-noble/{stage}/dists/noble/Release")).0,
+            404
+        );
+    }
+    let (_, status) = c.admin("GET", "/admin/v1/repositories/rhel-9", None);
+    assert_eq!(str_of(&status, "served_as"), "rhel");
+    assert_eq!(str_of(&status, "release"), "9");
+
+    // A build published for one release is listed in that release's
+    // index alone, and its file is in the pool they share.
+    let session = c.register("release", "linux", "amd64");
+    let build = |repository: &str, suffix: &str| {
+        let (status, reply) = c.admin(
+            "POST",
+            &format!("/admin/v1/repositories/{repository}/revisions"),
+            Some(Value::object([
+                ("package", Value::from("my_tool")),
+                ("version", Value::from("1.2.3")),
+            ])),
+        );
+        assert_eq!(status, 200, "{reply:?}");
+        let metadata = format!(
+            r#"{{"version": 1, "format": "deb", "packages": [{{"file": "packages/my-tool.deb",
+                "kind": "binary", "fields": [["Package", "ros-rolling-my-tool"],
+                ["Version", "1.2.3-1{suffix}"], ["Architecture", "amd64"]]}}]}}"#
+        );
+        let job_id = c.submit("release", "linux", "amd64");
+        let job = c.claim(&session).unwrap();
+        let mut listed = Vec::new();
+        for (path, data) in [
+            ("packages/my-tool.deb", suffix.as_bytes()),
+            ("repo-metadata.json", metadata.as_bytes()),
+        ] {
+            let target = format!("/worker/v1/jobs/{job_id}/attempts/1/artifacts/{path}");
+            assert_eq!(
+                c.call(&c.worker_url, "PUT", &target, Some(&session), Some(data))
+                    .0,
+                200
+            );
+            listed.push(Value::object([
+                ("path", Value::from(path)),
+                ("size", Value::Int(data.len() as i64)),
+                ("sha256", Value::from(hex_encode(&sha256(data)))),
+            ]));
+        }
+        assert_eq!(c.finish(&session, job, "success", listed).0, 200);
+        let (status, reply) = c.admin(
+            "POST",
+            &format!("/admin/v1/repositories/{repository}/publish"),
+            Some(Value::object([
+                ("job_id", Value::Int(job_id)),
+                ("package", Value::from("my_tool")),
+                ("version", Value::from("1.2.3")),
+                ("revision", Value::Int(1)),
+                ("names", Value::strings(["ros-rolling-my-tool"])),
+            ])),
+        );
+        assert_eq!(status, 200, "{reply:?}");
+    };
+    build("ubuntu-noble", "noble");
+    let listed = |suite: &str| {
+        let path = format!("/ubuntu/building/dists/{suite}/main/binary-amd64/Packages");
+        String::from_utf8(fetch(&path).1).unwrap()
+    };
+    assert!(listed("noble").contains("Version: 1.2.3-1noble\n"));
+    assert_eq!(listed("resolute"), "");
+    build("ubuntu-resolute", "resolute");
+    assert!(listed("resolute").contains("Version: 1.2.3-1resolute\n"));
+    assert!(!listed("noble").contains("resolute"));
+    for suffix in ["noble", "resolute"] {
+        let (status, file) = fetch(&format!(
+            "/ubuntu/building/pool/amd64/my_tool/1.2.3-1{suffix}/my-tool.deb"
+        ));
+        assert_eq!(status, 200);
+        assert_eq!(file, suffix.as_bytes());
+    }
+    let _ = fs::remove_file(&key_path);
+}
+
 /// Two distributions beside each other: each has its own rosdistro, its
 /// own intakes, its own target and its own repository, and nothing that
 /// is done to one touches the other.

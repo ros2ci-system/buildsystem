@@ -525,6 +525,14 @@ const MIGRATIONS: &[&str] = &[
     UPDATE reconciler SET config = (config::jsonb - 'tools')::text WHERE rosdistro <> 'tools';
     UPDATE intakes SET rosdistro = 'tools' WHERE kind = 'tools';
     DROP TABLE m21_owner, m21_tool, m21_from;",
+    // 22: several repositories may be served under one name, each for
+    // one release of an operating system, as the repositories of the
+    // existing build farm are. A repository says the name it is served
+    // under, which is its own unless it is given another, and an RPM
+    // repository the directory of its release.
+    "ALTER TABLE repositories ADD COLUMN served_as text NOT NULL DEFAULT '';
+    ALTER TABLE repositories ADD COLUMN release text NOT NULL DEFAULT '';
+    UPDATE repositories SET served_as = name;",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -1246,8 +1254,10 @@ impl Db {
         self.with(|c| {
             c.transaction(|c| {
                 let created = c.execute(
-                    "INSERT INTO repositories (name, format, suite, version_suffix, architectures, source_arch)
-                     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (name) DO NOTHING",
+                    "INSERT INTO repositories
+                         (name, format, suite, version_suffix, architectures, source_arch,
+                          served_as, release)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (name) DO NOTHING",
                     &[
                         (&repository.name).into(),
                         repository.format.as_str().into(),
@@ -1255,6 +1265,8 @@ impl Db {
                         (&repository.version_suffix).into(),
                         (&repository.architectures.join(" ")).into(),
                         (&repository.source_arch).into(),
+                        (&repository.served_as).into(),
+                        (&repository.release).into(),
                     ],
                 )? > 0;
                 if created {
@@ -1273,24 +1285,25 @@ impl Db {
     pub fn repository(&self, name: &str) -> Result<Option<Repository>, Error> {
         self.with(|c| {
             c.query(
-                "SELECT name, format, suite, version_suffix, architectures, source_arch
-                 FROM repositories WHERE name = $1",
+                &format!("{REPOSITORY_SELECT} WHERE name = $1"),
                 &[name.into()],
             )?
             .first()
-            .map(|row| {
-                Ok(Repository {
-                    name: row.text(0)?.to_string(),
-                    format: Format::parse(row.text(1)?).ok_or_else(|| {
-                        Error::Protocol("a repository has an unknown format".to_string())
-                    })?,
-                    suite: row.text(2)?.to_string(),
-                    version_suffix: row.text(3)?.to_string(),
-                    architectures: row.text(4)?.split(' ').map(str::to_string).collect(),
-                    source_arch: row.text(5)?.to_string(),
-                })
-            })
+            .map(repository_from_row)
             .transpose()
+        })
+    }
+
+    /// The repositories that are served under a name.
+    pub fn repositories_served_as(&self, served_as: &str) -> Result<Vec<Repository>, Error> {
+        self.with(|c| {
+            c.query(
+                &format!("{REPOSITORY_SELECT} WHERE served_as = $1 ORDER BY name"),
+                &[served_as.into()],
+            )?
+            .iter()
+            .map(repository_from_row)
+            .collect()
         })
     }
 
@@ -4310,6 +4323,23 @@ fn admin_token_from_row(row: &Row) -> Result<AdminToken, Error> {
         templates: list(row.text(4)?),
         revoked: row.bool(5)?,
         created_at: row.text(6)?.to_string(),
+    })
+}
+
+const REPOSITORY_SELECT: &str = "SELECT name, format, suite, version_suffix, architectures,
+    source_arch, served_as, release FROM repositories";
+
+fn repository_from_row(row: &Row) -> Result<Repository, Error> {
+    Ok(Repository {
+        name: row.text(0)?.to_string(),
+        format: Format::parse(row.text(1)?)
+            .ok_or_else(|| Error::Protocol("a repository has an unknown format".to_string()))?,
+        suite: row.text(2)?.to_string(),
+        version_suffix: row.text(3)?.to_string(),
+        architectures: row.text(4)?.split(' ').map(str::to_string).collect(),
+        source_arch: row.text(5)?.to_string(),
+        served_as: row.text(6)?.to_string(),
+        release: row.text(7)?.to_string(),
     })
 }
 

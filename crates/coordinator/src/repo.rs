@@ -28,7 +28,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ci_crypto::{hex_encode, sha256};
@@ -108,6 +108,56 @@ pub struct Repository {
     pub architectures: Vec<String>,
     /// The architecture whose builds supply the source packages.
     pub source_arch: String,
+    /// The name it is served under, and its directory. Several
+    /// repositories may be served under one name, each for one release
+    /// of an operating system, as the repositories of the existing
+    /// build farm are: `ubuntu` with a suite for each Ubuntu release,
+    /// `rhel` with a directory for each version. Its own name unless it
+    /// was given another.
+    pub served_as: String,
+    /// RPM only: the directory of this release under each stage, such
+    /// as `10`. Empty when the repository has the stage to itself.
+    pub release: String,
+}
+
+impl Repository {
+    /// Where its package files are, under the directory that holds
+    /// every repository. An apt repository shares this with the others
+    /// served under its name: their files are told apart by the version
+    /// suffix in their paths.
+    pub fn files_root(&self, repositories: &Path) -> PathBuf {
+        let base = repositories.join(&self.served_as);
+        match self.release.is_empty() {
+            true => base,
+            false => base.join(&self.release),
+        }
+    }
+
+    /// Where a stage of it is, as a client reads it.
+    pub fn stage_root(&self, repositories: &Path, stage: Stage) -> PathBuf {
+        repositories.join(self.stage_path(stage))
+    }
+
+    /// The same as a path below where the repositories are served:
+    /// `ubuntu/testing`, `rhel/testing/10`.
+    pub fn stage_path(&self, stage: Stage) -> String {
+        match self.release.is_empty() {
+            true => format!("{}/{}", self.served_as, stage.as_str()),
+            false => format!("{}/{}/{}", self.served_as, stage.as_str(), self.release),
+        }
+    }
+
+    /// Whether a file of a stage's index, by its path in the stage, is
+    /// this repository's. An apt stage holds the indexes of every suite
+    /// served under the name.
+    pub fn owns_index_file(&self, path: &str) -> bool {
+        match self.format {
+            Format::Apt => path
+                .strip_prefix("dists/")
+                .is_none_or(|rest| rest.split('/').next() == Some(self.suite.as_str())),
+            Format::Rpm => true,
+        }
+    }
 }
 
 /// The name a package format gives an architecture that jobs call
@@ -778,20 +828,20 @@ fn link_directory(link: &Path, target: &Path) -> io::Result<()> {
     ));
 }
 
-/// Writes the index of one stage of the repository stored under `root`
-/// and signs it. `files` is what the builds in the stage's list hold;
-/// their paths are relative to `root`, where every stage's files are.
-/// The stage's own directory reaches them through a link, so that it is
-/// a whole repository to a client and to any plain file server.
+/// Writes the index of one stage of the repository and signs it. The
+/// stage is at `stage_root`. `files` is what the builds in the stage's
+/// list hold; their paths are relative to `root`, where every stage's
+/// files are. The stage's own directory reaches them through a link, so
+/// that it is a whole repository to a client and to any plain file
+/// server.
 pub fn write_stage_index(
     root: &Path,
-    stage: Stage,
+    stage_root: &Path,
     repository: &Repository,
     files: &[Stored],
     key: &SigningKey,
     now: u64,
 ) -> io::Result<()> {
-    let stage_root = root.join(stage.as_str());
     match repository.format {
         Format::Apt => {
             fs::create_dir_all(root.join("pool"))?;
@@ -801,16 +851,22 @@ pub fn write_stage_index(
             for section in rpm_sections(repository) {
                 fs::create_dir_all(root.join(&section).join("Packages"))?;
                 // From the section's directory in the stage up to the
-                // repository's root.
-                let up = "../".repeat(1 + section.split('/').count());
+                // directory the repository is served from, and down to
+                // its files: a release has a directory of its own in
+                // the stage and beside the stages.
+                let (levels, down) = match repository.release.is_empty() {
+                    true => (1, String::new()),
+                    false => (2, format!("{}/", repository.release)),
+                };
+                let up = "../".repeat(levels + section.split('/').count());
                 link_directory(
                     &stage_root.join(&section).join("Packages"),
-                    Path::new(&format!("{up}{section}/Packages")),
+                    Path::new(&format!("{up}{down}{section}/Packages")),
                 )?;
             }
         }
     }
-    write_index(&stage_root, repository, files, key, now)
+    write_index(stage_root, repository, files, key, now)
 }
 
 /// Removes the index a repository had at its root before it had stages.
@@ -897,7 +953,7 @@ fn write_apt_index(
     let release = format!(
         "Origin: {name}\nLabel: {name}\nSuite: {suite}\nCodename: {suite}\nDate: {date}\n\
          Architectures: {architectures}\nComponents: main\nAcquire-By-Hash: yes\nSHA256:\n{listing}",
-        name = repository.name,
+        name = repository.served_as,
         suite = repository.suite,
         date = release_date(now),
         architectures = repository.architectures.join(" "),
@@ -1038,6 +1094,8 @@ mod tests {
             version_suffix: String::new(),
             architectures: vec!["amd64".to_string(), "arm64".to_string()],
             source_arch: "amd64".to_string(),
+            served_as: "test".to_string(),
+            release: String::new(),
         }
     }
 
@@ -1451,16 +1509,32 @@ mod tests {
         let repository = repository(Format::Apt);
         write_stage_index(
             &apt,
-            Stage::Building,
+            &apt.join("building"),
             &repository,
             &stored(&planned),
             &key,
             1_795_694_400,
         )
         .unwrap();
-        write_stage_index(&apt, Stage::Testing, &repository, &[], &key, 1_795_694_400).unwrap();
+        write_stage_index(
+            &apt,
+            &apt.join("testing"),
+            &repository,
+            &[],
+            &key,
+            1_795_694_400,
+        )
+        .unwrap();
         // A second time changes nothing about the link.
-        write_stage_index(&apt, Stage::Testing, &repository, &[], &key, 1_795_694_460).unwrap();
+        write_stage_index(
+            &apt,
+            &apt.join("testing"),
+            &repository,
+            &[],
+            &key,
+            1_795_694_460,
+        )
+        .unwrap();
         let listed = |stage: &str| {
             fs::read_to_string(
                 apt.join(stage)
@@ -1495,7 +1569,15 @@ mod tests {
         }
         fs::create_dir_all(rpm.join("x86_64/repodata")).unwrap();
         let files = [stored(&binary), stored(&debug)].concat();
-        write_stage_index(&rpm, Stage::Main, &repository, &files, &key, 1_795_694_400).unwrap();
+        write_stage_index(
+            &rpm,
+            &rpm.join("main"),
+            &repository,
+            &files,
+            &key,
+            1_795_694_400,
+        )
+        .unwrap();
         for planned in [&binary[0], &debug[0]] {
             // The index names the file from its section's directory.
             let section = rpm.join("main").join(&planned.section);

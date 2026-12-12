@@ -224,12 +224,18 @@ Commands:
       user id says whose key it is, conventionally: Name <address>
   create-repository --name <name> --format apt|rpm --version-suffix <text>
                     --architectures <arch>[,<arch>] --source-arch <arch>
-                    [--suite <suite>]
+                    [--suite <suite>] [--served-as <name>] [--release <dir>]
       Creates an empty, signed package repository. The version suffix
       follows the rebuild counter in package versions: the release code
       name for apt (resolute), the dist tag for RPM (.el10). Source
       packages are taken from the builds of the source architecture. An
       apt repository needs its suite.
+      A repository is for one release of an operating system. Several
+      are served under one name with --served-as, as the repositories
+      of the existing build farm are: apt ones as the suites of one
+      repository (ubuntu/testing, with dists/resolute and dists/noble),
+      RPM ones each in the directory --release names (rhel/testing/10).
+      Without --served-as a repository is served under its own name.
       A repository has three stages, each a whole signed repository of
       its own: <name>/building, which holds every build as soon as it is
       published and is what package builds read; <name>/testing, which
@@ -1515,6 +1521,8 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                     "architectures",
                     "source-arch",
                     "suite",
+                    "served-as",
+                    "release",
                 ],
             )?;
             if !positional.is_empty() {
@@ -1533,6 +1541,12 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                 ),
                 ("source_arch", Value::from(option(&options, "source-arch")?)),
             ];
+            if let Ok(served_as) = option(&options, "served-as") {
+                body.push(("served_as", Value::from(served_as)));
+            }
+            if let Ok(release) = option(&options, "release") {
+                body.push(("release", Value::from(release)));
+            }
             if let Ok(suite) = option(&options, "suite") {
                 body.push(("suite", Value::from(suite)));
             }
