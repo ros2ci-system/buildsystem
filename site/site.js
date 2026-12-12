@@ -568,6 +568,49 @@ async function distributions() {
   ];
 }
 
+/** The tools of the build system: what the jobs run with. A tool is
+ * built by one job for every target that takes its packages, in every
+ * distribution, and is rebuilt for all of them together. */
+async function tools() {
+  const fetched = await fetchJson('data/tools.json');
+  const listed = fetched ? fetched.value.tools : [];
+  if (!listed.length) return [el('h1', { text: 'Tools' }), el('p', { class: 'note', text: 'No tool is built here.' })];
+  const stage = (value, before) => (value === 1 ? before : value);
+  const rows = listed.flatMap(([toolName, builds]) => builds.map(([distributionName, targetName, entry], index) => {
+    const [state, version, revision, job, message, building, testing, main] = entry;
+    const inTesting = stage(testing, building);
+    const inMain = stage(main, inTesting || building);
+    return el('tr', {},
+      index === 0 ? el('th', { scope: 'rowgroup', rowspan: String(builds.length), text: toolName }) : null,
+      el('td', {}, el('a', { href: `distribution.html?name=${encodeURIComponent(distributionName)}`, text: distributionName })),
+      el('td', { text: targetName }),
+      el('td', {}, statePill(state)),
+      el('td', { class: 'mono', text: version ? `${version}-${revision}` : '' }),
+      el('td', { class: 'mono', text: building || '' }),
+      el('td', { class: 'mono', text: inTesting || '' }),
+      el('td', { class: 'mono', text: inMain || '' }),
+      el('td', { class: 'wrap', text: message }),
+      el('td', {}, jobLink(job)),
+      control.api && index === 0 ? el('td', { rowspan: String(builds.length) }, button('Rebuild', 'small', () => ask({
+        title: `Rebuild the tool ${toolName} for every target`,
+        text: `One new job builds ${toolName} again, and its packages are published for every target that takes them, in every distribution: ${[...new Set(builds.map(([name]) => name))].join(', ')}.`,
+        need: 'operator', confirm: 'Rebuild',
+        run: async (token) => {
+          const reply = await call(token, 'POST', '/admin/v1/reconciler/tools/rebuild', { tool: toolName });
+          return `Rebuild of the tool ${toolName} asked for on ${plural(reply.targets, 'target', 'targets')}.`;
+        },
+      }))) : null);
+  }));
+  const headings = ['Tool', 'Distribution', 'Target', 'State', 'Release', 'In building', 'In testing', 'In main', 'Why', 'Last job'];
+  return [
+    el('div', { class: 'head' }, el('h1', { text: 'Tools' }),
+      el('span', { class: 'quiet', text: plural(listed.length, 'tool', 'tools') })),
+    el('p', { class: 'quiet', text: 'The jobs run with these. They are part of the build system and of no distribution: a tool is built by one job, and its packages are listed in the repository of every target that takes them.' }),
+    ...controlParts(),
+    el('section', { class: 'panel' }, table(control.api ? [...headings, 'Control'] : headings, rows)),
+  ];
+}
+
 // What the distribution page remembers between refreshes.
 const distributionView = { filter: 'all', search: '', page: 0, picked: null, written: null, parts: null };
 
@@ -712,20 +755,10 @@ async function distribution() {
     pager(),
     table(['Package', ...d.targets.map((target) => target.name)], rows),
     pager()));
-  // The build system's own tools are built for the targets and listed
-  // in their repositories, but they are not packages of the distribution.
-  if (d.tools && d.tools.length) {
-    parts.push(el('section', { class: 'panel' },
-      el('div', { class: 'head' }, el('h2', { text: 'Tools of the build system' }),
-        el('span', { class: 'quiet right', text: plural(d.tools.length, 'tool', 'tools') })),
-      el('p', { class: 'note-plain', text: `The jobs are run with these. They are built for each target and listed in its repository, and they are not packages of ${d.name}: the counts above leave them out.` }),
-      table(['Tool', ...d.targets.map((target) => target.name)],
-        d.tools.map(([toolName, entries]) => el('tr', {},
-          el('td', { text: toolName }),
-          entries.map((entry) => el('td', {}, entry
-            ? [statePill(entry[0]), entry[1] ? el('span', { class: 'mono quiet', text: ` ${entry[1]}-${entry[2]}` }) : null]
-            : ''))))))));
-  }
+  // The build system's own tools are built for the targets too, and
+  // are not packages of the distribution: they have a page of their own.
+  parts.push(el('p', { class: 'quiet' }, 'The tools the jobs run with are not packages of this distribution. They are on the ',
+    el('a', { href: 'tools.html', text: 'Tools page' }), '.'));
   view.parts = parts;
   return parts;
 }
@@ -1484,7 +1517,7 @@ async function submit() {
   return parts;
 }
 
-const pages = { index: home, distributions, distribution, jobs, job, workers, system, worker, submit };
+const pages = { index: home, distributions, distribution, tools, jobs, job, workers, system, worker, submit };
 let drawing = false;
 let refreshSeconds = ['system', 'workers'].includes(document.body.dataset.page) ? HEALTH_REFRESH_SECONDS : REFRESH_SECONDS;
 let timer = null;

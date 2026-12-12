@@ -2603,6 +2603,41 @@ impl Db {
         })
     }
 
+    /// Whether any target has this name as a tool.
+    pub fn is_tool(&self, name: &str) -> Result<bool, Error> {
+        self.with(|c| {
+            Ok(!c
+                .query(
+                    "SELECT 1 FROM package_builds WHERE package = $1 AND tool LIMIT 1",
+                    &[name.into()],
+                )?
+                .is_empty())
+        })
+    }
+
+    /// Makes the last build of a tool count as out of date on every
+    /// target of every distribution, and forgets the jobs that built
+    /// it, so that it is built again and not taken from them. Returns
+    /// how many targets that changed.
+    pub fn mark_tool_stale(&self, name: &str) -> Result<u64, Error> {
+        self.with(|c| {
+            c.transaction(|c| {
+                let changed = c.execute(
+                    "UPDATE package_builds SET state = 'stale', updated_at = now()
+                     WHERE package = $1 AND tool AND state IN ('published', 'failed')",
+                    &[name.into()],
+                )?;
+                if changed > 0 {
+                    c.execute(
+                        "DELETE FROM tool_jobs WHERE starts_with(build, $1 || ' ')",
+                        &[name.into()],
+                    )?;
+                }
+                Ok(changed)
+            })
+        })
+    }
+
     pub fn forget_package_build(&self, target: &str, package: &str) -> Result<(), Error> {
         self.with(|c| {
             c.execute(

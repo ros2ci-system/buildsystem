@@ -535,8 +535,11 @@ ci-admin rebuild --package rcutils
   the job is told it. A tool is built once: the
   targets share the job. It waits for the tools that make what its
   packages need. A tool is not a package of the distribution: the
-  status and the site count and list the tools apart from the
-  distribution's packages, under their own names.
+  status counts the tools apart from the distribution's packages, and
+  the site lists them on a page of their own, Tools, with each tool's
+  build on every target of every distribution. A tool is rebuilt for
+  all of them together, by one new job: `ci-admin rebuild-tool <name>`,
+  or the button on that page. `ci-admin rebuild` refuses a tool.
   The same file may list binaries under `binaries`: packages that
   cannot be built because their source is not public, such as RTI's
   Connext. A binary is a set of Debian package files, each with the
@@ -663,7 +666,8 @@ ci-coordinator ... --publish-url https://store.example/bucket/folder \
   store that fails, or a coordinator that stops, delays publishing and
   loses none of it. Given a `--publish-url` it has not published to
   before, the coordinator publishes every job again.
-- **The pages** are `index.html`, `distributions.html`, which lists
+- **The pages** are `index.html`, `tools.html`, which lists the build
+  system's tools and rebuilds one, `distributions.html`, which lists
   each distribution with its targets, `distribution.html?name=<name>`,
   `jobs.html`, `job.html?id=<id>`, `workers.html`, `worker.html?machine=<name>`,
   `system.html` and `submit.html`. They are plain files

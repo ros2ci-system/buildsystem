@@ -12,6 +12,8 @@
 //! - `data/overview.json`, `data/jobs.json`, `data/workers.json`,
 //!   `data/health.json`, `data/health-month.json` and
 //!   `data/distributions/<name>.json`: written when they change.
+//! - `data/tools.json`: the build system's tools, each with its build
+//!   on every target of every distribution.
 //! - `data/machines/<name>/day.json` and `.../month.json`: the history
 //!   of the machine of each worker, written every few minutes and every
 //!   hour.
@@ -23,7 +25,7 @@
 //! Every document says when it was written. The files of the site itself
 //! are stored once, when the coordinator starts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -484,10 +486,61 @@ impl Coordinator {
         self.publish_machines(publisher, &shown, &mut done)?;
 
         let mut distributions = Vec::new();
-        for (name, summary, whole) in self.distribution_documents()? {
+        // The tools are part of the build system and not of a
+        // distribution: they are taken out of each distribution's
+        // document and published together, each with its build on every
+        // target of every distribution.
+        let mut tools: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for (name, summary, mut whole) in self.distribution_documents()? {
+            let targets: Vec<Value> = whole
+                .get("targets")
+                .and_then(Value::as_array)
+                .unwrap_or_default()
+                .iter()
+                .map(|target| target.get("name").cloned().unwrap_or(Value::Null))
+                .collect();
+            if let Value::Object(fields) = &mut whole {
+                if let Some(at) = fields.iter().position(|(key, _)| key == "tools") {
+                    let (_, listed) = fields.remove(at);
+                    for tool in listed.as_array().unwrap_or_default() {
+                        let [Value::String(tool), Value::Array(entries)] =
+                            tool.as_array().unwrap_or_default()
+                        else {
+                            continue;
+                        };
+                        for (target, entry) in targets.iter().zip(entries) {
+                            if !entry.is_null() {
+                                tools
+                                    .entry(tool.clone())
+                                    .or_default()
+                                    .push(Value::Array(vec![
+                                        Value::from(name.as_str()),
+                                        target.clone(),
+                                        entry.clone(),
+                                    ]));
+                            }
+                        }
+                    }
+                }
+            }
             publisher.document(&format!("data/distributions/{name}.json"), whole, &mut done)?;
             distributions.push(summary);
         }
+        publisher.document(
+            "data/tools.json",
+            Value::object([(
+                "tools",
+                Value::Array(
+                    tools
+                        .into_iter()
+                        .map(|(tool, builds)| {
+                            Value::Array(vec![Value::from(tool), Value::Array(builds)])
+                        })
+                        .collect(),
+                ),
+            )]),
+            &mut done,
+        )?;
         publisher.document(
             "data/overview.json",
             Value::object([

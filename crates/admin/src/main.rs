@@ -205,6 +205,10 @@ Commands:
       distribution. Everything that depends on it is then built again
       too. With more than one distribution, say which with --rosdistro
       or name a target.
+  rebuild-tool <name>
+      Has a tool of the build system built again: by one new job, for
+      every target that takes its packages, in every distribution.
+      The rebuild command is for a distribution's packages and refuses a tool.
   remove-distribution <name>
       Removes the reconciler's settings for a distribution, so that
       nothing more is built for it. Its repositories, its builds and
@@ -1308,6 +1312,23 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                 "/admin/v1/reconciler/rebuild",
                 Some(&Value::object(body)),
             )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "rebuild-tool" => {
+            let (options, positional) = parse_args(args, &[])?;
+            only_options(&options, &[])?;
+            let [tool] = positional.as_slice() else {
+                return Err("usage: ci-admin rebuild-tool <name>".to_string());
+            };
+            let reply = admin.json(
+                "POST",
+                "/admin/v1/reconciler/tools/rebuild",
+                Some(&Value::object([("tool", Value::from(tool.as_str()))])),
+            )?;
+            println!(
+                "rebuild of the tool {tool} asked for on {} target(s)",
+                reply.get("targets").and_then(Value::as_i64).unwrap_or(0)
+            );
             Ok(ExitCode::SUCCESS)
         }
         "reconcile-status" => {

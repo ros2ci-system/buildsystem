@@ -78,6 +78,7 @@ pub(super) fn needed(method: &str, segments: &[&str]) -> Class {
         ("POST", ["workers", _, "drain" | "disconnect" | "reconnect"])
         | ("POST", ["pools", _, "pause" | "resume"])
         | ("POST", ["reconciler", "rebuild"])
+        | ("POST", ["reconciler", "tools", "rebuild"])
         | ("POST", ["reconciler", "intake"])
         | ("POST", ["reconciler", "targets", _, "hold"])
         | ("POST", ["alerts", "test"]) => Class::Operator,

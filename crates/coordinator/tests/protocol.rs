@@ -3227,6 +3227,39 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         testing.starts_with("lists all 2 packages and all 3 tools"),
         "{testing}"
     );
+    // A tool is not rebuilt as a package of a distribution is, but by
+    // itself: one new job builds it again, and it is published under the
+    // next rebuild counter.
+    let rebuild =
+        |path: &str, body: &str| c.admin("POST", path, Some(ci_json::parse(body).unwrap()));
+    let (status, reply) = rebuild("/admin/v1/reconciler/rebuild", r#"{"package": "b-tool"}"#);
+    assert_eq!(status, 400, "{reply:?}");
+    let (status, _) = rebuild("/admin/v1/reconciler/tools/rebuild", r#"{"tool": "low"}"#);
+    assert_eq!(status, 404, "a package is not a tool");
+    let (status, reply) = rebuild(
+        "/admin/v1/reconciler/tools/rebuild",
+        r#"{"tool": "b-tool"}"#,
+    );
+    assert_eq!(status, 200, "{reply:?}");
+    assert_eq!(reply.get("targets").and_then(Value::as_i64), Some(1));
+    let (again, parameters, _) = next_job();
+    assert_eq!(str_of(&parameters, "project"), "b-tool");
+    // It is a new job: the one that built it before has finished.
+    finish_with(
+        again,
+        "success",
+        &[
+            ("packages/python3-b-tool_2.0.0-1_all.deb", b"second, again"),
+            ("repo-metadata.json", metadata.as_bytes()),
+        ],
+    );
+    wait_for(&[
+        "a-binary up_to_date 1",
+        "a-tool up_to_date 1",
+        "b-tool up_to_date 2",
+        "high up_to_date 8",
+        "low up_to_date 10",
+    ]);
     // Nothing more is queued: the tool is built once.
     thread::sleep(Duration::from_secs(3));
     let (_, reply) = c.worker("/worker/v1/claim", &session, Value::object::<&str>([]));
@@ -4907,6 +4940,11 @@ fn each_class_is_refused_everything_outside_its_list() {
         ("POST", "/admin/v1/pools/ci/pause".into(), "operator"),
         ("POST", "/admin/v1/pools/ci/resume".into(), "operator"),
         ("POST", "/admin/v1/reconciler/rebuild".into(), "operator"),
+        (
+            "POST",
+            "/admin/v1/reconciler/tools/rebuild".into(),
+            "operator",
+        ),
         ("POST", "/admin/v1/reconciler/intake".into(), "operator"),
         (
             "POST",

@@ -843,6 +843,9 @@ impl Coordinator {
             ("POST", ["admin", "v1", "reconciler", "rebuild"]) => {
                 self.rebuild_package(admin, request)
             }
+            ("POST", ["admin", "v1", "reconciler", "tools", "rebuild"]) => {
+                self.rebuild_tool(admin, request)
+            }
             ("POST", ["admin", "v1", "reconciler", "intake"]) => self.retry_intake(admin, request),
             ("DELETE", ["admin", "v1", "reconciler", "distributions", name]) => {
                 self.remove_distribution(admin, name)

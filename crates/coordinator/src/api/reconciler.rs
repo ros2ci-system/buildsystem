@@ -3019,6 +3019,13 @@ impl Coordinator {
                 .ok_or_else(|| reject(404, "no such target"))?,
             None => self.distribution_named(rosdistro)?,
         };
+        if self.db.is_tool(package)? {
+            return Err(reject(
+                400,
+                "that is a tool of the build system: it is rebuilt for every distribution \
+                 together, with the rebuild of a tool",
+            ));
+        }
         let mut changed = 0;
         for name in config.targets.iter().map(|t| t.name.as_str()) {
             if target.is_none_or(|target| target == name) {
@@ -3034,6 +3041,30 @@ impl Coordinator {
                 "asked for a rebuild of {package} of {} on {changed} target(s)",
                 config.rosdistro
             ),
+        );
+        Ok(json_ok(Value::object([(
+            "targets",
+            Value::Int(changed as i64),
+        )])))
+    }
+
+    /// Makes the build of a tool count as out of date on every target
+    /// that has it, in every distribution, so that it is built again:
+    /// by one new job that the targets share, as its first build was.
+    pub(super) fn rebuild_tool(
+        &self,
+        admin: &str,
+        request: &mut Request<'_>,
+    ) -> Result<Response, Reject> {
+        let body = read_json(request)?;
+        let tool = str_field(&body, "tool")?;
+        let changed = self.db.mark_tool_stale(tool)?;
+        if changed == 0 {
+            return Err(reject(404, "no published build of a tool of that name"));
+        }
+        did(
+            admin,
+            format_args!("asked for a rebuild of the tool {tool} on {changed} target(s)"),
         );
         Ok(json_ok(Value::object([(
             "targets",
