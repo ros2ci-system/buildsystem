@@ -484,7 +484,10 @@ ci-admin rebuild --package rcutils
   `packages` that the set must hold, a `package_count` it must reach,
   and a `package_percent` of the target's packages it must reach. These
   are the sync criteria of the existing build farm. A set that does not
-  pass is not promoted, and testing stays as it is.
+  pass is not promoted, and testing stays as it is. The gate is about
+  the distribution's packages: the build system's tools are in the set,
+  and count neither towards what it holds nor towards the target's
+  packages. A target without a `health_gate` has no gate.
 - **Holding testing.** `ci-admin hold-testing <target>` stops promotion
   to a target's testing stage until `ci-admin release-testing <target>`.
   `reconcile-status` shows for each target why testing is as it is.

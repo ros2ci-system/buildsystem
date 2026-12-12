@@ -2230,8 +2230,9 @@ impl Coordinator {
     ) -> Result<(), String> {
         let err = |e: ci_postgres::Error| e.to_string();
         // The health gate counts the distribution's packages, built here
-        // or not. The set holds only what is built here.
-        let all = wanted.len();
+        // or not, and not the build system's tools. The set holds only
+        // what is built here.
+        let all = wanted.values().filter(|package| !package.is_tool()).count();
         let (format, suffix) = self.package_format(target)?;
         let (wanted, not_built) = built_here(target, wanted, unresolved, &format, &suffix);
         let wanted = &wanted;
@@ -2311,7 +2312,14 @@ impl Coordinator {
                     }
                 ),
             };
-            if let Some(refusal) = target.health_gate.refusal(all, &set) {
+            // The gate is about the distribution's packages: the tools
+            // in the set do not count towards it.
+            let packages_held: BTreeMap<String, String> = set
+                .iter()
+                .filter(|(name, _)| !wanted[*name].is_tool())
+                .map(|(name, build)| (name.clone(), build.clone()))
+                .collect();
+            if let Some(refusal) = target.health_gate.refusal(all, &packages_held) {
                 format!("not promoted: {refusal} ({holds})")
             } else {
                 let to = build_list(
