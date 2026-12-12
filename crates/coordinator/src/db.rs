@@ -449,6 +449,18 @@ const MIGRATIONS: &[&str] = &[
     UPDATE intakes SET rosdistro = (SELECT rosdistro FROM reconciler LIMIT 1)
         WHERE EXISTS (SELECT 1 FROM reconciler);
     CREATE INDEX intakes_of ON intakes (rosdistro, kind, id);",
+    // 20: a record of a build says whether it is of a tool. A tool is
+    // part of the build system and not a package of the distribution,
+    // though it is built for the distribution's targets and listed in
+    // its repositories. What there was is a tool when a tools intake
+    // that was taken in names it.
+    "ALTER TABLE package_builds ADD COLUMN tool boolean NOT NULL DEFAULT false;
+    UPDATE package_builds SET tool = true WHERE package IN (
+        SELECT named ->> 'name'
+        FROM intakes, jsonb_array_elements(
+            CASE WHEN kind = 'tools' AND state = 'done' AND detail LIKE '{%'
+                 THEN coalesce(detail::jsonb -> 'tools', '[]')
+                      || coalesce(detail::jsonb -> 'binaries', '[]') END) AS named);",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -926,6 +938,9 @@ pub struct PackageBuild {
     pub retry_due: bool,
     pub next_retry_at: Option<String>,
     pub message: String,
+    /// Whether this is a tool of the build system and not a package of
+    /// the distribution.
+    pub tool: bool,
 }
 
 /// A release in the source archive.
@@ -2480,7 +2495,7 @@ impl Db {
                 &format!(
                     "SELECT package, state, status, inputs, version, revision, job_id, attempts,
                             coalesce(next_retry_at <= now(), true),
-                            to_char(next_retry_at AT TIME ZONE 'UTC', {TIMESTAMP}), message
+                            to_char(next_retry_at AT TIME ZONE 'UTC', {TIMESTAMP}), message, tool
                      FROM package_builds WHERE target = $1 ORDER BY package"
                 ),
                 &[target.into()],
@@ -2499,6 +2514,7 @@ impl Db {
                     retry_due: row.bool(8)?,
                     next_retry_at: row.get(9).map(str::to_string),
                     message: row.text(10)?.to_string(),
+                    tool: row.bool(11)?,
                 })
             })
             .collect()
@@ -2517,14 +2533,14 @@ impl Db {
             c.execute(
                 "INSERT INTO package_builds
                      (target, package, state, status, inputs, version, revision, job_id,
-                      attempts, message, next_retry_at)
+                      attempts, message, next_retry_at, tool)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                         now() + $11::bigint * interval '1 second')
+                         now() + $11::bigint * interval '1 second', $12)
                  ON CONFLICT (target, package) DO UPDATE
                  SET state = excluded.state, status = excluded.status, inputs = excluded.inputs,
                      version = excluded.version, revision = excluded.revision,
                      job_id = excluded.job_id, attempts = excluded.attempts,
-                     message = excluded.message, updated_at = now(),
+                     message = excluded.message, updated_at = now(), tool = excluded.tool,
                      next_retry_at = coalesce(excluded.next_retry_at, package_builds.next_retry_at)",
                 &[
                     target.into(),
@@ -2538,6 +2554,7 @@ impl Db {
                     build.attempts.into(),
                     (&build.message).into(),
                     retry_in.into(),
+                    build.tool.into(),
                 ],
             )
             .map(|_| ())
@@ -2561,8 +2578,8 @@ impl Db {
                     c.execute(
                         "INSERT INTO package_builds
                              (target, package, state, status, inputs, version, revision, job_id,
-                              attempts, message)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                              attempts, message, tool)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                          ON CONFLICT (target, package) DO UPDATE
                          SET status = excluded.status, message = excluded.message,
                              updated_at = now()",
@@ -2577,6 +2594,7 @@ impl Db {
                             build.job_id.into(),
                             build.attempts.into(),
                             (&build.message).into(),
+                            build.tool.into(),
                         ],
                     )?;
                 }

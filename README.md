@@ -534,7 +534,9 @@ ci-admin rebuild --package rcutils
   package carries the version suffix of the target's repository, and
   the job is told it. A tool is built once: the
   targets share the job. It waits for the tools that make what its
-  packages need, and is shown among the packages under its own name.
+  packages need. A tool is not a package of the distribution: the
+  status and the site count and list the tools apart from the
+  distribution's packages, under their own names.
   The same file may list binaries under `binaries`: packages that
   cannot be built because their source is not public, such as RTI's
   Connext. A binary is a set of Debian package files, each with the

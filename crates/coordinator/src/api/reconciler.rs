@@ -2083,7 +2083,9 @@ impl Coordinator {
                 retry_due: true,
                 next_retry_at: None,
                 message: String::new(),
+                tool: false,
             });
+            row.tool = wanted.get(name).is_some_and(Wanted::is_tool);
             without_stale_reason(&mut row);
             let retry_in = None;
 
@@ -2172,7 +2174,9 @@ impl Coordinator {
                 retry_due: true,
                 next_retry_at: None,
                 message: String::new(),
+                tool: false,
             });
+            row.tool = wanted.get(name).is_some_and(Wanted::is_tool);
             // A build of it that is still queued or running is left to
             // finish; it is looked at again when it has.
             if row.state == "building" {
@@ -2197,7 +2201,9 @@ impl Coordinator {
                 retry_due: true,
                 next_retry_at: None,
                 message: String::new(),
+                tool: false,
             });
+            row.tool = wanted.get(name).is_some_and(Wanted::is_tool);
             row.status = "blocked".to_string();
             row.message = CYCLE_REASON.to_string();
             self.save_build(target, before, &row, None, &mut later)?;
@@ -2273,15 +2279,30 @@ impl Coordinator {
                 .filter(|name| !set.contains_key(*name))
                 .map(String::as_str)
                 .collect();
+            // The stage lists the tools too, but they are not packages
+            // of the distribution, so they are counted by themselves.
+            let tools_wanted = wanted.values().filter(|package| package.is_tool()).count();
+            let tools_held = set.keys().filter(|name| wanted[*name].is_tool()).count();
+            let and_tools = |tools: String| match tools_wanted {
+                0 => String::new(),
+                _ => format!(" and {tools} tools"),
+            };
             let holds = match left_out.len() {
-                0 if !not_built.is_empty() => {
-                    format!("all {} packages that are built for this target", set.len())
-                }
-                0 => format!("all {} packages", set.len()),
+                0 if !not_built.is_empty() => format!(
+                    "all {} packages that are built for this target{}",
+                    set.len() - tools_held,
+                    and_tools(format!("all {tools_held}"))
+                ),
+                0 => format!(
+                    "all {} packages{}",
+                    set.len() - tools_held,
+                    and_tools(format!("all {tools_held}"))
+                ),
                 n => format!(
-                    "{} of {} packages; not {}{}",
-                    set.len(),
-                    wanted.len(),
+                    "{} of {} packages{}; not {}{}",
+                    set.len() - tools_held,
+                    wanted.len() - tools_wanted,
+                    and_tools(format!("{tools_held} of {tools_wanted}")),
                     left_out[..n.min(10)].join(", "),
                     if n > 10 {
                         format!(" and {} more", n - 10)
@@ -2685,8 +2706,15 @@ impl Coordinator {
         for target in &config.targets {
             let stage = stages.get(&target.name).cloned().unwrap_or_default();
             let rows = self.db.package_builds(&target.name)?;
+            // A tool is not a package of the distribution: it is
+            // counted by itself.
             let mut counts: BTreeMap<&str, i64> = BTreeMap::new();
+            let mut tool_counts: BTreeMap<&str, i64> = BTreeMap::new();
             for row in &rows {
+                let counts = match row.tool {
+                    true => &mut tool_counts,
+                    false => &mut counts,
+                };
                 *counts.entry(row.status.as_str()).or_default() += 1;
             }
             targets.push(Value::object([
@@ -2714,12 +2742,21 @@ impl Coordinator {
                     ),
                 ),
                 (
+                    "tool_counts",
+                    Value::object(
+                        tool_counts
+                            .into_iter()
+                            .map(|(status, n)| (status, Value::Int(n))),
+                    ),
+                ),
+                (
                     "packages",
                     Value::Array(
                         rows.iter()
                             .map(|row| {
                                 Value::object([
                                     ("package", Value::from(row.package.as_str())),
+                                    ("tool", Value::Bool(row.tool)),
                                     ("state", Value::from(row.status.as_str())),
                                     ("version", Value::from(row.version.as_str())),
                                     ("revision", Value::Int(row.revision)),
@@ -2751,6 +2788,9 @@ impl Coordinator {
     /// What the site shows of each distribution the reconciler follows:
     /// its name, a summary for the overview, and the whole document with
     /// every package on every target.
+    ///
+    /// The tools of the build system are listed and counted apart from
+    /// the packages, in the same form.
     ///
     /// In the whole document a package is a name and one entry for each
     /// target, in the order of `targets`. An entry is `null` when the
@@ -2807,6 +2847,9 @@ impl Coordinator {
         let mut targets = Vec::new();
         let mut summaries = Vec::new();
         let mut packages: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        // The tools are listed apart from the packages: they are part
+        // of the build system and not of the distribution.
+        let mut tools: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         for (index, target) in config.targets.iter().enumerate() {
             if !listed.contains_key(target.repository.as_str()) {
                 let mut of_repository = Listed::new();
@@ -2827,7 +2870,12 @@ impl Coordinator {
             let stage = stages.get(&target.name).cloned().unwrap_or_default();
             let rows = self.db.package_builds(&target.name).map_err(err)?;
             let mut counts: BTreeMap<&str, i64> = BTreeMap::new();
+            let mut tool_counts: BTreeMap<&str, i64> = BTreeMap::new();
             for row in &rows {
+                let counts = match row.tool {
+                    true => &mut tool_counts,
+                    false => &mut counts,
+                };
                 *counts.entry(row.status.as_str()).or_default() += 1;
                 let builds = of_repository
                     .get(&(target.place.arch.clone(), row.package.clone()))
@@ -2851,7 +2899,11 @@ impl Coordinator {
                         before = build.as_ref();
                     }
                 }
-                let entries = packages.entry(row.package.clone()).or_default();
+                let entries = match row.tool {
+                    true => &mut tools,
+                    false => &mut packages,
+                };
+                let entries = entries.entry(row.package.clone()).or_default();
                 entries.resize(index, Value::Null);
                 entries.push(Value::Array(entry));
             }
@@ -2877,10 +2929,19 @@ impl Coordinator {
                     ("read_as", read_as.clone()),
                     ("os", Value::from(target.place.os.as_str())),
                     ("arch", Value::from(target.place.arch.as_str())),
-                    ("packages", Value::Int(rows.len() as i64)),
+                    ("packages", Value::Int(counts.values().sum())),
                     (
                         "counts",
                         Value::object(counts.iter().map(|(status, n)| (*status, Value::Int(*n)))),
+                    ),
+                    ("tools", Value::Int(tool_counts.values().sum())),
+                    (
+                        "tool_counts",
+                        Value::object(
+                            tool_counts
+                                .iter()
+                                .map(|(status, n)| (*status, Value::Int(*n))),
+                        ),
                     ),
                     (
                         "testing",
@@ -2904,13 +2965,17 @@ impl Coordinator {
             summaries.push(Value::object(about()));
         }
         let count = config.targets.len();
-        let packages = packages
-            .into_iter()
-            .map(|(name, mut entries)| {
-                entries.resize(count, Value::Null);
-                Value::Array(vec![Value::from(name), Value::Array(entries)])
-            })
-            .collect();
+        let by_name = |entries: BTreeMap<String, Vec<Value>>| {
+            entries
+                .into_iter()
+                .map(|(name, mut entries)| {
+                    entries.resize(count, Value::Null);
+                    Value::Array(vec![Value::from(name), Value::Array(entries)])
+                })
+                .collect::<Vec<Value>>()
+        };
+        let packages = by_name(packages);
+        let tools = by_name(tools);
         let head = |targets: Vec<Value>| {
             vec![
                 ("name", Value::from(config.rosdistro.as_str())),
@@ -2924,6 +2989,7 @@ impl Coordinator {
         let summary = Value::object(head(summaries));
         let mut whole = head(targets);
         whole.push(("packages", Value::Array(packages)));
+        whole.push(("tools", Value::Array(tools)));
         Ok((config.rosdistro.clone(), summary, Value::object(whole)))
     }
 
@@ -3443,6 +3509,7 @@ mod tests {
                 retry_due: true,
                 next_retry_at: None,
                 message: message.to_string(),
+                tool: false,
             };
             without_stale_reason(&mut row);
             row.message

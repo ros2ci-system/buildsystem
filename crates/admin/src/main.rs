@@ -1403,20 +1403,27 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                     }
                 }
                 for target in list(status, "targets") {
-                    let counts: Vec<String> = target
-                        .get("counts")
-                        .and_then(Value::as_object)
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|(state, n)| format!("{} {state}", n.as_i64().unwrap_or(0)))
-                        .collect();
+                    let counted = |name: &str| {
+                        let counts = target
+                            .get(name)
+                            .and_then(Value::as_object)
+                            .unwrap_or_default();
+                        let total: i64 = counts.iter().filter_map(|(_, n)| n.as_i64()).sum();
+                        let each: Vec<String> = counts
+                            .iter()
+                            .map(|(state, n)| format!("{} {state}", n.as_i64().unwrap_or(0)))
+                            .collect();
+                        (total, each.join(", "))
+                    };
                     let packages = list(&target, "packages");
-                    println!(
-                        "{}: {} packages: {}",
-                        word(&target, "name"),
-                        packages.len(),
-                        counts.join(", ")
-                    );
+                    let (total, each) = counted("counts");
+                    println!("{}: {total} packages: {each}", word(&target, "name"));
+                    // The build system's own tools are built for the
+                    // target too, and are not packages of the distribution.
+                    let (tools, each) = counted("tool_counts");
+                    if tools > 0 {
+                        println!("  tools of the build system: {tools}: {each}");
+                    }
                     if let Some(testing) = target.get("testing") {
                         println!(
                             "  testing: {}{}",
@@ -1435,10 +1442,14 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                         if state == "up_to_date" && !all {
                             continue;
                         }
+                        let tool = package.get("tool").and_then(Value::as_bool) == Some(true);
                         println!(
                             "  {:<10} {:<36} {}-{} job {} {}",
                             state,
-                            word(&package, "package"),
+                            match tool {
+                                true => format!("{} (tool)", word(&package, "package")),
+                                false => word(&package, "package"),
+                            },
                             word(&package, "version"),
                             package.get("revision").and_then(Value::as_i64).unwrap_or(0),
                             package

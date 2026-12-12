@@ -3199,6 +3199,34 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         thread::sleep(Duration::from_millis(200));
     }
     assert!(listed("testing").contains("Package: ros-rolling-high\n"));
+    // The tools are not packages of the distribution: they are counted
+    // by themselves.
+    let (_, status) = c.admin("GET", "/admin/v1/reconciler", None);
+    let distribution = &status.get("distributions").unwrap().as_array().unwrap()[0];
+    let target = &distribution.get("targets").unwrap().as_array().unwrap()[0];
+    let up_to_date = |counts: &str| {
+        target
+            .get(counts)
+            .and_then(|counts| counts.get("up_to_date"))
+            .and_then(Value::as_i64)
+    };
+    assert_eq!(up_to_date("counts"), Some(2), "{}", target.to_json());
+    assert_eq!(up_to_date("tool_counts"), Some(3), "{}", target.to_json());
+    let tools: Vec<&str> = target
+        .get("packages")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|package| package.get("tool").and_then(Value::as_bool) == Some(true))
+        .map(|package| str_of(package, "package"))
+        .collect();
+    assert_eq!(tools, ["a-binary", "a-tool", "b-tool"]);
+    let testing = str_of(target.get("testing").unwrap(), "status");
+    assert!(
+        testing.starts_with("lists all 2 packages and all 3 tools"),
+        "{testing}"
+    );
     // Nothing more is queued: the tool is built once.
     thread::sleep(Duration::from_secs(3));
     let (_, reply) = c.worker("/worker/v1/claim", &session, Value::object::<&str>([]));

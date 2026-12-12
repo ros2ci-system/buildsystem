@@ -712,6 +712,20 @@ async function distribution() {
     pager(),
     table(['Package', ...d.targets.map((target) => target.name)], rows),
     pager()));
+  // The build system's own tools are built for the targets and listed
+  // in their repositories, but they are not packages of the distribution.
+  if (d.tools && d.tools.length) {
+    parts.push(el('section', { class: 'panel' },
+      el('div', { class: 'head' }, el('h2', { text: 'Tools of the build system' }),
+        el('span', { class: 'quiet right', text: plural(d.tools.length, 'tool', 'tools') })),
+      el('p', { class: 'note-plain', text: `The jobs are run with these. They are built for each target and listed in its repository, and they are not packages of ${d.name}: the counts above leave them out.` }),
+      table(['Tool', ...d.targets.map((target) => target.name)],
+        d.tools.map(([toolName, entries]) => el('tr', {},
+          el('td', { text: toolName }),
+          entries.map((entry) => el('td', {}, entry
+            ? [statePill(entry[0]), entry[1] ? el('span', { class: 'mono quiet', text: ` ${entry[1]}-${entry[2]}` }) : null]
+            : ''))))))));
+  }
   view.parts = parts;
   return parts;
 }
