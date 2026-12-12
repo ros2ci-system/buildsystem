@@ -426,18 +426,22 @@ ci-admin rebuild --package rcutils
 - **Several distributions.** The settings are for one distribution,
   which they name; a second file with another name adds a distribution,
   and one with the same name replaces that distribution's settings.
-  Each distribution has its own rosdistro, intakes, targets and
-  repositories, and its own main. A target and a repository belong to
-  one distribution, and settings that name another's are refused. A
+  Each distribution has its own rosdistro, intakes and targets, and its
+  own main. A target belongs to one distribution, and settings that
+  name another's are refused. A repository is shared, as the
+  repositories of the existing build farm are: it holds the packages of
+  every distribution built for its platform, and the tools. It files
+  each build under whose it is, as `rolling.rclcpp` or `tools.rosdep`,
+  so two distributions may each have a package of one name, and a
+  promotion of testing or of main lists, changes and takes away only
+  the builds of the distribution it is for. A
   step takes each distribution in turn, and trouble in one does not
   keep the others from theirs. `reconcile-now`, `rebuild` and `promote`
   take `--rosdistro`; with more than one distribution `rebuild` and
   `promote` must be told which, and `reconcile-now` without it means
   every one. `reconcile-status` shows each, or the one named.
   `ci-admin remove-distribution <name>` removes a distribution's
-  settings and leaves its repositories, builds and records. The tools
-  are shared: one distribution takes them in at a time, and a tool is
-  built once for all.
+  settings and leaves the repositories, its builds and its records.
 - **Intake.** It asks the rosdistro's git server which commit the branch
   is at. For a new commit it runs the release check as a job, and then a
   source archive job for each new release. Builds go on from the last
@@ -484,10 +488,7 @@ ci-admin rebuild --package rcutils
   `packages` that the set must hold, a `package_count` it must reach,
   and a `package_percent` of the target's packages it must reach. These
   are the sync criteria of the existing build farm. A set that does not
-  pass is not promoted, and testing stays as it is. The gate is about
-  the distribution's packages: the build system's tools are in the set,
-  and count neither towards what it holds nor towards the target's
-  packages. A target without a `health_gate` has no gate.
+  pass is not promoted, and testing stays as it is. A target without a `health_gate` has no gate.
 - **Holding testing.** `ci-admin hold-testing <target>` stops promotion
   to a target's testing stage until `ci-admin release-testing <target>`.
   `reconcile-status` shows for each target why testing is as it is.
@@ -508,12 +509,22 @@ ci-admin rebuild --package rcutils
   need Python packages that are not ROS packages and belong to no ROS
   distribution, such as catkin_pkg and the parts of colcon. A rosdistro
   lists them in `tools.yaml`, each with its source repository, version
-  and tag. With `tools` in the reconciler's settings, a commit's tools
-  are taken in before its releases: a tools check looks at them, each
-  new one is archived, and each is built and published into every
-  target's repository that holds packages of its format. Only when
-  those builds have come to rest, each published or failed, are the
-  commit's releases checked. That order is there because the release
+  and tag. The tools are no distribution's. They have settings of
+  their own, given as a distribution's are but with `"kind": "tools"`
+  in place of a name: the rosdistro to follow, `tools`, and targets of
+  their own, each with the repository its tools are published into,
+  which is the one the distributions of that platform use. Wherever a
+  distribution is named, `tools` names them: `reconcile-now`,
+  `reconcile-status` and `promote` take `--rosdistro tools`, and their
+  testing and main are promoted by themselves, apart from any
+  distribution's. A distribution's settings may not give `tools`.
+  A commit's tools are taken in before any distribution's releases: a
+  tools check looks at them, each new one is archived, and each is
+  built and published for every target of the tools that holds
+  packages of its format. Only when those builds have come to rest,
+  each published or failed, does a distribution check the commit's
+  releases; one that follows the same rosdistro waits for the tools of
+  that very commit. That order is there because the release
   check, and every build, runs with tools that are tool packages: the
   job installs the ones its `tool_packages` parameter names from a
   repository when it starts, and no image holds them. The tools check
@@ -537,12 +548,13 @@ ci-admin rebuild --package rcutils
   package carries the version suffix of the target's repository, and
   the job is told it. A tool is built once: the
   targets share the job. It waits for the tools that make what its
-  packages need. A tool is not a package of the distribution: the
-  status counts the tools apart from the distribution's packages, and
-  the site lists them on a page of their own, Tools, with each tool's
-  build on every target of every distribution. A tool is rebuilt for
-  all of them together, by one new job: `ci-admin rebuild-tool <name>`,
-  or the button on that page. `ci-admin rebuild` refuses a tool.
+  packages need. The status gives the tools apart from the
+  distributions, and the site shows them on a page of their own, Tools:
+  their targets, intake and main, and each tool's build on every
+  target. A tool is rebuilt for all its targets together, by one new
+  job: `ci-admin rebuild-tool <name>`, or the button on that page. The
+  tools that are built against it are then built again too, each once
+  for all targets. `ci-admin rebuild` refuses a tool.
   The same file may list binaries under `binaries`: packages that
   cannot be built because their source is not public, such as RTI's
   Connext. A binary is a set of Debian package files, each with the

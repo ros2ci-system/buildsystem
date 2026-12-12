@@ -2567,25 +2567,34 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         );
         revision
     };
+    // The packages of the distribution's target and, once the tools
+    // have settings, the tools of theirs, in the order of their names.
     let states = || {
         let (_, status) = c.admin("GET", "/admin/v1/reconciler", None);
         let distribution = &status.get("distributions").unwrap().as_array().unwrap()[0];
-        let target = &distribution.get("targets").unwrap().as_array().unwrap()[0];
-        target
-            .get("packages")
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
+        let tools = status.get("tools").filter(|tools| !tools.is_null());
+        let mut states: Vec<String> = [Some(distribution), tools]
+            .into_iter()
+            .flatten()
+            .flat_map(|of| {
+                of.get("targets").unwrap().as_array().unwrap()[0]
+                    .get("packages")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .to_vec()
+            })
             .map(|p| {
                 format!(
                     "{} {} {}",
-                    str_of(p, "package"),
-                    str_of(p, "state"),
+                    str_of(&p, "package"),
+                    str_of(&p, "state"),
                     p.get("revision").unwrap().as_i64().unwrap()
                 )
             })
-            .collect::<Vec<_>>()
+            .collect();
+        states.sort();
+        states
     };
     let wait_for = |wanted: &[&str]| {
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -2641,7 +2650,8 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     };
     // Whether the package file of a build is still stored and served.
     let served = |package: &str, counter: i64| {
-        let path = format!("/test-apt/testing/pool/amd64/{package}/1.0.0-{counter}resolute/p.deb");
+        let path =
+            format!("/test-apt/testing/pool/amd64/rolling.{package}/1.0.0-{counter}resolute/p.deb");
         c.call(&repo_url, "GET", &path, None, None).0 == 200
     };
 
@@ -2766,7 +2776,7 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     assert_eq!(str_of(target, "target"), "ubuntu");
     let added = target.get("added").unwrap().as_array().unwrap();
     assert_eq!(added.len(), 1);
-    assert_eq!(added[0].as_str(), Some("low 1.0.0-4"));
+    assert_eq!(added[0].as_str(), Some("rolling.low 1.0.0-4"));
     assert!(stage("main").is_empty());
     let mark = |shown: &Value| Value::from(str_of(shown, "mark"));
     let (status, reply) = promote(Value::object([("mark", Value::from("0".repeat(64)))]));
@@ -2817,11 +2827,11 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     let target = &shown.get("targets").unwrap().as_array().unwrap()[0];
     assert_eq!(
         target.get("updated").unwrap().as_array().unwrap()[0].as_str(),
-        Some("low 1.0.0-6 -> 1.0.0-4")
+        Some("rolling.low 1.0.0-6 -> 1.0.0-4")
     );
     assert_eq!(
         target.get("removed").unwrap().as_array().unwrap()[0].as_str(),
-        Some("high 1.0.0-5")
+        Some("rolling.high 1.0.0-5")
     );
     let (status, reply) = back(Some(mark(&shown)));
     assert_eq!(status, 200, "{reply:?}");
@@ -2937,24 +2947,38 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     // tools are built and published under the versions their packages
     // carry. The release check comes after that, and is told where the
     // tools it runs with are.
-    let with_tools = often
-        .replace(
-            r#""check":"#,
-            &format!(
-                r#""tools": {{"check": {}, "deb": {}}}, "check":"#,
-                place("tools-check"),
-                place("tools")
-            ),
-        )
-        .replace(
-            r#""check": {"#,
-            r#""check": {"repository_url": "http://repo.example.invalid/test-apt/building", "#,
-        );
+    // The tools are no distribution's: they have settings of their
+    // own, with a target of their own in the same repository.
+    let with_tools = often.replace(
+        r#""check": {"#,
+        r#""check": {"repository_url": "http://repo.example.invalid/test-apt/building", "#,
+    );
     assert!(with_tools.contains("repo.example.invalid"));
     let (status, reply) = c.admin(
         "PUT",
         "/admin/v1/reconciler",
         Some(ci_json::parse(&with_tools).unwrap()),
+    );
+    assert_eq!(status, 200, "{reply:?}");
+    let tools_settings = format!(
+        r#"{{"kind": "tools", "rosdistro_repository": "{}", "rosdistro_branch": "main",
+            "rosdistro_files": "https://files.example.invalid/rosdistro", "poll_seconds": 10,
+            "build_retries": 0, "retry_backoff_seconds": 1,
+            "tools": {{"check": {}, "deb": {}}},
+            "targets": [{{"name": "tools-ubuntu", "repository": "test-apt",
+                          "repository_url": "http://repo.example.invalid/test-apt",
+                          "platform": {{"os": "ubuntu", "version": "resolute"}},
+                          "pool": "release", "os": "linux", "arch": "amd64",
+                          "job": {{"image": "registry.example/tools", "command": ["run"],
+                                   "timeout_seconds": 60}}}}]}}"#,
+        str_of(&ci_json::parse(&often).unwrap(), "rosdistro_repository"),
+        place("tools-check"),
+        place("tools")
+    );
+    let (status, reply) = c.admin(
+        "PUT",
+        "/admin/v1/reconciler",
+        Some(ci_json::parse(&tools_settings).unwrap()),
     );
     assert_eq!(status, 200, "{reply:?}");
     let (status, reply) = c.admin("POST", "/admin/v1/reconciler/intake", None);
@@ -3199,34 +3223,32 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
         thread::sleep(Duration::from_millis(200));
     }
     assert!(listed("testing").contains("Package: ros-rolling-high\n"));
-    // The tools are not packages of the distribution: they are counted
-    // by themselves.
+    // The tools are not packages of the distribution: they are on a
+    // target of their own, and each target's testing is its own.
     let (_, status) = c.admin("GET", "/admin/v1/reconciler", None);
     let distribution = &status.get("distributions").unwrap().as_array().unwrap()[0];
     let target = &distribution.get("targets").unwrap().as_array().unwrap()[0];
-    let up_to_date = |counts: &str| {
+    let tools_target = &status
+        .get("tools")
+        .unwrap()
+        .get("targets")
+        .unwrap()
+        .as_array()
+        .unwrap()[0];
+    let up_to_date = |target: &Value, counts: &str| {
         target
             .get(counts)
             .and_then(|counts| counts.get("up_to_date"))
             .and_then(Value::as_i64)
     };
-    assert_eq!(up_to_date("counts"), Some(2), "{}", target.to_json());
-    assert_eq!(up_to_date("tool_counts"), Some(3), "{}", target.to_json());
-    let tools: Vec<&str> = target
-        .get("packages")
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|package| package.get("tool").and_then(Value::as_bool) == Some(true))
-        .map(|package| str_of(package, "package"))
-        .collect();
-    assert_eq!(tools, ["a-binary", "a-tool", "b-tool"]);
-    let testing = str_of(target.get("testing").unwrap(), "status");
-    assert!(
-        testing.starts_with("lists all 2 packages and all 3 tools"),
-        "{testing}"
-    );
+    assert_eq!(up_to_date(target, "counts"), Some(2), "{target:?}");
+    assert_eq!(up_to_date(target, "tool_counts"), None, "{target:?}");
+    assert_eq!(str_of(tools_target, "name"), "tools-ubuntu");
+    assert_eq!(up_to_date(tools_target, "tool_counts"), Some(3));
+    assert_eq!(up_to_date(tools_target, "counts"), None);
+    let testing = |target: &Value| str_of(target.get("testing").unwrap(), "status").to_string();
+    assert_eq!(testing(target), "lists all 2 packages");
+    assert_eq!(testing(tools_target), "lists all 3 tools");
     // A tool is not rebuilt as a package of a distribution is, but by
     // itself: one new job builds it again, and it is published under the
     // next rebuild counter.
@@ -3238,13 +3260,35 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     assert_eq!(status, 404, "a package is not a tool");
     let (status, reply) = rebuild(
         "/admin/v1/reconciler/tools/rebuild",
-        r#"{"tool": "b-tool"}"#,
+        r#"{"tool": "a-tool"}"#,
     );
     assert_eq!(status, 200, "{reply:?}");
     assert_eq!(reply.get("targets").and_then(Value::as_i64), Some(1));
+    // It is a new job: the one that built it before has finished.
+    let (again, parameters, _) = next_job();
+    assert_eq!(str_of(&parameters, "project"), "a-tool");
+    let a_tool = r#"{"version": 1, "format": "deb", "packages": [
+        {"file": "packages/python3-a-tool_1.1.1-100_all.deb", "kind": "binary",
+         "fields": [["Package", "python3-a-tool"], ["Version", "1.1.1-100"], ["Architecture", "all"]]},
+        {"file": "packages/python3-a-tool-modules_1.1.1-1_all.deb", "kind": "binary",
+         "fields": [["Package", "python3-a-tool-modules"], ["Version", "1.1.1-1"],
+                    ["Architecture", "all"]]}]}"#;
+    finish_with(
+        again,
+        "success",
+        &[
+            ("packages/python3-a-tool_1.1.1-100_all.deb", b"tool, again"),
+            (
+                "packages/python3-a-tool-modules_1.1.1-1_all.deb",
+                b"modules, again",
+            ),
+            ("repo-metadata.json", a_tool.as_bytes()),
+        ],
+    );
+    // The tool that is built against it is built again too, by a new
+    // job of its own, and not published again from its old one.
     let (again, parameters, _) = next_job();
     assert_eq!(str_of(&parameters, "project"), "b-tool");
-    // It is a new job: the one that built it before has finished.
     finish_with(
         again,
         "success",
@@ -3255,7 +3299,7 @@ fn the_reconciler_takes_a_release_in_and_builds_it_in_order() {
     );
     wait_for(&[
         "a-binary up_to_date 1",
-        "a-tool up_to_date 1",
+        "a-tool up_to_date 2",
         "b-tool up_to_date 2",
         "high up_to_date 8",
         "low up_to_date 10",
@@ -6192,12 +6236,14 @@ fn two_distributions_are_built_side_by_side() {
     ]) else {
         return;
     };
-    for name in ["rolling-apt", "jazzy-apt"] {
+    // One repository for the platform, which both distributions and the
+    // tools are published into.
+    {
         let (status, reply) = c.admin(
             "POST",
             "/admin/v1/repositories",
             Some(Value::object([
-                ("name", Value::from(name)),
+                ("name", Value::from("shared-apt")),
                 ("format", Value::from("apt")),
                 ("suite", Value::from("resolute")),
                 ("version_suffix", Value::from("resolute")),
@@ -6235,23 +6281,18 @@ fn two_distributions_are_built_side_by_side() {
         "rolling",
         &rolling_git,
         "rolling-ubuntu",
-        "rolling-apt",
+        "shared-apt",
     ));
     assert_eq!(status, 200, "{reply:?}");
-    // A target and a repository belong to one distribution.
-    let (status, reply) = configure(config("jazzy", &jazzy_git, "rolling-ubuntu", "jazzy-apt"));
+    // A target belongs to one distribution. A repository is shared: the
+    // two distributions each have a package named "pkg" in it.
+    let (status, reply) = configure(config("jazzy", &jazzy_git, "rolling-ubuntu", "shared-apt"));
     assert_eq!(status, 400, "{reply:?}");
     assert_eq!(
         str_of(&reply, "error"),
         "rolling has a target named rolling-ubuntu already"
     );
-    let (status, reply) = configure(config("jazzy", &jazzy_git, "jazzy-ubuntu", "rolling-apt"));
-    assert_eq!(status, 400, "{reply:?}");
-    assert_eq!(
-        str_of(&reply, "error"),
-        "target jazzy-ubuntu: the repository rolling-apt holds the packages of rolling"
-    );
-    let (status, reply) = configure(config("jazzy", &jazzy_git, "jazzy-ubuntu", "jazzy-apt"));
+    let (status, reply) = configure(config("jazzy", &jazzy_git, "jazzy-ubuntu", "shared-apt"));
     assert_eq!(status, 200, "{reply:?}");
 
     // The test is the worker, and the one worker of both distributions.
@@ -6419,12 +6460,13 @@ fn two_distributions_are_built_side_by_side() {
         did.sort();
         did
     };
-    // What a stage of a repository lists, as a client reads its index.
-    let stage = |repository: &str, stage: &str| -> Vec<String> {
+    // What a stage of the repository lists of one distribution's
+    // packages, as a client reads its index.
+    let stage = |rosdistro: &str, stage: &str| -> Vec<String> {
         let (status, index) = c.call(
             &repo_url,
             "GET",
-            &format!("/{repository}/{stage}/dists/resolute/main/binary-amd64/Packages"),
+            &format!("/shared-apt/{stage}/dists/resolute/main/binary-amd64/Packages"),
             None,
             None,
         );
@@ -6434,6 +6476,7 @@ fn two_distributions_are_built_side_by_side() {
         let versions = index.lines().filter_map(|l| l.strip_prefix("Version: "));
         names
             .zip(versions)
+            .filter(|(name, _)| name.starts_with(&format!("ros-{rosdistro}-")))
             .map(|(name, version)| format!("{name} {version}"))
             .collect()
     };
@@ -6494,18 +6537,14 @@ fn two_distributions_are_built_side_by_side() {
             "check rolling"
         ]
     );
-    wait_for_stage(
-        "rolling-apt",
-        "testing",
-        &["ros-rolling-pkg 1.0.0-1resolute"],
-    );
-    wait_for_stage("jazzy-apt", "testing", &["ros-jazzy-pkg 2.0.0-1resolute"]);
+    wait_for_stage("rolling", "testing", &["ros-rolling-pkg 1.0.0-1resolute"]);
+    wait_for_stage("jazzy", "testing", &["ros-jazzy-pkg 2.0.0-1resolute"]);
     assert_eq!(
-        stage("rolling-apt", "building"),
+        stage("rolling", "building"),
         ["ros-rolling-pkg 1.0.0-1resolute"]
     );
     assert_eq!(
-        stage("jazzy-apt", "building"),
+        stage("jazzy", "building"),
         ["ros-jazzy-pkg 2.0.0-1resolute"]
     );
     let status = distributions();
@@ -6534,16 +6573,9 @@ fn two_distributions_are_built_side_by_side() {
         work(),
         ["archive rolling", "build rolling-ubuntu 1", "check rolling"]
     );
-    wait_for_stage(
-        "rolling-apt",
-        "testing",
-        &["ros-rolling-pkg 1.1.0-1resolute"],
-    );
+    wait_for_stage("rolling", "testing", &["ros-rolling-pkg 1.1.0-1resolute"]);
     assert_eq!(package_of("jazzy"), jazzy_before);
-    assert_eq!(
-        stage("jazzy-apt", "testing"),
-        ["ros-jazzy-pkg 2.0.0-1resolute"]
-    );
+    assert_eq!(stage("jazzy", "testing"), ["ros-jazzy-pkg 2.0.0-1resolute"]);
 
     // A rebuild says which distribution, or names a target, which
     // belongs to one.
@@ -6572,7 +6604,7 @@ fn two_distributions_are_built_side_by_side() {
     assert_eq!(status, 200, "{reply:?}");
     assert_eq!(reply.get("targets").unwrap().as_i64(), Some(1));
     assert_eq!(work(), ["build jazzy-ubuntu 2"]);
-    wait_for_stage("jazzy-apt", "testing", &["ros-jazzy-pkg 2.0.0-2resolute"]);
+    wait_for_stage("jazzy", "testing", &["ros-jazzy-pkg 2.0.0-2resolute"]);
     assert_eq!(package_of("rolling"), rolling_before);
 
     // Main is promoted for one distribution, which the call names.
@@ -6597,15 +6629,12 @@ fn two_distributions_are_built_side_by_side() {
     };
     let rolling_first = promote_main("rolling", None);
     assert_eq!(
-        stage("rolling-apt", "main"),
+        stage("rolling", "main"),
         ["ros-rolling-pkg 1.1.0-1resolute"]
     );
-    assert!(stage("jazzy-apt", "main").is_empty());
+    assert!(stage("jazzy", "main").is_empty());
     let jazzy_first = promote_main("jazzy", None);
-    assert_eq!(
-        stage("jazzy-apt", "main"),
-        ["ros-jazzy-pkg 2.0.0-2resolute"]
-    );
+    assert_eq!(stage("jazzy", "main"), ["ros-jazzy-pkg 2.0.0-2resolute"]);
     // A record is of one distribution's main.
     let (status, reply) = promote(vec![
         ("rosdistro", Value::from("jazzy")),
@@ -6620,29 +6649,19 @@ fn two_distributions_are_built_side_by_side() {
     let (status, reply) = rebuild(vec![("target", Value::from("rolling-ubuntu"))]);
     assert_eq!(status, 200, "{reply:?}");
     assert_eq!(work(), ["build rolling-ubuntu 2"]);
-    wait_for_stage(
-        "rolling-apt",
-        "testing",
-        &["ros-rolling-pkg 1.1.0-2resolute"],
-    );
+    wait_for_stage("rolling", "testing", &["ros-rolling-pkg 1.1.0-2resolute"]);
     promote_main("rolling", None);
     assert_eq!(
-        stage("rolling-apt", "main"),
+        stage("rolling", "main"),
         ["ros-rolling-pkg 1.1.0-2resolute"]
     );
     promote_main("rolling", Some(rolling_first));
     assert_eq!(
-        stage("rolling-apt", "main"),
+        stage("rolling", "main"),
         ["ros-rolling-pkg 1.1.0-1resolute"]
     );
-    assert_eq!(
-        stage("jazzy-apt", "main"),
-        ["ros-jazzy-pkg 2.0.0-2resolute"]
-    );
-    assert_eq!(
-        stage("jazzy-apt", "testing"),
-        ["ros-jazzy-pkg 2.0.0-2resolute"]
-    );
+    assert_eq!(stage("jazzy", "main"), ["ros-jazzy-pkg 2.0.0-2resolute"]);
+    assert_eq!(stage("jazzy", "testing"), ["ros-jazzy-pkg 2.0.0-2resolute"]);
 
     let rolling_after = package_of("rolling");
 
@@ -6714,29 +6733,40 @@ fn two_distributions_are_built_side_by_side() {
         .collect();
     assert_eq!(listed, ["jazzy", "rolling"]);
 
-    // The tools are shared, so one distribution takes them in at a
-    // time: the second one's tools check is not queued until the first
-    // one's tools are in. Each then has its own release check, which
-    // finds nothing new, so nothing is built.
+    // The tools are no distribution's: a distribution's settings may
+    // not name places for them, and they have settings of their own,
+    // with a target of their own in the same repository.
     let tools = r#"{"pool": "release", "os": "linux", "arch": "amd64",
         "job": {"image": "registry.example/tools", "command": ["run"], "timeout_seconds": 60}}"#;
-    for (rosdistro, git) in [("jazzy", &jazzy_git), ("rolling", &rolling_git)] {
-        let mut members = config(
-            rosdistro,
-            git,
-            &format!("{rosdistro}-ubuntu"),
-            &format!("{rosdistro}-apt"),
-        )
+    let mut members = config("rolling", &rolling_git, "rolling-ubuntu", "shared-apt")
         .as_object()
         .unwrap()
         .to_vec();
-        members.push((
-            "tools".to_string(),
-            ci_json::parse(&format!(r#"{{"check": {tools}, "deb": {tools}}}"#)).unwrap(),
-        ));
-        let (status, reply) = configure(Value::Object(members));
-        assert_eq!(status, 200, "{reply:?}");
-    }
+    members.push((
+        "tools".to_string(),
+        ci_json::parse(&format!(r#"{{"check": {tools}, "deb": {tools}}}"#)).unwrap(),
+    ));
+    let (status, reply) = configure(Value::Object(members));
+    assert_eq!(status, 400, "{reply:?}");
+    assert!(str_of(&reply, "error").starts_with("the tools are no distribution's"));
+    let tools_config = ci_json::parse(&format!(
+        r#"{{"kind": "tools", "rosdistro_repository": "{rolling_git}", "rosdistro_branch": "main",
+            "rosdistro_files": "https://files.example.invalid/rolling", "poll_seconds": 3600,
+            "tools": {{"check": {tools}, "deb": {tools}}},
+            "targets": [{{"name": "tools-ubuntu", "repository": "shared-apt",
+                          "repository_url": "http://repo.example.invalid/shared-apt",
+                          "platform": {{"os": "ubuntu", "version": "resolute"}},
+                          "pool": "release", "os": "linux", "arch": "amd64",
+                          "job": {{"image": "registry.example/tools", "command": ["run"],
+                                   "timeout_seconds": 60}}}}]}}"#
+    ))
+    .unwrap();
+    let (status, reply) = configure(tools_config);
+    assert_eq!(status, 200, "{reply:?}");
+    // The tools are taken in by themselves, once, and no distribution
+    // looks at its releases meanwhile.
+    let (status, reply) = intake(Value::object([("rosdistro", Value::from("rolling"))]));
+    assert_eq!(status, 200, "{reply:?}");
     let deadline = Instant::now() + Duration::from_secs(60);
     let (job, parameters) = loop {
         if let Some(claimed) = claim() {
@@ -6746,30 +6776,30 @@ fn two_distributions_are_built_side_by_side() {
         thread::sleep(Duration::from_millis(200));
     };
     assert_eq!(str_of(&parameters, "job"), "tools_check");
-    let first = tools_of(&parameters);
-    let second = if first == "jazzy" { "rolling" } else { "jazzy" };
+    assert_eq!(tools_of(&parameters), "rolling");
     thread::sleep(Duration::from_secs(4));
-    assert!(claim().is_none(), "two distributions took tools in at once");
-    finish_with(job, &[("results.json", NO_TOOLS.as_bytes())]);
-    assert_eq!(
-        work(),
-        [
-            "check jazzy".to_string(),
-            "check rolling".to_string(),
-            format!("tools {second}")
-        ]
+    assert!(
+        claim().is_none(),
+        "a distribution looked at its releases before the tools were in"
     );
+    finish_with(job, &[("results.json", NO_TOOLS.as_bytes())]);
+    // Then the distribution that was asked looks, and finds nothing new.
+    assert_eq!(work(), ["check rolling"]);
     assert_eq!(package_of("rolling"), rolling_after);
+    // The status names the tools apart from the distributions.
+    let (_, status) = c.admin("GET", "/admin/v1/reconciler", None);
+    assert_eq!(str_of(status.get("tools").unwrap(), "rosdistro"), "tools");
+    assert_eq!(
+        distributions().keys().collect::<Vec<_>>(),
+        ["jazzy", "rolling"]
+    );
 
     // A distribution's settings are removed; what it built stays.
     let remove = || c.admin("DELETE", "/admin/v1/reconciler/distributions/jazzy", None);
     assert_eq!(remove().0, 200);
     assert_eq!(remove().0, 404);
     assert_eq!(distributions().keys().collect::<Vec<_>>(), ["rolling"]);
-    assert_eq!(
-        stage("jazzy-apt", "main"),
-        ["ros-jazzy-pkg 2.0.0-2resolute"]
-    );
+    assert_eq!(stage("jazzy", "main"), ["ros-jazzy-pkg 2.0.0-2resolute"]);
     // With one distribution left, a call need not name it.
     let (status, reply) = promote(vec![]);
     assert_eq!(status, 200, "{reply:?}");

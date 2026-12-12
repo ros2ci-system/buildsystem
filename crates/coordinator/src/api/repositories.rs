@@ -54,6 +54,31 @@ fn is_tool_name(text: &str) -> bool {
     !text.starts_with('-') && !text.is_empty() && is_package_name(&text.replace('-', "_"))
 }
 
+/// What a build in a repository is filed under: a package's or a tool's
+/// name, or that with whose it is before a dot, as `rolling.rclcpp` or
+/// `tools.rosdep`. A repository holds the packages of several
+/// distributions and the tools, and two distributions have packages of
+/// the same name. It also names a directory.
+fn is_build_label(text: &str, tool: bool) -> bool {
+    let named = |name: &str| match tool {
+        true => is_tool_name(name),
+        false => is_package_name(name),
+    };
+    match text.split_once('.') {
+        Some((owner, name)) => is_package_name(owner) && named(name),
+        None => named(text),
+    }
+}
+
+/// The builds of a list that are one owner's: those filed under its
+/// name. Another owner's are not its to promote or to take away.
+pub(super) fn of_owner(list: BuildList, owner: &str) -> BuildList {
+    let prefix = format!("{owner}.");
+    list.into_iter()
+        .filter(|((_, package), _)| package.starts_with(&prefix))
+        .collect()
+}
+
 /// An upstream version, or the suffix that follows the rebuild counter.
 fn is_version_text(text: &str) -> bool {
     text.len() <= 64
@@ -462,7 +487,7 @@ impl Coordinator {
         let body = read_json(request)?;
         let package = str_field(&body, "package")?;
         let version = str_field(&body, "version")?;
-        if !is_tool_name(package) || version.is_empty() || !is_version_text(version) {
+        if !is_build_label(package, true) || version.is_empty() || !is_version_text(version) {
             return Err(reject(400, "\"package\" or \"version\" is malformed"));
         }
         let revision = self.db.allocate_revision(name, package, version)?;
@@ -542,8 +567,8 @@ impl Coordinator {
         // Packages with versions of their own are a tool's, and a tool
         // is named as its project is.
         let named = match body.get("versions") {
-            None | Some(Value::Null) => is_package_name(package),
-            Some(_) => is_tool_name(package),
+            None | Some(Value::Null) => is_build_label(package, false),
+            Some(_) => is_build_label(package, true),
         };
         if !named || version.is_empty() || !is_version_text(version) {
             return Err(reject(400, "\"package\" or \"version\" is malformed"));
@@ -772,16 +797,20 @@ impl Coordinator {
                     .insert((build.arch, build.package), (build.version, build.revision));
             }
         }
+        // A repository may hold other distributions' packages and the
+        // tools beside this one's. Only its own are promoted, set back
+        // or taken away.
+        let own = |list: BuildList| of_owner(list, rosdistro);
         let mut differences = Vec::new();
         let mut mark = format!("record {record:?}\n");
         let mut lists: BTreeMap<&str, (BuildList, BuildList)> = BTreeMap::new();
         for (_, repository, arch) in &places {
             if !lists.contains_key(repository.as_str()) {
-                let to = match record {
+                let to = own(match record {
                     Some(_) => wanted.remove(repository).unwrap_or_default(),
                     None => build_list(&self.db.stage_builds(repository, Stage::Testing)?),
-                };
-                let from = build_list(&self.db.stage_builds(repository, Stage::Main)?);
+                });
+                let from = own(build_list(&self.db.stage_builds(repository, Stage::Main)?));
                 lists.insert(repository, (from, to));
             }
             let (from, to) = &lists[repository.as_str()];

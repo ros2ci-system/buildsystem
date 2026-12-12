@@ -190,8 +190,11 @@ Commands:
       file: the distribution's name, the rosdistro to follow, the release
       check and source archive jobs, and the targets to build for. A
       second file with another name adds a distribution; one with the
-      same name replaces that distribution's settings. From then on it takes in each new rosdistro commit
-      and builds and publishes what is missing, in dependency order.
+      same name replaces that distribution's settings. From then on it
+      takes in each new rosdistro commit and builds and publishes what
+      is missing, in dependency order. The tools have settings of their
+      own: a file with the kind tools in place of a name. They are
+      named tools wherever a distribution is named.
   reconcile-status [--rosdistro <name>] [--all] [--json]
       Shows, for each distribution or for the one named, the rosdistro
       commit being built from, the state of the packages of each target,
@@ -207,7 +210,8 @@ Commands:
       or name a target.
   rebuild-tool <name>
       Has a tool of the build system built again: by one new job, for
-      every target that takes its packages, in every distribution.
+      every target of the tools that takes its packages. The tools
+      built against it are then built again too.
       The rebuild command is for a distribution's packages and refuses a tool.
   remove-distribution <name>
       Removes the reconciler's settings for a distribution, so that
@@ -1339,18 +1343,24 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
             }
             let mut status = admin.json("GET", "/admin/v1/reconciler", None)?;
             if let Ok(only) = option(&options, "rosdistro") {
+                let named = |d: &&Value| d.get("rosdistro").and_then(Value::as_str) == Some(only);
                 let kept: Vec<Value> = status
                     .get("distributions")
                     .and_then(Value::as_array)
                     .unwrap_or_default()
                     .iter()
-                    .filter(|d| d.get("rosdistro").and_then(Value::as_str) == Some(only))
+                    .filter(named)
                     .cloned()
                     .collect();
-                if kept.is_empty() {
+                // The tools are named as a distribution is.
+                let tools = status.get("tools").filter(named).cloned();
+                if kept.is_empty() && tools.is_none() {
                     return Err(format!("there is no distribution named {only}"));
                 }
-                status = Value::object([("distributions", Value::Array(kept))]);
+                status = Value::object([
+                    ("distributions", Value::Array(kept)),
+                    ("tools", tools.unwrap_or(Value::Null)),
+                ]);
             }
             if options.iter().any(|(name, _)| name == "json") {
                 print!("{}", status.to_json_pretty());
@@ -1371,7 +1381,15 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                     .unwrap_or_default()
                     .to_vec()
             };
-            for status in &list(&status, "distributions") {
+            // The tools first, as the distributions wait for them.
+            let mut shown: Vec<Value> = status
+                .get("tools")
+                .filter(|tools| !tools.is_null())
+                .cloned()
+                .into_iter()
+                .collect();
+            shown.extend(list(&status, "distributions"));
+            for status in &shown {
                 let name = word(status, "rosdistro");
                 let commit = word(status, "built_from_commit");
                 if status.get("enabled").and_then(Value::as_bool) == Some(false) {
@@ -1438,12 +1456,14 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                     };
                     let packages = list(&target, "packages");
                     let (total, each) = counted("counts");
-                    println!("{}: {total} packages: {each}", word(&target, "name"));
-                    // The build system's own tools are built for the
-                    // target too, and are not packages of the distribution.
-                    let (tools, each) = counted("tool_counts");
-                    if tools > 0 {
-                        println!("  tools of the build system: {tools}: {each}");
+                    // A target of the tools holds tools, and a
+                    // distribution's its packages.
+                    let (tools, each_tool) = counted("tool_counts");
+                    match (total, tools) {
+                        (0, 1..) => {
+                            println!("{}: {tools} tools: {each_tool}", word(&target, "name"))
+                        }
+                        _ => println!("{}: {total} packages: {each}", word(&target, "name")),
                     }
                     if let Some(testing) = target.get("testing") {
                         println!(

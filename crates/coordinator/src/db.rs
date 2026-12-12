@@ -460,7 +460,71 @@ const MIGRATIONS: &[&str] = &[
         FROM intakes, jsonb_array_elements(
             CASE WHEN kind = 'tools' AND state = 'done' AND detail LIKE '{%'
                  THEN coalesce(detail::jsonb -> 'tools', '[]')
-                      || coalesce(detail::jsonb -> 'binaries', '[]') END) AS named);",
+                      || coalesce(detail::jsonb -> 'binaries', '[]') END) AS named);", // 21: a repository is shared. It holds the packages of every
+    // distribution built for its platform and the tools, as the
+    // repositories of the existing build farm do, so a build is filed
+    // under whose it is: `rolling.rclcpp`, `tools.rosdep`. The files
+    // stay where they are. The tools are no distribution's: they get
+    // settings of their own, named `tools`, made from those of the
+    // distribution that built them, with a target of their own for each
+    // of its targets, and their records, intakes and stages move there.
+    "CREATE TEMP TABLE m21_owner AS
+        SELECT DISTINCT ON (t ->> 'repository') t ->> 'repository' AS repository, r.rosdistro
+        FROM reconciler r, jsonb_array_elements(r.config::jsonb -> 'targets') t
+        ORDER BY t ->> 'repository', r.rosdistro;
+    CREATE TEMP TABLE m21_tool AS
+        SELECT DISTINCT t ->> 'repository' AS repository, b.package
+        FROM reconciler r, jsonb_array_elements(r.config::jsonb -> 'targets') t
+        JOIN package_builds b ON b.target = t ->> 'name' AND b.tool;
+    DO $$
+    DECLARE held text; name text;
+    BEGIN
+        SELECT conname INTO held FROM pg_constraint
+            WHERE conrelid = 'repository_stage_builds'::regclass
+              AND confrelid = 'repository_builds'::regclass;
+        EXECUTE format('ALTER TABLE repository_stage_builds DROP CONSTRAINT %I', held);
+        FOREACH name IN ARRAY ARRAY['repository_builds', 'repository_stage_builds',
+                'promotion_builds', 'repository_revisions', 'repository_files'] LOOP
+            EXECUTE format(
+                'UPDATE %I x SET package = CASE WHEN EXISTS (
+                         SELECT 1 FROM m21_tool k
+                         WHERE k.repository = x.repository AND k.package = x.package)
+                     THEN ''tools'' ELSE o.rosdistro END || ''.'' || x.package
+                 FROM m21_owner o
+                 WHERE o.repository = x.repository AND position(''.'' in x.package) = 0', name);
+        END LOOP;
+        EXECUTE format(
+            'ALTER TABLE repository_stage_builds ADD CONSTRAINT %I
+                 FOREIGN KEY (repository, package, arch, version, revision)
+                 REFERENCES repository_builds (repository, package, arch, version, revision)',
+            held);
+    END $$;
+    CREATE TEMP TABLE m21_from AS
+        SELECT rosdistro, config::jsonb AS config FROM reconciler
+        WHERE config::jsonb -> 'tools' IS NOT NULL AND config::jsonb -> 'tools' <> 'null'
+        ORDER BY (config::jsonb ->> 'enabled') IS DISTINCT FROM 'false' DESC, rosdistro LIMIT 1;
+    INSERT INTO reconciler (rosdistro, config)
+        SELECT 'tools', (((config - 'targets') - 'rosdistro') || jsonb_build_object(
+            'kind', 'tools',
+            'targets', (SELECT jsonb_agg(
+                    (((((t - 'names') - 'health_gate') - 'docs') - 'skip_keys') - 'unresolved_keys')
+                    || jsonb_build_object('name', 'tools-' || (t ->> 'name')))
+                FROM jsonb_array_elements(config -> 'targets') t)))::text
+        FROM m21_from;
+    INSERT INTO target_stages (target, held, held_by, hold_reason, status, promoted_at)
+        SELECT 'tools-' || s.target, s.held, s.held_by, s.hold_reason, s.status, s.promoted_at
+        FROM target_stages s
+        WHERE s.target IN (SELECT t ->> 'name' FROM m21_from,
+                           jsonb_array_elements(config -> 'targets') t);
+    UPDATE package_builds SET target = 'tools-' || target
+        WHERE tool AND target IN (SELECT t ->> 'name' FROM m21_from,
+                                  jsonb_array_elements(config -> 'targets') t);
+    DELETE FROM package_builds WHERE tool AND target NOT IN (
+        SELECT 'tools-' || (t ->> 'name') FROM m21_from,
+               jsonb_array_elements(config -> 'targets') t);
+    UPDATE reconciler SET config = (config::jsonb - 'tools')::text WHERE rosdistro <> 'tools';
+    UPDATE intakes SET rosdistro = 'tools' WHERE kind = 'tools';
+    DROP TABLE m21_owner, m21_tool, m21_from;",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -1953,8 +2017,9 @@ impl Db {
 
     /// Changes the lists of a stage and records the promotion, in one
     /// transaction. The indexes of the stages changed are then out of
-    /// date. With `record_lists`, the whole list the stage then has in
-    /// each of `repositories` is kept with the record. Returns the
+    /// date. With `record_lists`, the list the stage then has in each
+    /// of those repositories is kept with the record: the builds filed
+    /// under the distribution's name, which are its own. Returns the
     /// record's number.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_promotion(
@@ -2030,8 +2095,15 @@ impl Db {
                         "INSERT INTO promotion_builds
                              (promotion, repository, package, arch, version, revision)
                          SELECT $1, repository, package, arch, version, revision
-                         FROM repository_stage_builds WHERE repository = $2 AND stage = $3",
-                        &[id.into(), repository.into(), stage.as_str().into()],
+                         FROM repository_stage_builds
+                         WHERE repository = $2 AND stage = $3
+                           AND starts_with(package, $4 || '.')",
+                        &[
+                            id.into(),
+                            repository.into(),
+                            stage.as_str().into(),
+                            rosdistro.into(),
+                        ],
                     )?;
                 }
                 Ok(id)
@@ -2433,21 +2505,6 @@ impl Db {
     /// The last rosdistro commit whose tools were taken in whole.
     pub fn last_done_tools_intake(&self, rosdistro: &str) -> Result<Option<Intake>, Error> {
         self.intake_where(rosdistro, "AND state = 'done' AND kind = 'tools'")
-    }
-
-    /// Whether another distribution is taking tools in: checking them or
-    /// archiving them. The tools are shared, so one distribution takes
-    /// them in at a time, and the next finds them archived.
-    pub fn tools_intake_elsewhere(&self, rosdistro: &str) -> Result<bool, Error> {
-        self.with(|c| {
-            Ok(!c
-                .query(
-                    "SELECT 1 FROM intakes WHERE rosdistro <> $1 AND kind = 'tools'
-                         AND state IN ('checking', 'archiving') LIMIT 1",
-                    &[rosdistro.into()],
-                )?
-                .is_empty())
-        })
     }
 
     pub fn start_intake(

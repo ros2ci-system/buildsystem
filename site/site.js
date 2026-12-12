@@ -429,7 +429,7 @@ function targetRows(distribution, controls) {
     const counts = target.counts || {};
     const number = (state, kind) => el('td', { class: `n ${counts[state] ? kind : ''}`, text: count(counts[state]) });
     return el('tr', {},
-      el('td', {}, el('a', { href: `distribution.html?name=${encodeURIComponent(distribution.name)}`, text: target.name })),
+      el('td', {}, el('a', { href: distribution.name === 'tools' ? 'tools.html' : `distribution.html?name=${encodeURIComponent(distribution.name)}`, text: target.name })),
       number('up_to_date', ''), number('building', 'busy'), number('queued', ''), number('failed', 'bad'), number('blocked', ''), number('unsupported', ''),
       el('td', { class: 'wrap', text: target.testing.status || 'not promoted yet' }),
       controls ? el('td', {}, target.testing.held
@@ -563,26 +563,70 @@ async function distributions() {
   if (!listed.length) return [el('h1', { text: 'Distributions' }), el('p', { class: 'note', text: 'No distribution is being built.' })];
   return [
     el('h1', { text: 'Distributions' }),
-    el('p', { class: 'quiet', text: `${plural(listed.length, 'distribution is', 'distributions are')} built here. Each has its own rosdistro, targets, repositories and main.` }),
+    el('p', { class: 'quiet', text: `${plural(listed.length, 'distribution is', 'distributions are')} built here. Each has its own rosdistro, targets and main. A repository holds the packages of every distribution built for its platform.` }),
     ...distributionPanels(listed),
   ];
 }
 
-/** The tools of the build system: what the jobs run with. A tool is
- * built by one job for every target that takes its packages, in every
- * distribution, and is rebuilt for all of them together. */
+/** The controls of a distribution, or of the tools: taking the
+ * rosdistro in again, and promoting main or setting it back. `of` is
+ * what the texts call it. */
+function unitControls(d, of) {
+  const difference = (reply) => el('div', {},
+    table(['Target', ...['Added', 'Updated', 'Removed'].map((text) => el('th', { scope: 'col', class: 'n', text }))],
+      reply.targets.map((target) => el('tr', {}, el('td', { text: target.target }),
+        [target.added, target.updated, target.removed].map((lines) => el('td', { class: 'n', text: count(lines.length) }))))),
+    el('p', { class: 'note-plain', text: reply.changes
+      ? `Main of ${of} changes on every target of ${of} together, and nothing else in the repositories changes. If testing or main changes before you confirm, the request is refused and the difference must be looked at again.`
+      : `Nothing would change: main of ${of} already lists exactly that.` }));
+  const promote = (title, text, fields, to) => ask({
+    title, text, need: 'admin', confirm: 'Show what would change', fields,
+    run: async (token, values) => {
+      const target = to ? { rosdistro: d.name, to: values.record } : { rosdistro: d.name };
+      if (to && !Number.isInteger(values.record)) throw new Error('Give the number of a record of main.');
+      const shown = await call(token, 'POST', '/admin/v1/promotions', target);
+      return {
+        more: difference(shown),
+        confirm: to ? `Set main of ${of} back` : `Promote main of ${of}`,
+        run: async () => {
+          const reply = await call(token, 'POST', '/admin/v1/promotions', { ...target, mark: shown.mark });
+          return `Main of ${of} ${to ? `set back to record ${values.record}` : 'promoted'}: record ${reply.record}.`;
+        },
+      };
+    },
+  });
+  return control.api ? el('div', { class: 'filters' },
+    button('Take rosdistro in again', '', () => ask({
+      title: `Take the rosdistro of ${of} in again now`,
+      text: `The reconciler reads the rosdistro of ${of} again, even if its commit has not changed, and builds what is missing. Nothing else is touched.`,
+      need: 'operator', confirm: 'Take in',
+      run: async (token) => {
+        await call(token, 'POST', '/admin/v1/reconciler/intake', { rosdistro: d.name });
+        return `The reconciler is taking the rosdistro of ${of} in again.`;
+      },
+    })),
+    button('Set main back', '', () => promote(`Set main of ${of} back to an earlier record`,
+      `Main of ${of} lists again what it listed at that record, on every target of ${of}. The builds of the last records of main are kept for this.`,
+      [{ name: 'record', label: `Record of main of ${of}`, type: 'number', help: d.main ? `Main of ${of} is at record ${d.main.record} now.` : '' }], true)),
+    button('Promote testing to main', 'primary', () => promote(`Promote testing to main of ${of}`,
+      `Main of ${of} will list what testing lists now, on every target of ${of}. The difference is shown before anything changes.`, [], false))) : null;
+}
+
+/** The tools of the build system: what the jobs run with. They are
+ * no distribution's: they are taken in and built by themselves, for
+ * targets of their own, and promoted by themselves. */
 async function tools() {
   const fetched = await fetchJson('data/tools.json');
+  const unit = fetched ? fetched.value.unit : null;
   const listed = fetched ? fetched.value.tools : [];
-  if (!listed.length) return [el('h1', { text: 'Tools' }), el('p', { class: 'note', text: 'No tool is built here.' })];
+  if (!unit && !listed.length) return [el('h1', { text: 'Tools' }), el('p', { class: 'note', text: 'No tool is built here.' })];
   const stage = (value, before) => (value === 1 ? before : value);
-  const rows = listed.flatMap(([toolName, builds]) => builds.map(([distributionName, targetName, entry], index) => {
+  const rows = listed.flatMap(([toolName, builds]) => builds.map(([, targetName, entry], index) => {
     const [state, version, revision, job, message, building, testing, main] = entry;
     const inTesting = stage(testing, building);
     const inMain = stage(main, inTesting || building);
     return el('tr', {},
       index === 0 ? el('th', { scope: 'rowgroup', rowspan: String(builds.length), text: toolName }) : null,
-      el('td', {}, el('a', { href: `distribution.html?name=${encodeURIComponent(distributionName)}`, text: distributionName })),
       el('td', { text: targetName }),
       el('td', {}, statePill(state)),
       el('td', { class: 'mono', text: version ? `${version}-${revision}` : '' }),
@@ -593,7 +637,7 @@ async function tools() {
       el('td', {}, jobLink(job)),
       control.api && index === 0 ? el('td', { rowspan: String(builds.length) }, button('Rebuild', 'small', () => ask({
         title: `Rebuild the tool ${toolName} for every target`,
-        text: `One new job builds ${toolName} again, and its packages are published for every target that takes them, in every distribution: ${[...new Set(builds.map(([name]) => name))].join(', ')}.`,
+        text: `One new job builds ${toolName} again, and its packages are published for every target that takes them. The tools that are built against it are then built again too.`,
         need: 'operator', confirm: 'Rebuild',
         run: async (token) => {
           const reply = await call(token, 'POST', '/admin/v1/reconciler/tools/rebuild', { tool: toolName });
@@ -601,13 +645,22 @@ async function tools() {
         },
       }))) : null);
   }));
-  const headings = ['Tool', 'Distribution', 'Target', 'State', 'Release', 'In building', 'In testing', 'In main', 'Why', 'Last job'];
+  const headings = ['Tool', 'Target', 'State', 'Release', 'In building', 'In testing', 'In main', 'Why', 'Last job'];
+  // A target of the tools counts tools where a distribution's counts packages.
+  const shown = unit ? { ...unit, targets: unit.targets.map((target) => ({ ...target, counts: target.tool_counts })) } : null;
   return [
-    el('div', { class: 'head' }, el('h1', { text: 'Tools' }),
-      el('span', { class: 'quiet', text: plural(listed.length, 'tool', 'tools') })),
-    el('p', { class: 'quiet', text: 'The jobs run with these. They are part of the build system and of no distribution: a tool is built by one job, and its packages are listed in the repository of every target that takes them.' }),
+    shown
+      ? distributionHead(shown, el('h1', {}, 'Tools', shown.enabled === false ? el('span', { class: 'quiet', text: ' (switched off)' }) : null))
+      : el('h1', { text: 'Tools' }),
+    el('p', { class: 'quiet', text: 'The jobs run with these. They are part of the build system and of no distribution: they are taken in from the rosdistro, built and promoted by themselves, and are in the same repositories as the distributions\' packages.' }),
+    shown ? unitControls(shown, 'the tools') : null,
     ...controlParts(),
-    el('section', { class: 'panel' }, table(control.api ? [...headings, 'Control'] : headings, rows)),
+    shown ? el('section', { class: 'panel' }, el('h2', { text: 'Targets' }),
+      table(control.api ? [...targetHeadings(), 'Control'] : targetHeadings(), targetRows(shown, control.api))) : null,
+    listed.length ? el('section', { class: 'panel' },
+      el('div', { class: 'head' }, el('h2', { text: 'Tools' }),
+        el('span', { class: 'quiet right', text: plural(listed.length, 'tool', 'tools') })),
+      table(control.api ? [...headings, 'Control'] : headings, rows)) : null,
   ];
 }
 
@@ -660,44 +713,7 @@ async function distribution() {
     })),
     entries.map((entry) => el('td', {}, entry ? statePill(entry[0]) : ''))));
 
-  const difference = (reply) => el('div', {},
-    table(['Target', ...['Added', 'Updated', 'Removed'].map((text) => el('th', { scope: 'col', class: 'n', text }))],
-      reply.targets.map((target) => el('tr', {}, el('td', { text: target.target }),
-        [target.added, target.updated, target.removed].map((lines) => el('td', { class: 'n', text: count(lines.length) }))))),
-    el('p', { class: 'note-plain', text: reply.changes
-      ? `Main of ${d.name} changes on every target of ${d.name} together, and on no other distribution. If testing or main changes before you confirm, the request is refused and the difference must be looked at again.`
-      : `Nothing would change: main of ${d.name} already lists exactly that.` }));
-  const promote = (title, text, fields, to) => ask({
-    title, text, need: 'admin', confirm: 'Show what would change', fields,
-    run: async (token, values) => {
-      const target = to ? { rosdistro: d.name, to: values.record } : { rosdistro: d.name };
-      if (to && !Number.isInteger(values.record)) throw new Error('Give the number of a record of main.');
-      const shown = await call(token, 'POST', '/admin/v1/promotions', target);
-      return {
-        more: difference(shown),
-        confirm: to ? `Set main of ${d.name} back` : `Promote main of ${d.name}`,
-        run: async () => {
-          const reply = await call(token, 'POST', '/admin/v1/promotions', { ...target, mark: shown.mark });
-          return `Main of ${d.name} ${to ? `set back to record ${values.record}` : 'promoted'}: record ${reply.record}.`;
-        },
-      };
-    },
-  });
-  const controls = control.api ? el('div', { class: 'filters' },
-    button('Take rosdistro in again', '', () => ask({
-      title: `Take the rosdistro of ${d.name} in again now`,
-      text: `The reconciler reads the rosdistro of ${d.name} again, even if its commit has not changed, and builds what is missing. Other distributions are left alone.`,
-      need: 'operator', confirm: 'Take in',
-      run: async (token) => {
-        await call(token, 'POST', '/admin/v1/reconciler/intake', { rosdistro: d.name });
-        return `The reconciler is taking the rosdistro of ${d.name} in again.`;
-      },
-    })),
-    button('Set main back', '', () => promote(`Set main of ${d.name} back to an earlier record`,
-      `Main of ${d.name} lists again what it listed at that record, on every target of ${d.name}. The builds of the last records of main are kept for this.`,
-      [{ name: 'record', label: `Record of main of ${d.name}`, type: 'number', help: d.main ? `Main of ${d.name} is at record ${d.main.record} now.` : '' }], true)),
-    button('Promote testing to main', 'primary', () => promote(`Promote testing to main of ${d.name}`,
-      `Main of ${d.name} will list what testing lists now, on every target of ${d.name}. The difference is shown before anything changes.`, [], false))) : null;
+  const controls = unitControls(d, d.name);
   const parts = [
     distributionHead(d, el('h1', { text: d.name })),
     controls,

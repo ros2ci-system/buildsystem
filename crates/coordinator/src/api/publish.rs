@@ -487,10 +487,11 @@ impl Coordinator {
 
         let mut distributions = Vec::new();
         // The tools are part of the build system and not of a
-        // distribution: they are taken out of each distribution's
-        // document and published together, each with its build on every
-        // target of every distribution.
+        // distribution: what the reconciler holds for them is published
+        // as a document of its own, each tool with its build on every
+        // target of the tools.
         let mut tools: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut tools_summary = Value::Null;
         for (name, summary, mut whole) in self.distribution_documents()? {
             let targets: Vec<Value> = whole
                 .get("targets")
@@ -523,22 +524,31 @@ impl Coordinator {
                     }
                 }
             }
+            if name == super::archive::TOOLS_ARCHIVE {
+                tools_summary = summary;
+                continue;
+            }
             publisher.document(&format!("data/distributions/{name}.json"), whole, &mut done)?;
             distributions.push(summary);
         }
         publisher.document(
             "data/tools.json",
-            Value::object([(
-                "tools",
-                Value::Array(
-                    tools
-                        .into_iter()
-                        .map(|(tool, builds)| {
-                            Value::Array(vec![Value::from(tool), Value::Array(builds)])
-                        })
-                        .collect(),
+            Value::object([
+                // The tools' settings as a distribution's are shown:
+                // their targets, intake and main. Null without any.
+                ("unit", tools_summary),
+                (
+                    "tools",
+                    Value::Array(
+                        tools
+                            .into_iter()
+                            .map(|(tool, builds)| {
+                                Value::Array(vec![Value::from(tool), Value::Array(builds)])
+                            })
+                            .collect(),
+                    ),
                 ),
-            )]),
+            ]),
             &mut done,
         )?;
         publisher.document(

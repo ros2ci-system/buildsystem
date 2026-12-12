@@ -48,7 +48,9 @@ use ci_protocol::Outcome;
 use super::archive::{binary_packages, tool_packages, TOOLS_ARCHIVE, TOOL_OVERRIDES};
 use super::repositories::{build_list, difference, Place as StagePlace};
 use super::{did, json_ok, read_json, reject, str_field, Coordinator, Reject};
-use crate::db::{ArchivedRelease, Db, Intake, JobStatus, PackageBuild, TargetStage, Use};
+use crate::db::{
+    ArchivedRelease, Db, Intake, JobStatus, PackageBuild, PublishedBuild, TargetStage, Use,
+};
 use crate::gitrefs;
 use crate::repo::Stage;
 
@@ -242,6 +244,12 @@ impl HealthGate {
 #[derive(Debug, Clone)]
 struct Config {
     enabled: bool,
+    /// Whether these are the settings of the tools and not of a
+    /// distribution. The tools are no distribution's: they are taken in
+    /// and built by themselves, for targets of their own, and filed in
+    /// the repositories under the name [`TOOLS_ARCHIVE`], which stands
+    /// here where a distribution's name does.
+    is_tools: bool,
     rosdistro: String,
     /// The rosdistro's repository and branch, to ask for its commit.
     rosdistro_repository: String,
@@ -258,14 +266,14 @@ struct Config {
     failed_retry_seconds: i64,
     check: Place,
     archive: Place,
-    /// Where the tool packages are built, by the format of their
-    /// packages, "deb" or "rpm": what the builds need that is not a ROS
-    /// package. The tools of a format without a place are left alone,
-    /// and without any place so are all the tools of a rosdistro.
+    /// In the settings of the tools: where the tool packages are built,
+    /// by the format of their packages, "deb" or "rpm": what the builds
+    /// need that is not a ROS package. The tools of a format without a
+    /// place are left alone. A distribution has none.
     tools: BTreeMap<String, Place>,
-    /// Where the tools of a rosdistro are checked and archived: a place
-    /// that needs none of them, because this comes before any of them
-    /// is built. There is one if there is a place to build tools.
+    /// In the settings of the tools: where the tools of a rosdistro are
+    /// checked and archived: a place that needs none of them, because
+    /// this comes before any of them is built.
     tools_check: Option<Place>,
     targets: Vec<Target>,
 }
@@ -363,6 +371,11 @@ impl Config {
                 .get(name)
                 .ok_or_else(|| format!("\"{name}\" is missing"))
         };
+        let is_tools = match value.get("kind").map(Value::as_str) {
+            None | Some(Some("distribution")) => false,
+            Some(Some("tools")) => true,
+            Some(_) => return Err("\"kind\" must be \"distribution\" or \"tools\"".to_string()),
+        };
         let mut targets = Vec::new();
         for target in list(value, "targets") {
             let name = text(target, "name")?;
@@ -370,7 +383,8 @@ impl Config {
                 .get("platform")
                 .ok_or_else(|| format!("target {name}: \"platform\" is missing"))?;
             let names = strings(target, "names");
-            if names.is_empty() {
+            // A tool's packages are named by its own entry.
+            if names.is_empty() && !is_tools {
                 return Err(format!("target {name}: \"names\" is missing"));
             }
             targets.push(Target {
@@ -410,8 +424,11 @@ impl Config {
         if !targets.iter().all(|target| seen.insert(&target.name)) {
             return Err("two targets have the same name".to_string());
         }
-        let rosdistro = text(value, "rosdistro")?;
-        if rosdistro == TOOLS_ARCHIVE {
+        let rosdistro = match is_tools {
+            true => TOOLS_ARCHIVE.to_string(),
+            false => text(value, "rosdistro")?,
+        };
+        if rosdistro == TOOLS_ARCHIVE && !is_tools {
             return Err(format!("a distribution cannot be named {TOOLS_ARCHIVE:?}"));
         }
         // The tools: a place to check them, and one to build them for
@@ -420,7 +437,13 @@ impl Config {
                              build them for \"deb\", for \"rpm\" or for both";
         let mut tools = BTreeMap::new();
         let mut tools_check = None;
-        if let Some(places) = value.get("tools").filter(|tools| !tools.is_null()) {
+        // A distribution's settings from before the tools had their own
+        // may still name places for them; they are not read.
+        let given = value.get("tools").filter(|tools| !tools.is_null());
+        if is_tools && given.is_none() {
+            return Err(TOOLS.to_string());
+        }
+        if let Some(places) = given.filter(|_| is_tools) {
             for (name, value) in places.as_object().ok_or(TOOLS)? {
                 let place = place(value, &format!("tools: {name}"))?;
                 match name.as_str() {
@@ -440,6 +463,7 @@ impl Config {
                 .get("enabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
+            is_tools,
             rosdistro,
             rosdistro_repository: text(value, "rosdistro_repository")?,
             rosdistro_branch: text(value, "rosdistro_branch")?,
@@ -448,8 +472,15 @@ impl Config {
             build_retries: number(value, "build_retries", 2)?,
             retry_backoff_seconds: number(value, "retry_backoff_seconds", 600)?.max(1),
             failed_retry_seconds: number(value, "failed_retry_seconds", 86_400)?,
-            check: place(part("check")?, "check")?,
-            archive: place(part("archive")?, "archive")?,
+            // The tools have no releases to check or archive.
+            check: match (&tools_check, value.get("check")) {
+                (Some(place), None) => place.clone(),
+                _ => place(part("check")?, "check")?,
+            },
+            archive: match (&tools_check, value.get("archive")) {
+                (Some(place), None) => place.clone(),
+                _ => place(part("archive")?, "archive")?,
+            },
             tools,
             tools_check,
             targets,
@@ -739,7 +770,50 @@ fn consistent_set(builds: &BTreeMap<String, (String, Option<String>)>) -> BTreeM
 }
 
 /// The packages the rosdistro says should exist, by name.
+/// What a package's builds are filed under in a repository: the name of
+/// the distribution, or of the tools, a dot and the package's name. A
+/// repository holds the packages of several distributions and the tools.
+fn filed_as(config: &Config, package: &str) -> String {
+    format!("{}.{package}", config.rosdistro)
+}
+
+/// Of the builds of a repository, those of this distribution, or of the
+/// tools, each under its package's name alone.
+fn own_builds(config: &Config, builds: Vec<PublishedBuild>) -> Vec<PublishedBuild> {
+    let prefix = format!("{}.", config.rosdistro);
+    builds
+        .into_iter()
+        .filter_map(|mut build| {
+            build.package = build.package.strip_prefix(&prefix)?.to_string();
+            Some(build)
+        })
+        .collect()
+}
+
+/// Builds as the repository files them, from builds under their
+/// packages' names.
+fn filed_builds(config: &Config, builds: Vec<PublishedBuild>) -> Vec<PublishedBuild> {
+    builds
+        .into_iter()
+        .map(|mut build| {
+            build.package = filed_as(config, &build.package);
+            build
+        })
+        .collect()
+}
+
 type WantedPackages = BTreeMap<String, Wanted>;
+
+/// Where the tools stand.
+enum ToolsState {
+    /// There are no settings for tools, or they are switched off.
+    None,
+    /// They are being taken in or built, or their last intake failed.
+    Busy,
+    /// They are taken in and built as far as they can be, from this
+    /// commit, if they are read from the rosdistro that is asked about.
+    At(Option<String>),
+}
 
 /// What a step did, for one line in the log.
 #[derive(Default)]
@@ -792,11 +866,18 @@ impl Coordinator {
         if configs.is_empty() {
             return Err(reject(404, "the reconciler is not configured"));
         }
-        match name {
-            Some(name) => configs
+        // The tools are named as a distribution is, and are never
+        // what a call without a name means.
+        if let Some(name) = name {
+            return configs
                 .into_iter()
                 .find(|config| config.rosdistro == name)
-                .ok_or_else(|| Reject(404, format!("there is no distribution named {name}"))),
+                .ok_or_else(|| Reject(404, format!("there is no distribution named {name}")));
+        }
+        configs.retain(|config| !config.is_tools);
+        match name {
+            Some(_) => unreachable!("a name was looked up above"),
+            None if configs.is_empty() => Err(reject(404, "no distribution is configured")),
             None if configs.len() == 1 => Ok(configs.remove(0)),
             None => Err(Reject(
                 400,
@@ -819,7 +900,12 @@ impl Coordinator {
         let configs = self.reconciler_configs()?;
         let _guard = self.reconciling.lock().unwrap_or_else(|e| e.into_inner());
         let mut trouble = Vec::new();
-        for config in configs.iter().filter(|config| config.enabled) {
+        // The tools first: a distribution's step waits for them.
+        let tools_first = configs
+            .iter()
+            .filter(|config| config.is_tools)
+            .chain(configs.iter().filter(|config| !config.is_tools));
+        for config in tools_first.filter(|config| config.enabled) {
             if let Err(message) = self.reconcile_distribution(config) {
                 trouble.push(match configs.len() {
                     1 => message,
@@ -978,7 +1064,9 @@ impl Coordinator {
     /// packages. Without a place for tools there are only the releases.
     fn intake_step(&self, config: &Config) -> Result<(), String> {
         let err = |e: ci_postgres::Error| e.to_string();
-        let with_tools = config.tools_check.is_some();
+        // The settings of the tools take the tools of a commit in, and
+        // a distribution's its releases.
+        let with_tools = config.is_tools;
         let tools = match with_tools {
             true => self
                 .db
@@ -1008,33 +1096,24 @@ impl Coordinator {
             }
             _ => {}
         }
-        // A commit whose tools are in and whose releases are not looked
-        // at yet: its release check waits for the builds of the tools.
-        if let Some(intake) = tools.as_ref().filter(|intake| intake.state == "done") {
-            if releases.as_ref().is_none_or(|after| after.id < intake.id) {
-                return match self.tools_have_come_to_rest(config)? {
-                    true => self.intake_start(config, &intake.commit),
-                    false => Ok(()),
-                };
-            }
-        }
         // The track a commit starts on, and so the one a new commit is
         // told from.
         let latest = match with_tools {
             true => tools,
             false => releases,
         };
-        // The tools are shared by the distributions, so one distribution
-        // takes them in at a time; the next then finds them archived. It
-        // looks again at its next step, with what it was asked kept.
-        if with_tools
-            && self
-                .db
-                .tools_intake_elsewhere(&config.rosdistro)
-                .map_err(err)?
-        {
-            return Ok(());
-        }
+        // A distribution's release check runs with the tools, so it
+        // waits for them: nothing of a commit's releases is looked at
+        // until the tools are taken in and built as far as they can be.
+        // It looks again at its next step, with what it was asked kept.
+        let tools_at = match with_tools {
+            true => None,
+            false => match self.tools_state(config)? {
+                ToolsState::None => None,
+                ToolsState::Busy => return Ok(()),
+                ToolsState::At(commit) => Some(commit),
+            },
+        };
         let asked = self
             .db
             .take_intake_request(&config.rosdistro)
@@ -1055,9 +1134,45 @@ impl Coordinator {
         if !asked && latest.is_some_and(|intake| intake.commit == commit) {
             return Ok(());
         }
+        // The tools of this very commit come first, where the tools are
+        // read from the same rosdistro: they are asked to look, and this
+        // distribution looks again when they have.
+        if tools_at.is_some_and(|at| at.is_some_and(|at| at != commit)) {
+            self.db.ask_for_intake(Some(TOOLS_ARCHIVE)).map_err(err)?;
+            self.db
+                .ask_for_intake(Some(&config.rosdistro))
+                .map_err(err)?;
+            return Ok(());
+        }
         match with_tools {
             true => self.tools_start(config, &commit),
             false => self.intake_start(config, &commit),
+        }
+    }
+
+    /// Where the tools stand, for a distribution that is about to look
+    /// at a commit.
+    fn tools_state(&self, config: &Config) -> Result<ToolsState, String> {
+        let configs = self.reconciler_configs()?;
+        let Some(tools) = configs
+            .iter()
+            .find(|config| config.is_tools && config.enabled)
+        else {
+            return Ok(ToolsState::None);
+        };
+        let intake = self
+            .db
+            .latest_intake_of(&tools.rosdistro, true)
+            .map_err(|e| e.to_string())?;
+        match intake {
+            Some(intake) if intake.state == "done" && self.tools_have_come_to_rest(tools)? => {
+                // Only a rosdistro the tools are read from too has
+                // commits to tell theirs from.
+                let same = tools.rosdistro_repository == config.rosdistro_repository
+                    && tools.rosdistro_branch == config.rosdistro_branch;
+                Ok(ToolsState::At(same.then_some(intake.commit)))
+            }
+            _ => Ok(ToolsState::Busy),
         }
     }
 
@@ -1793,10 +1908,12 @@ impl Coordinator {
         let err = |e: ci_postgres::Error| e.to_string();
         let (format, suffix) = self.package_format(target)?;
         let (wanted, not_built) = built_here(target, wanted, unresolved, &format, &suffix);
-        let building = self
-            .db
-            .stage_builds(&target.repository, Stage::Building)
-            .map_err(err)?;
+        let building = own_builds(
+            config,
+            self.db
+                .stage_builds(&target.repository, Stage::Building)
+                .map_err(err)?,
+        );
         let mut rows: BTreeMap<String, PackageBuild> = self
             .db
             .package_builds(&target.name)
@@ -1822,7 +1939,7 @@ impl Coordinator {
                 self.db
                     .set_built_against(
                         &target.repository,
-                        &build.package,
+                        &filed_as(config, &build.package),
                         &build.arch,
                         &build.version,
                         build.revision,
@@ -1890,7 +2007,7 @@ impl Coordinator {
                         };
                         let mut body = vec![
                             ("job_id", Value::Int(job.id)),
-                            ("package", Value::from(name.as_str())),
+                            ("package", Value::from(filed_as(config, name))),
                             ("version", Value::from(row.version.as_str())),
                             ("revision", Value::Int(row.revision)),
                             ("names", names),
@@ -2125,10 +2242,20 @@ impl Coordinator {
             // Queue a build.
             let revision = self
                 .db
-                .allocate_revision(&target.repository, name, &package.version)
+                .allocate_revision(
+                    &target.repository,
+                    &filed_as(config, name),
+                    &package.version,
+                )
                 .map_err(err)?;
             let job_id = if package.is_tool() {
-                self.tool_job(config, name, package)?
+                // The jobs that built the tools it is built against.
+                let against: Vec<(&str, i64)> = package
+                    .depends
+                    .iter()
+                    .filter_map(|dep| Some((dep.as_str(), rows.get(dep)?.job_id?)))
+                    .collect();
+                self.tool_job(config, name, package, &against)?
             } else {
                 let description = self.build_description(
                     config,
@@ -2230,9 +2357,9 @@ impl Coordinator {
     ) -> Result<(), String> {
         let err = |e: ci_postgres::Error| e.to_string();
         // The health gate counts the distribution's packages, built here
-        // or not, and not the build system's tools. The set holds only
-        // what is built here.
-        let all = wanted.values().filter(|package| !package.is_tool()).count();
+        // or not. The set holds only what is built here. The tools are
+        // no distribution's, so none is among them.
+        let all = wanted.len();
         let (format, suffix) = self.package_format(target)?;
         let (wanted, not_built) = built_here(target, wanted, unresolved, &format, &suffix);
         let wanted = &wanted;
@@ -2251,7 +2378,9 @@ impl Coordinator {
                 self.db
                     .stage_builds(&target.repository, stage)
                     .map(|builds| {
-                        builds
+                        // Only this distribution's own: the repository
+                        // may hold another's, and the tools.
+                        own_builds(config, builds)
                             .into_iter()
                             .filter(|build| build.arch == target.place.arch)
                             .collect::<Vec<_>>()
@@ -2280,30 +2409,20 @@ impl Coordinator {
                 .filter(|name| !set.contains_key(*name))
                 .map(String::as_str)
                 .collect();
-            // The stage lists the tools too, but they are not packages
-            // of the distribution, so they are counted by themselves.
-            let tools_wanted = wanted.values().filter(|package| package.is_tool()).count();
-            let tools_held = set.keys().filter(|name| wanted[*name].is_tool()).count();
-            let and_tools = |tools: String| match tools_wanted {
-                0 => String::new(),
-                _ => format!(" and {tools} tools"),
+            // A target holds a distribution's packages, or the tools.
+            let what = match config.is_tools {
+                true => "tools",
+                false => "packages",
             };
             let holds = match left_out.len() {
-                0 if !not_built.is_empty() => format!(
-                    "all {} packages that are built for this target{}",
-                    set.len() - tools_held,
-                    and_tools(format!("all {tools_held}"))
-                ),
-                0 => format!(
-                    "all {} packages{}",
-                    set.len() - tools_held,
-                    and_tools(format!("all {tools_held}"))
-                ),
+                0 if !not_built.is_empty() => {
+                    format!("all {} {what} that are built for this target", set.len())
+                }
+                0 => format!("all {} {what}", set.len()),
                 n => format!(
-                    "{} of {} packages{}; not {}{}",
-                    set.len() - tools_held,
-                    wanted.len() - tools_wanted,
-                    and_tools(format!("{tools_held} of {tools_wanted}")),
+                    "{} of {} {what}; not {}{}",
+                    set.len(),
+                    wanted.len(),
                     left_out[..n.min(10)].join(", "),
                     if n > 10 {
                         format!(" and {} more", n - 10)
@@ -2312,23 +2431,17 @@ impl Coordinator {
                     }
                 ),
             };
-            // The gate is about the distribution's packages: the tools
-            // in the set do not count towards it.
-            let packages_held: BTreeMap<String, String> = set
-                .iter()
-                .filter(|(name, _)| !wanted[*name].is_tool())
-                .map(|(name, build)| (name.clone(), build.clone()))
-                .collect();
-            if let Some(refusal) = target.health_gate.refusal(all, &packages_held) {
+            if let Some(refusal) = target.health_gate.refusal(all, &set) {
                 format!("not promoted: {refusal} ({holds})")
             } else {
-                let to = build_list(
-                    &building
+                let to = build_list(&filed_builds(
+                    config,
+                    building
                         .into_iter()
                         .filter(|build| set.contains_key(&build.package))
-                        .collect::<Vec<_>>(),
-                );
-                let from = build_list(&of_target(Stage::Testing)?);
+                        .collect(),
+                ));
+                let from = build_list(&filed_builds(config, of_target(Stage::Testing)?));
                 let (change, [added, updated, removed]) =
                     difference(&target.repository, &target.place.arch, &from, &to);
                 if !change.set.is_empty() || !change.remove.is_empty() {
@@ -2444,15 +2557,28 @@ impl Coordinator {
 
     /// The job that builds a tool. A tool is built once and its
     /// packages serve every target, so a target takes the job another
-    /// target queued for the same source and versions, unless that job
-    /// failed; then, or if there is none yet, one is queued.
-    fn tool_job(&self, config: &Config, name: &str, tool: &Wanted) -> Result<i64, String> {
+    /// target queued for the same source and versions, built against
+    /// the same builds of other tools, unless that job failed; then, or
+    /// if there is none yet, one is queued.
+    ///
+    /// `against` names the job that built each tool this one is built
+    /// against. The job says which build that is on every target alike,
+    /// where the rebuild counter is each repository's own. So when a tool
+    /// is built again, the tools built against it are built again too,
+    /// and still once for all targets.
+    fn tool_job(
+        &self,
+        config: &Config,
+        name: &str,
+        tool: &Wanted,
+        against: &[(&str, i64)],
+    ) -> Result<i64, String> {
         let err = |e: ci_postgres::Error| e.to_string();
         let place = config
             .tools
             .get(tool.format)
             .ok_or("there is no place to build tool packages")?;
-        let build = format!(
+        let mut build = format!(
             "{name} {} {} {}",
             tool.version,
             tool.sha256,
@@ -2462,6 +2588,12 @@ impl Coordinator {
                 .collect::<Vec<_>>()
                 .join(",")
         );
+        if !against.is_empty() {
+            build.push_str(" against");
+            for (dep, job) in against {
+                build.push_str(&format!(" {dep}=job{job}"));
+            }
+        }
         if let Some(job_id) = self.db.tool_job(&build).map_err(err)? {
             let usable = self.db.job_status(job_id).map_err(err)?.is_some_and(|job| {
                 job.state != "finished" || job.outcome.as_deref() == Some(Outcome::Success.as_str())
@@ -2598,6 +2730,13 @@ impl Coordinator {
         if !super::is_label(&config.rosdistro) {
             return Err(reject(400, "\"rosdistro\" must be a short lower-case name"));
         }
+        if !config.is_tools && body.get("tools").is_some_and(|tools| !tools.is_null()) {
+            return Err(reject(
+                400,
+                "the tools are no distribution's: give \"tools\" in settings of their own, \
+                 with \"kind\": \"tools\"",
+            ));
+        }
         for target in &config.targets {
             if self.db.repository(&target.repository)?.is_none() {
                 return Err(Reject(
@@ -2609,9 +2748,10 @@ impl Coordinator {
                 ));
             }
         }
-        // A target and a repository belong to one distribution: a
-        // package's builds are kept by target, and a repository's stages
-        // list one build of each package. No step runs meanwhile.
+        // A target belongs to one distribution, or to the tools: a
+        // package's builds are kept by target. A repository may be
+        // shared: it files each build under whose it is. No step runs
+        // meanwhile.
         let _guard = self.reconciling.lock().unwrap_or_else(|e| e.into_inner());
         let others = self
             .reconciler_configs()
@@ -2627,19 +2767,6 @@ impl Coordinator {
                         format!(
                             "{} has a target named {} already",
                             other.rosdistro, target.name
-                        ),
-                    ));
-                }
-                if other
-                    .targets
-                    .iter()
-                    .any(|t| t.repository == target.repository)
-                {
-                    return Err(Reject(
-                        400,
-                        format!(
-                            "target {}: the repository {} holds the packages of {}",
-                            target.name, target.repository, other.rosdistro
                         ),
                     ));
                 }
@@ -2672,8 +2799,13 @@ impl Coordinator {
         }
         let distributions = configs
             .iter()
+            .filter(|config| !config.is_tools)
             .map(|config| self.distribution_status(config))
             .collect::<Result<Vec<_>, _>>()?;
+        let tools = match configs.iter().find(|config| config.is_tools) {
+            Some(config) => self.distribution_status(config)?,
+            None => Value::Null,
+        };
         Ok(json_ok(Value::object([
             (
                 "last_step_milliseconds",
@@ -2683,6 +2815,7 @@ impl Coordinator {
                 ),
             ),
             ("distributions", Value::Array(distributions)),
+            ("tools", tools),
         ])))
     }
 
@@ -2864,6 +2997,15 @@ impl Coordinator {
                 for (stage, arch, package, build) in
                     self.db.stage_versions(&target.repository).map_err(err)?
                 {
+                    // Only this distribution's own builds, by their
+                    // packages' names.
+                    let Some(package) = package
+                        .strip_prefix(&config.rosdistro)
+                        .and_then(|rest| rest.strip_prefix('.'))
+                        .map(str::to_string)
+                    else {
+                        continue;
+                    };
                     let place = match stage.as_str() {
                         "building" => 0,
                         "testing" => 1,
