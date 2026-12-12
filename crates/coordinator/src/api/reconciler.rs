@@ -520,8 +520,6 @@ fn shown_state(intake: &Intake) -> String {
     match (intake.kind.as_str(), intake.state.as_str()) {
         ("tools", "checking") => "checking the tools".to_string(),
         ("tools", "archiving") => "archiving the tools".to_string(),
-        // The release check waits for the builds of the tools.
-        ("tools", "done") => "building the tools".to_string(),
         (_, state) => state.to_string(),
     }
 }
@@ -2838,10 +2836,13 @@ impl Coordinator {
             }
             None => Value::Null,
         };
-        let built_from = self
-            .db
-            .last_done_intake(&config.rosdistro)?
-            .map_or(Value::Null, |intake| Value::from(intake.commit));
+        // The tools are built from the last commit whose tools were
+        // taken in, and a distribution from the last whose releases were.
+        let built_from = match config.is_tools {
+            true => self.db.last_done_tools_intake(&config.rosdistro)?,
+            false => self.db.last_done_intake(&config.rosdistro)?,
+        }
+        .map_or(Value::Null, |intake| Value::from(intake.commit));
         let stages = self.db.target_stages()?;
         let mut targets = Vec::new();
         for target in &config.targets {
@@ -2962,11 +2963,12 @@ impl Coordinator {
             }
             None => Value::Null,
         };
-        let built_from = self
-            .db
-            .last_done_intake(&config.rosdistro)
-            .map_err(err)?
-            .map_or(Value::Null, |intake| Value::from(intake.commit));
+        let built_from = match config.is_tools {
+            true => self.db.last_done_tools_intake(&config.rosdistro),
+            false => self.db.last_done_intake(&config.rosdistro),
+        }
+        .map_err(err)?
+        .map_or(Value::Null, |intake| Value::from(intake.commit));
         let main = self
             .db
             .last_promotion(Stage::Main, &config.rosdistro)
