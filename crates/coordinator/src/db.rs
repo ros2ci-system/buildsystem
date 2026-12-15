@@ -533,6 +533,50 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE repositories ADD COLUMN served_as text NOT NULL DEFAULT '';
     ALTER TABLE repositories ADD COLUMN release text NOT NULL DEFAULT '';
     UPDATE repositories SET served_as = name;",
+    // 23: CI for pull requests. A change is one pull request, or a
+    // branch or commit a person named; a run is one test of a set of
+    // changes at exact commits, with a job for each platform.
+    "CREATE TABLE ci_settings (config text NOT NULL);
+    CREATE TABLE ci_changes (
+        id bigserial PRIMARY KEY,
+        repository text NOT NULL,
+        ref text NOT NULL,
+        number bigint,
+        head text NOT NULL DEFAULT '',
+        base text NOT NULL DEFAULT '',
+        title text NOT NULL DEFAULT '',
+        author text NOT NULL DEFAULT '',
+        url text NOT NULL DEFAULT '',
+        description text NOT NULL DEFAULT '',
+        state text NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'merged', 'closed')),
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (repository, ref)
+    );
+    CREATE TABLE ci_runs (
+        id bigserial PRIMARY KEY,
+        definition text NOT NULL,
+        state text NOT NULL DEFAULT 'running'
+            CHECK (state IN ('running', 'passed', 'failed', 'cancelled')),
+        reason text NOT NULL DEFAULT '',
+        requested_by text NOT NULL DEFAULT '',
+        requested_by_token bigint,
+        rerun_of bigint REFERENCES ci_runs (id),
+        created_at timestamptz NOT NULL DEFAULT now(),
+        finished_at timestamptz
+    );
+    CREATE TABLE ci_run_members (
+        run_id bigint NOT NULL REFERENCES ci_runs (id),
+        change_id bigint NOT NULL REFERENCES ci_changes (id),
+        head text NOT NULL,
+        PRIMARY KEY (run_id, change_id)
+    );
+    CREATE INDEX ci_run_members_change ON ci_run_members (change_id, run_id);
+    CREATE TABLE ci_run_jobs (
+        run_id bigint NOT NULL REFERENCES ci_runs (id),
+        platform text NOT NULL,
+        job_id bigint NOT NULL REFERENCES jobs (id),
+        PRIMARY KEY (run_id, platform)
+    );",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -1291,6 +1335,200 @@ impl Db {
             .first()
             .map(repository_from_row)
             .transpose()
+        })
+    }
+
+    /// The settings of CI, as they were given, or nothing.
+    pub fn ci_settings(&self) -> Result<Option<String>, Error> {
+        self.with(|c| {
+            c.query("SELECT config FROM ci_settings", &[])?
+                .first()
+                .map(|row| row.text(0).map(str::to_string))
+                .transpose()
+        })
+    }
+
+    pub fn set_ci_settings(&self, config: &str) -> Result<(), Error> {
+        self.with(|c| {
+            c.transaction(|c| {
+                c.execute("DELETE FROM ci_settings", &[])?;
+                c.execute(
+                    "INSERT INTO ci_settings (config) VALUES ($1)",
+                    &[config.into()],
+                )
+                .map(|_| ())
+            })
+        })
+    }
+
+    /// Records a change, or its new head if it is known already.
+    /// Returns its number here.
+    pub fn save_ci_change(
+        &self,
+        repository: &str,
+        git_ref: &str,
+        number: Option<i64>,
+        head: &str,
+    ) -> Result<i64, Error> {
+        self.with(|c| {
+            c.query(
+                "INSERT INTO ci_changes (repository, ref, number, head) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (repository, ref) DO UPDATE SET head = excluded.head
+                 RETURNING id",
+                &[
+                    repository.into(),
+                    git_ref.into(),
+                    number.into(),
+                    head.into(),
+                ],
+            )?
+            .first()
+            .ok_or_else(no_row)?
+            .int(0)
+        })
+    }
+
+    pub fn ci_change(&self, id: i64) -> Result<Option<CiChange>, Error> {
+        self.with(|c| {
+            c.query(&format!("{CI_CHANGE_SELECT} WHERE c.id = $1"), &[id.into()])?
+                .first()
+                .map(ci_change_from_row)
+                .transpose()
+        })
+    }
+
+    /// Records a run with its members, each at the commit it is tested
+    /// at, and the job of each platform, in one transaction. `queue`
+    /// queues the jobs and is given the run's number.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_ci_run(
+        &self,
+        definition: &str,
+        reason: &str,
+        requested_by: &str,
+        requested_by_token: Option<i64>,
+        rerun_of: Option<i64>,
+        members: &[(i64, String)],
+    ) -> Result<i64, Error> {
+        self.with(|c| {
+            c.transaction(|c| {
+                let id = c
+                    .query(
+                        "INSERT INTO ci_runs
+                             (definition, reason, requested_by, requested_by_token, rerun_of)
+                         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+                        &[
+                            definition.into(),
+                            reason.into(),
+                            requested_by.into(),
+                            requested_by_token.into(),
+                            rerun_of.into(),
+                        ],
+                    )?
+                    .first()
+                    .ok_or_else(no_row)?
+                    .int(0)?;
+                for (change, head) in members {
+                    c.execute(
+                        "INSERT INTO ci_run_members (run_id, change_id, head) VALUES ($1, $2, $3)",
+                        &[id.into(), (*change).into(), head.into()],
+                    )?;
+                }
+                Ok(id)
+            })
+        })
+    }
+
+    pub fn add_ci_run_job(&self, run: i64, platform: &str, job: i64) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO ci_run_jobs (run_id, platform, job_id) VALUES ($1, $2, $3)",
+                &[run.into(), platform.into(), job.into()],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn ci_run(&self, id: i64) -> Result<Option<CiRun>, Error> {
+        self.with(|c| {
+            c.query(&format!("{CI_RUN_SELECT} WHERE id = $1"), &[id.into()])?
+                .first()
+                .map(ci_run_from_row)
+                .transpose()
+        })
+    }
+
+    /// The runs, the newest first: all, or those that are not over.
+    pub fn ci_runs(&self, unfinished_only: bool, limit: i64) -> Result<Vec<CiRun>, Error> {
+        let only = match unfinished_only {
+            true => "WHERE state = 'running'",
+            false => "",
+        };
+        self.with(|c| {
+            c.query(
+                &format!("{CI_RUN_SELECT} {only} ORDER BY id DESC LIMIT $1"),
+                &[limit.into()],
+            )?
+            .iter()
+            .map(ci_run_from_row)
+            .collect()
+        })
+    }
+
+    /// The runs a change was part of, the newest first.
+    pub fn ci_runs_of_change(&self, change: i64, limit: i64) -> Result<Vec<CiRun>, Error> {
+        self.with(|c| {
+            c.query(
+                &format!(
+                    "{CI_RUN_SELECT} WHERE id IN
+                         (SELECT run_id FROM ci_run_members WHERE change_id = $1)
+                     ORDER BY id DESC LIMIT $2"
+                ),
+                &[change.into(), limit.into()],
+            )?
+            .iter()
+            .map(ci_run_from_row)
+            .collect()
+        })
+    }
+
+    /// The members of a run, each with the commit it was tested at.
+    pub fn ci_run_members(&self, run: i64) -> Result<Vec<(CiChange, String)>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT c.id, c.repository, c.ref, c.number, c.head, c.title, c.author, c.url,
+                        c.state, m.head
+                 FROM ci_changes c JOIN ci_run_members m ON m.change_id = c.id
+                 WHERE m.run_id = $1 ORDER BY c.repository, c.ref",
+                &[run.into()],
+            )?
+            .iter()
+            .map(|row| Ok((ci_change_from_row(row)?, row.text(9)?.to_string())))
+            .collect()
+        })
+    }
+
+    /// The job of each platform of a run.
+    pub fn ci_run_jobs(&self, run: i64) -> Result<Vec<(String, i64)>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT platform, job_id FROM ci_run_jobs WHERE run_id = $1 ORDER BY platform",
+                &[run.into()],
+            )?
+            .iter()
+            .map(|row| Ok((row.text(0)?.to_string(), row.int(1)?)))
+            .collect()
+        })
+    }
+
+    /// Ends a run that is still going. Returns whether it was.
+    pub fn finish_ci_run(&self, run: i64, state: &str) -> Result<bool, Error> {
+        self.with(|c| {
+            Ok(c.execute(
+                "UPDATE ci_runs SET state = $2, finished_at = now()
+                 WHERE id = $1 AND state = 'running'",
+                &[run.into(), state.into()],
+            )? > 0)
         })
     }
 
@@ -4323,6 +4561,73 @@ fn admin_token_from_row(row: &Row) -> Result<AdminToken, Error> {
         templates: list(row.text(4)?),
         revoked: row.bool(5)?,
         created_at: row.text(6)?.to_string(),
+    })
+}
+
+/// A change as CI keeps it: a pull request, or a branch or commit that
+/// a person named.
+#[derive(Debug, Clone)]
+pub struct CiChange {
+    pub id: i64,
+    pub repository: String,
+    /// The git ref its head is read from, or the commit itself.
+    pub git_ref: String,
+    pub number: Option<i64>,
+    pub head: String,
+    pub title: String,
+    pub author: String,
+    pub url: String,
+    pub state: String,
+}
+
+/// One test of a set of changes.
+#[derive(Debug, Clone)]
+pub struct CiRun {
+    pub id: i64,
+    pub definition: String,
+    pub state: String,
+    pub reason: String,
+    pub requested_by: String,
+    pub requested_by_token: Option<i64>,
+    pub rerun_of: Option<i64>,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+}
+
+const CI_RUN_SELECT: &str = "SELECT id, definition, state, reason, requested_by,
+    requested_by_token, rerun_of,
+    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+    to_char(finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM ci_runs";
+
+fn ci_run_from_row(row: &Row) -> Result<CiRun, Error> {
+    Ok(CiRun {
+        id: row.int(0)?,
+        definition: row.text(1)?.to_string(),
+        state: row.text(2)?.to_string(),
+        reason: row.text(3)?.to_string(),
+        requested_by: row.text(4)?.to_string(),
+        requested_by_token: row.opt_int(5)?,
+        rerun_of: row.opt_int(6)?,
+        created_at: row.text(7)?.to_string(),
+        finished_at: row.get(8).map(str::to_string),
+    })
+}
+
+const CI_CHANGE_SELECT: &str =
+    "SELECT c.id, c.repository, c.ref, c.number, c.head, c.title, c.author, c.url, c.state
+     FROM ci_changes c";
+
+fn ci_change_from_row(row: &Row) -> Result<CiChange, Error> {
+    Ok(CiChange {
+        id: row.int(0)?,
+        repository: row.text(1)?.to_string(),
+        git_ref: row.text(2)?.to_string(),
+        number: row.opt_int(3)?,
+        head: row.text(4)?.to_string(),
+        title: row.text(5)?.to_string(),
+        author: row.text(6)?.to_string(),
+        url: row.text(7)?.to_string(),
+        state: row.text(8)?.to_string(),
     })
 }
 

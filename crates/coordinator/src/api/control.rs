@@ -71,7 +71,12 @@ pub(super) fn needed(method: &str, segments: &[&str]) -> Class {
         | ("GET", ["jobs", _, "log"])
         | ("GET", ["jobs", _, "artifacts", ..])
         | ("POST", ["jobs", _, "cancel"])
-        | ("POST", ["jobs", _, "rerun"]) => Class::Submitter,
+        | ("POST", ["jobs", _, "rerun"])
+        | ("GET", ["ci"])
+        | ("GET", ["ci", "runs"])
+        | ("POST", ["ci", "runs"])
+        | ("GET", ["ci", "runs", _])
+        | ("POST", ["ci", "runs", _, "cancel" | "rerun"]) => Class::Submitter,
         // The tokens are the admin's alone, even to read.
         ("GET", ["admin-tokens"]) => Class::Admin,
         ("GET", _) => Class::Operator,
@@ -102,7 +107,7 @@ pub(super) fn check(class: Class, need: Class) -> Result<(), Reject> {
 }
 
 /// Whether a list from a token names this, or names everything.
-fn names(list: &[String], name: &str) -> bool {
+pub(super) fn names(list: &[String], name: &str) -> bool {
     list.iter().any(|item| item == "*" || item == name)
 }
 

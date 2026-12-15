@@ -20,6 +20,16 @@ pub fn branch_commit(
     repository: &str,
     branch: &str,
 ) -> Result<String, String> {
+    let wanted = format!("refs/heads/{branch}");
+    listed_refs(connector, repository)?
+        .into_iter()
+        .find(|(_, name)| *name == wanted)
+        .map(|(commit, _)| commit)
+        .ok_or_else(|| format!("{repository} has no branch {branch}"))
+}
+
+/// Every ref a repository's server lists, each with its commit.
+fn listed_refs(connector: &Connector, repository: &str) -> Result<Vec<(String, String)>, String> {
     let address = format!(
         "{}/info/refs?service=git-upload-pack",
         repository.trim_end_matches('/')
@@ -42,13 +52,22 @@ pub fn branch_commit(
     let body = response
         .body_bytes(MAX_LISTING)
         .map_err(|e| format!("{repository}: {e}"))?;
-    let wanted = format!("refs/heads/{branch}");
     parse_refs(&body)
-        .ok_or_else(|| format!("{repository}: the server's list of refs could not be read"))?
+        .ok_or_else(|| format!("{repository}: the server's list of refs could not be read"))
+}
+
+/// The commit a ref of a repository is at, by the ref's whole name, such
+/// as `refs/pull/7/head`.
+pub fn ref_commit(connector: &Connector, repository: &str, name: &str) -> Result<String, String> {
+    let branch = name.strip_prefix("refs/heads/");
+    if let Some(branch) = branch {
+        return branch_commit(connector, repository, branch);
+    }
+    listed_refs(connector, repository)?
         .into_iter()
-        .find(|(_, name)| *name == wanted)
+        .find(|(_, listed)| listed == name)
         .map(|(commit, _)| commit)
-        .ok_or_else(|| format!("{repository} has no branch {branch}"))
+        .ok_or_else(|| format!("{repository} has no ref {name}"))
 }
 
 /// Reads a ref advertisement: lines framed by a four-digit hex length,

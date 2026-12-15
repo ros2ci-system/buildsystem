@@ -92,7 +92,7 @@ const STATE_KINDS = {
   up_to_date: 'ok', succeeded: 'ok', success: 'ok', idle: 'ok',
   building: 'busy', running: 'busy', queued: 'idle', draining: 'idle',
   blocked: 'idle', cancelled: 'idle', unsupported: 'idle',
-  failed: 'bad', silent: 'bad', disconnected: 'idle', timeout: 'bad', infrastructure_failure: 'bad', build_failure: 'bad',
+  passed: 'ok', failed: 'bad', silent: 'bad', disconnected: 'idle', timeout: 'bad', infrastructure_failure: 'bad', build_failure: 'bad',
 };
 
 function words(state) {
@@ -535,7 +535,8 @@ async function home() {
       tile('workers.html', 'Workers', `${count(o.workers.online)} online`,
         o.workers.silent ? `${count(o.workers.silent)} silent` : 'none silent', o.workers.silent > 0),
       tile('system.html', 'System', o.problems ? plural(o.problems, 'problem', 'problems') : 'No problems',
-        o.problems ? 'see what is wrong' : 'coordinator, database and workers', o.problems > 0)),
+        o.problems ? 'see what is wrong' : 'coordinator, database and workers', o.problems > 0),
+      o.ci ? tile('ci.html', 'CI', plural(o.ci.running, 'run', 'runs'), 'going now', false) : null),
   ];
   parts.push(...distributionPanels(o.distributions));
   if (jobs) {
@@ -778,6 +779,173 @@ async function distribution() {
     el('a', { href: 'tools.html', text: 'Tools page' }), '.'));
   view.parts = parts;
   return parts;
+}
+
+// ---------------------------------------------------------------------
+// CI: changes and the runs that test them
+// ---------------------------------------------------------------------
+
+/** How a change is named where it is shown: its repository's last two
+ * path parts, and its pull request's number or the ref it is read from. */
+function changeName(member) {
+  const repository = String(member.repository).replace(/\.git$/, '').split('/').slice(-2).join('/');
+  if (member.pull) return `${repository} #${member.pull}`;
+  return `${repository} ${String(member.ref).replace(/^refs\/heads\//, '')}`;
+}
+
+function changeLink(member) {
+  return el('a', { href: `change.html?id=${encodeURIComponent(member.change || member.id)}`, text: changeName(member) });
+}
+
+function runLink(run) {
+  return el('a', { class: 'mono', href: `run.html?id=${encodeURIComponent(run.id)}`, text: String(run.id) });
+}
+
+/** A run's platforms, each with the state of its job and a link to it. */
+function runPlatforms(run) {
+  return run.jobs.map((job) => el('span', { class: 'platform' },
+    el('a', { href: `job.html?id=${encodeURIComponent(job.job_id)}`, text: job.platform }), ' ',
+    statePill(job.state === 'finished' ? (job.outcome || 'finished') : (job.state || 'queued')), ' '));
+}
+
+const RUN_HEADINGS = ['Run', 'State', 'Changes', 'Platforms', 'Why', 'By', 'Started', 'Took'];
+
+function runRows(runs) {
+  return runs.map((run) => el('tr', {},
+    el('td', {}, runLink(run)),
+    el('td', {}, statePill(run.state)),
+    el('td', { class: 'wrap' }, run.members.map((member, index) => [index ? ', ' : '', changeLink(member)])),
+    el('td', { class: 'wrap' }, runPlatforms(run)),
+    el('td', { class: 'wrap', text: run.reason }),
+    el('td', { text: run.requested_by }),
+    el('td', {}, when(run.created_at)),
+    el('td', { text: run.finished_at ? span((Date.parse(run.finished_at) - Date.parse(run.created_at)) / 1000) : '' })));
+}
+
+/** The buttons that act on a run: again, and cancel while it is going. */
+function runControls(run) {
+  if (!control.api) return null;
+  return el('div', { class: 'filters' },
+    run.state === 'running' ? button('Cancel', '', () => ask({
+      title: `Cancel run ${run.id}`,
+      text: 'The run is over and its jobs are cancelled. The changes it tested stay as they are.',
+      need: 'submitter', confirm: 'Cancel the run',
+      run: async (token) => {
+        await call(token, 'POST', `/admin/v1/ci/runs/${run.id}/cancel`);
+        return `Run ${run.id} is cancelled.`;
+      },
+    })) : null,
+    button('Run again', '', () => ask({
+      title: `Run the changes of run ${run.id} again`,
+      text: 'A new run tests the same changes on every platform, each at the commit its pull request or branch is at now.',
+      need: 'submitter', confirm: 'Run again',
+      run: async (token) => {
+        const again = await call(token, 'POST', `/admin/v1/ci/runs/${run.id}/rerun`);
+        return el('span', {}, 'Started run ', runLink(again), '.');
+      },
+    })));
+}
+
+/** Reads what a person typed for a run: a change on each line, as
+ * ci-admin takes it. */
+function typedChanges(text) {
+  const changes = [];
+  for (const line of String(text).split(/\s+/).filter(Boolean)) {
+    const at = Math.max(line.lastIndexOf('#'), line.lastIndexOf('@'));
+    if (at <= 0 || at === line.length - 1) throw new Error(`${line}: a change is a repository's address and #<pull request>, @<branch> or @<commit>.`);
+    const repository = line.slice(0, at);
+    const which = line.slice(at + 1);
+    if (line[at] === '#') {
+      if (!/^[1-9][0-9]*$/.test(which)) throw new Error(`${line}: after # comes a pull request's number.`);
+      changes.push({ repository, pull: Number(which) });
+    } else if (/^[0-9a-fA-F]{40}$/.test(which)) {
+      changes.push({ repository, commit: which });
+    } else {
+      changes.push({ repository, branch: which });
+    }
+  }
+  if (!changes.length) throw new Error('Name at least one change.');
+  return changes;
+}
+
+async function ci() {
+  const fetched = await fetchJson('data/ci.json');
+  if (!fetched) return [el('h1', { text: 'CI' }), el('p', { class: 'note', text: 'CI is not set up here.' })];
+  const c = fetched.value;
+  const going = c.runs.filter((run) => run.state === 'running');
+  const over = c.runs.filter((run) => run.state !== 'running');
+  const start = control.api ? el('div', { class: 'filters' }, c.definitions.map((definition) =>
+    button(`Start a run of ${definition.name}`, 'primary', () => ask({
+      title: `Start a run of ${definition.name}`,
+      text: `The changes are tested together on ${definition.platforms.join(', ')}, each at the commit it is at now. A change is a repository's address followed by #<pull request>, @<branch> or @<commit>; give one or several, with a space between them. The repositories of ${definition.name}: ${definition.repositories.join(', ')}.`,
+      need: 'submitter', confirm: 'Start the run',
+      fields: [{ name: 'changes', label: 'Changes', type: 'text', help: 'For example https://github.com/ros2/rcl#1234' }],
+      run: async (token, values) => {
+        const started = await call(token, 'POST', '/admin/v1/ci/runs', { definition: definition.name, changes: typedChanges(values.changes) });
+        return el('span', {}, 'Started run ', runLink(started), '.');
+      },
+    })))) : null;
+  return [
+    el('div', { class: 'head' }, el('h1', { text: 'CI' }),
+      el('span', { class: 'quiet', text: `${plural(going.length, 'run', 'runs')} going` })),
+    start,
+    ...controlParts(),
+    el('section', { class: 'panel' }, el('h2', { text: 'Going now' }),
+      going.length ? table(RUN_HEADINGS, runRows(going)) : el('p', { class: 'note', text: 'No run is going.' })),
+    el('section', { class: 'panel' }, el('h2', { text: 'Latest runs' }),
+      over.length ? table(RUN_HEADINGS, runRows(over)) : el('p', { class: 'note', text: 'No run has ended yet.' })),
+    el('section', { class: 'panel' }, el('h2', { text: 'What is tested' }),
+      table(['Definition', 'Platforms', 'Workspace', 'Repositories'], c.definitions.map((definition) => el('tr', {},
+        el('td', { text: definition.name }),
+        el('td', { text: definition.platforms.join(', ') }),
+        el('td', { class: 'wrap' }, el('a', { href: definition.repos_file, text: definition.repos_file })),
+        el('td', { class: 'wrap' }, definition.repositories.map((url, index) => [index ? ', ' : '', el('a', { href: url, text: url.split('/').slice(-2).join('/') })])))))),
+  ];
+}
+
+async function run() {
+  const id = query.get('id');
+  const fetched = id ? await fetchJson(`data/ci/runs/${encodeURIComponent(id)}.json`) : null;
+  if (!fetched) return [el('h1', { text: `Run ${id || ''}` }), el('p', { class: 'note', text: 'Nothing is published about this run.' })];
+  const r = fetched.value;
+  return [
+    el('div', { class: 'head' }, el('h1', { text: `Run ${r.id}` }), statePill(r.state),
+      el('span', { class: 'quiet', text: `of ${r.definition}; ${r.reason}; by ${r.requested_by}` }),
+      el('span', { class: 'quiet right' }, 'started ', when(r.created_at),
+        r.finished_at ? `, took ${span((Date.parse(r.finished_at) - Date.parse(r.created_at)) / 1000)}` : '')),
+    r.rerun_of ? el('p', { class: 'quiet' }, 'Run ', runLink({ id: r.rerun_of }), ' again.') : null,
+    runControls(r),
+    ...controlParts(),
+    el('section', { class: 'panel' }, el('h2', { text: 'What was tested' }),
+      table(['Change', 'Read from', 'Commit'], r.members.map((member) => el('tr', {},
+        el('td', {}, changeLink(member)),
+        el('td', { class: 'mono', text: member.ref }),
+        el('td', { class: 'mono', text: member.commit }))))),
+    el('section', { class: 'panel' }, el('h2', { text: 'Platforms' }),
+      table(['Platform', 'State', 'Job'], r.jobs.map((job) => el('tr', {},
+        el('td', { text: job.platform }),
+        el('td', {}, statePill(job.state === 'finished' ? (job.outcome || 'finished') : (job.state || 'queued'))),
+        el('td', {}, jobLink(job.job_id)))))),
+  ];
+}
+
+async function change() {
+  const id = query.get('id');
+  const fetched = id ? await fetchJson(`data/ci/changes/${encodeURIComponent(id)}.json`) : null;
+  if (!fetched) return [el('h1', { text: 'Change' }), el('p', { class: 'note', text: 'Nothing is published about this change.' })];
+  const c = fetched.value;
+  const latest = c.runs[0];
+  return [
+    el('div', { class: 'head' }, el('h1', { text: changeName(c) }),
+      latest ? statePill(latest.state) : null,
+      el('span', { class: 'quiet' }, 'at ', el('span', { class: 'mono', text: String(c.head).slice(0, 12) }))),
+    el('p', { class: 'quiet' }, el('a', { href: c.url || c.repository, text: c.url || c.repository }),
+      c.title ? ` — ${c.title}` : '', c.author ? `, by ${c.author}` : ''),
+    latest ? runControls(latest) : null,
+    ...controlParts(),
+    el('section', { class: 'panel' }, el('h2', { text: 'Runs' }),
+      c.runs.length ? table(RUN_HEADINGS, runRows(c.runs)) : el('p', { class: 'note', text: 'No run has tested this change.' })),
+  ];
 }
 
 const jobsView = { state: query.get('state') || 'all', kind: 'all' };
@@ -1534,7 +1702,7 @@ async function submit() {
   return parts;
 }
 
-const pages = { index: home, distributions, distribution, tools, jobs, job, workers, system, worker, submit };
+const pages = { index: home, distributions, distribution, tools, ci, change, run, jobs, job, workers, system, worker, submit };
 let drawing = false;
 let refreshSeconds = ['system', 'workers'].includes(document.body.dataset.page) ? HEALTH_REFRESH_SECONDS : REFRESH_SECONDS;
 let timer = null;

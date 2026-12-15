@@ -704,7 +704,8 @@ ci-coordinator ... --publish-url https://store.example/bucket/folder \
   store that fails, or a coordinator that stops, delays publishing and
   loses none of it. Given a `--publish-url` it has not published to
   before, the coordinator publishes every job again.
-- **The pages** are `index.html`, `tools.html`, which lists the build
+- **The pages** are `index.html`, `ci.html`, `run.html?id=<id>` and
+  `change.html?id=<id>` for CI, `tools.html`, which lists the build
   system's tools and rebuilds one, `distributions.html`, which lists
   each distribution with its targets, `distribution.html?name=<name>`,
   `jobs.html`, `job.html?id=<id>`, `workers.html`, `worker.html?machine=<name>`,
@@ -1121,6 +1122,60 @@ all 10,000 builds every five seconds, a reply of 2.5 MB, and each thread
 that has answered it keeps about 9 MB. Measured apart: 155 MB after 64
 such calls, 42 MB with the allocator held to one pool
 (`MALLOC_ARENA_MAX=1`).
+
+### CI for pull requests
+
+A **change** is one pull request, or a branch or a commit that a person
+names. A **run** tests a set of changes together, each at an exact
+commit: a job for each platform of a **CI definition**, which builds and
+tests a workspace with each change's commit in the place of its
+repository's branch. Nothing here knows a forge: a pull request is found
+by the git ref its forge serves its head under.
+
+```
+ci-admin ci-config settings.json
+ci-admin ci-run core https://github.com/ros2/rcutils#512 https://github.com/ros2/rcpputils@some-branch
+ci-admin ci-status 1          # exits with 1 if the run failed
+ci-admin ci-rerun 1
+ci-admin ci-cancel 2
+```
+
+- **Settings.** `definitions` lists the definitions. Each has a `name`,
+  the `repos_file` of its workspace, the `repositories` whose changes it
+  tests, and `platforms`: for each a `name`, the `pool`, `os` and `arch`
+  its job runs on, and the `job`, a job description. `pull_ref` says
+  where a forge serves a pull request's head; it is
+  `refs/pull/{number}/head` unless given, which is right for GitHub,
+  Gitea and Forgejo. `settle_seconds`, 120 unless given, is how long
+  after its last event a change is tested once runs start by
+  themselves; a run a person starts does not wait.
+- **A run started by hand** names one change or several, of different
+  repositories of the definition, ten at most. The coordinator asks each
+  repository's git server which commit the pull request or branch is at,
+  and the run tests exactly those commits. Each platform's job is the
+  definition's, with the repos file as its input and three parameters
+  more: `changes`, each with `url`, `ref` and `commit`; `ci_run`; and
+  `ci_platform`.
+- **A run has passed** when the job of every platform has succeeded, and
+  has failed when all are over and one has not. Cancelling a run cancels
+  its jobs. Running it again starts a new run of the same changes, each
+  at the commit it is at then.
+- **Who may.** A submitter starts runs of the definitions its token names
+  as templates, in the pools it names, and sees, cancels and runs again
+  its own. An operator acts on any run. The settings are an admin's.
+- **The workspace job** fetches the repos file, then puts each change's
+  repository at its commit: it asks for the commit itself, and for the
+  ref it was read from if the server does not give out commits. A
+  repository the repos file does not have is added. `results.json` lists
+  the changes with where each was put.
+- **The site** has a CI page, with the runs that are going, the latest
+  ones and what each definition tests; a page for each run; and a page
+  for each change, with every run it was part of. The data is
+  `data/ci.json`, `data/ci/runs/<id>.json` and
+  `data/ci/changes/<id>.json`, for the latest hundred runs.
+- **Not done yet:** runs that start by themselves when a pull request is
+  opened, links between pull requests read from their descriptions, and
+  results reported on the pull request. These come with a forge adapter.
 
 ## Testing
 

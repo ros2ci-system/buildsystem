@@ -6211,6 +6211,300 @@ fn a_target_leaves_out_what_it_cannot_build_and_keeps_the_documentation() {
     let _ = fs::remove_file(&key_path);
 }
 
+/// A stand-in for a forge's git server whose refs a test can move: it
+/// answers the listing of refs with what the list holds at that moment.
+fn serve_moving_refs(refs: Arc<Mutex<Vec<(String, String)>>>) -> String {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let packet = |text: String| format!("{:04x}{text}", text.len() + 4);
+            let listed = refs.lock().unwrap().clone();
+            let mut body = vec![
+                packet("# service=git-upload-pack\n".to_string()),
+                "0000".to_string(),
+                packet(format!("{} HEAD\0multi_ack\n", listed[0].0)),
+            ];
+            for (commit, name) in &listed {
+                body.push(packet(format!("{commit} {name}\n")));
+            }
+            body.push("0000".to_string());
+            let body = body.concat();
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    format!("http://{address}/o/repo")
+}
+
+/// CI: a person starts a run of several changes together, each is
+/// tested at the commit its pull request or branch is at, and the run
+/// has passed when the job of every platform has.
+#[test]
+fn a_ci_run_tests_changes_together_on_every_platform() {
+    let Some(c) = Coordinator::start(&["--reconcile-interval-seconds", "1"]) else {
+        return;
+    };
+    let commit = |digit: &str| digit.repeat(40);
+    let refs = |list: &[(&str, &str)]| {
+        Arc::new(Mutex::new(
+            list.iter()
+                .map(|(digit, name)| (commit(digit), name.to_string()))
+                .collect::<Vec<_>>(),
+        ))
+    };
+    let a_refs = refs(&[("1", "refs/heads/main"), ("a", "refs/pull/7/head")]);
+    let b_refs = refs(&[("2", "refs/heads/main"), ("b", "refs/heads/fix")]);
+    let a = serve_moving_refs(Arc::clone(&a_refs));
+    let b = serve_moving_refs(Arc::clone(&b_refs));
+    let platform = |name: &str| {
+        format!(
+            r#"{{"name": "{name}", "pool": "pull-request", "os": "linux", "arch": "amd64",
+                "job": {{"image": "registry.example/{name}", "command": ["run"],
+                         "parameters": {{"rosdistro": "rolling"}}, "timeout_seconds": 60}}}}"#
+        )
+    };
+    let settings = format!(
+        r#"{{"definitions": [{{"name": "core",
+              "repos_file": "https://files.example.invalid/core.repos",
+              "repositories": ["{a}", "{b}"],
+              "platforms": [{}, {}]}}]}}"#,
+        platform("ubuntu"),
+        platform("rhel")
+    );
+    assert_eq!(c.admin("GET", "/admin/v1/ci", None).0, 404);
+    let (status, reply) = c.admin(
+        "PUT",
+        "/admin/v1/ci",
+        Some(ci_json::parse(&settings).unwrap()),
+    );
+    assert_eq!(status, 200, "{reply:?}");
+    let (status, reply) = c.admin(
+        "PUT",
+        "/admin/v1/ci",
+        Some(ci_json::parse(r#"{"definitions": []}"#).unwrap()),
+    );
+    assert_eq!(status, 400, "{reply:?}");
+    let (_, shown) = c.admin("GET", "/admin/v1/ci", None);
+    let definition = &shown.get("definitions").unwrap().as_array().unwrap()[0];
+    assert_eq!(str_of(definition, "name"), "core");
+    assert_eq!(
+        definition.get("platforms").unwrap().to_json(),
+        r#"["ubuntu","rhel"]"#
+    );
+
+    let start = |body: String| {
+        c.admin(
+            "POST",
+            "/admin/v1/ci/runs",
+            Some(ci_json::parse(&body).unwrap()),
+        )
+    };
+    let both = format!(
+        r#"{{"definition": "core", "changes": [{{"repository": "{a}", "pull": 7}},
+                                              {{"repository": "{b}.git", "branch": "fix"}}]}}"#
+    );
+    // What cannot be a run.
+    assert_eq!(start(both.replace("core", "other")).0, 404);
+    let (status, reply) = start(both.replace("\"pull\": 7", "\"pull\": 8"));
+    assert_eq!(status, 400, "{reply:?}");
+    assert!(str_of(&reply, "error").ends_with("has no ref refs/pull/8/head"));
+    let (status, reply) = start(
+        r#"{"definition": "core", "changes": [{"repository": "https://example.invalid/x", "pull": 1}]}"#
+            .to_string(),
+    );
+    assert_eq!(status, 400, "{reply:?}");
+
+    // A run: its members at their commits, and a job for each platform.
+    let (status, run) = start(both.clone());
+    assert_eq!(status, 201, "{run:?}");
+    let id = run.get("id").unwrap().as_i64().unwrap();
+    assert_eq!(str_of(&run, "state"), "running");
+    // A run's members, by the refs they are read from.
+    let members_of = |run: &Value| -> BTreeMap<String, Value> {
+        run.get("members")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|member| (str_of(member, "ref").to_string(), member.clone()))
+            .collect()
+    };
+    let members = members_of(&run);
+    assert_eq!(members.len(), 2);
+    let pull = &members["refs/pull/7/head"];
+    assert_eq!(pull.get("pull").unwrap().as_i64(), Some(7));
+    assert_eq!(str_of(pull, "repository"), a);
+    assert_eq!(str_of(pull, "commit"), commit("a"));
+    assert_eq!(str_of(&members["refs/heads/fix"], "commit"), commit("b"));
+    assert_eq!(run.get("jobs").unwrap().as_array().unwrap().len(), 2);
+
+    let session = c.register("pull-request", "linux", "amd64");
+    let claim = || {
+        let (status, reply) = c.worker("/worker/v1/claim", &session, Value::object::<&str>([]));
+        assert_eq!(status, 200, "{reply:?}");
+        let job = reply.get("job").unwrap();
+        (!job.is_null()).then(|| {
+            (
+                (
+                    job.get("job_id").unwrap().as_i64().unwrap(),
+                    job.get("attempt").unwrap().as_i64().unwrap(),
+                ),
+                job.get("description").unwrap().clone(),
+            )
+        })
+    };
+    let mut jobs = Vec::new();
+    for _ in 0..2 {
+        let (job, description) = claim().expect("a job for each platform");
+        let parameters = description.get("parameters").unwrap();
+        // The job is the platform's, with the changes and the repos file.
+        assert_eq!(str_of(parameters, "rosdistro"), "rolling");
+        assert_eq!(parameters.get("ci_run").unwrap().as_i64(), Some(id));
+        let platform = str_of(parameters, "ci_platform").to_string();
+        assert_eq!(
+            str_of(&description, "image"),
+            format!("registry.example/{platform}")
+        );
+        assert_eq!(
+            parameters.get("changes").unwrap().to_json(),
+            format!(
+                r#"[{{"url":"{a}","ref":"refs/pull/7/head","commit":"{}"}},{{"url":"{b}","ref":"refs/heads/fix","commit":"{}"}}]"#,
+                commit("a"),
+                commit("b")
+            )
+        );
+        let input = &description.get("inputs").unwrap().as_array().unwrap()[0];
+        assert_eq!(str_of(input, "name"), "workspace.repos");
+        assert_eq!(
+            str_of(input, "url"),
+            "https://files.example.invalid/core.repos"
+        );
+        jobs.push((platform, job));
+    }
+    assert!(claim().is_none());
+    jobs.sort();
+    assert_eq!(jobs[0].0, "rhel");
+    let state_of = |id: i64| {
+        let (status, run) = c.admin("GET", &format!("/admin/v1/ci/runs/{id}"), None);
+        assert_eq!(status, 200, "{run:?}");
+        str_of(&run, "state").to_string()
+    };
+    let wait_for = |id: i64, state: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while state_of(id) != state {
+            assert!(Instant::now() < deadline, "run {id} is {}", state_of(id));
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+    // One platform passing is not the run passing.
+    assert_eq!(c.finish(&session, jobs[0].1, "success", Vec::new()).0, 200);
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(state_of(id), "running");
+    assert_eq!(
+        c.finish(&session, jobs[1].1, "build_failure", Vec::new()).0,
+        200
+    );
+    wait_for(id, "failed");
+
+    // Run again: the pull request has been pushed to since, and the
+    // new run tests it where it is now.
+    a_refs.lock().unwrap()[1].0 = commit("c");
+    let (status, again) = c.admin("POST", &format!("/admin/v1/ci/runs/{id}/rerun"), None);
+    assert_eq!(status, 201, "{again:?}");
+    let second = again.get("id").unwrap().as_i64().unwrap();
+    assert_eq!(again.get("rerun_of").unwrap().as_i64(), Some(id));
+    let members = members_of(&again);
+    assert_eq!(str_of(&members["refs/pull/7/head"], "commit"), commit("c"));
+    assert_eq!(str_of(&members["refs/heads/fix"], "commit"), commit("b"));
+    for _ in 0..2 {
+        let (job, _) = claim().unwrap();
+        assert_eq!(c.finish(&session, job, "success", Vec::new()).0, 200);
+    }
+    wait_for(second, "passed");
+
+    // The change keeps its runs, the newest first.
+    let change = members["refs/pull/7/head"]
+        .get("change")
+        .unwrap()
+        .as_i64()
+        .unwrap();
+    let (status, shown) = c.admin("GET", &format!("/admin/v1/ci/changes/{change}"), None);
+    assert_eq!(status, 200, "{shown:?}");
+    assert_eq!(str_of(&shown, "head"), commit("c"));
+    let runs: Vec<i64> = shown
+        .get("runs")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run.get("id").unwrap().as_i64().unwrap())
+        .collect();
+    assert_eq!(runs, [second, id]);
+
+    // A run that is cancelled has its jobs cancelled, and is over.
+    let (_, third) = start(both.clone());
+    let third = third.get("id").unwrap().as_i64().unwrap();
+    let (status, cancelled) = c.admin("POST", &format!("/admin/v1/ci/runs/{third}/cancel"), None);
+    assert_eq!(status, 200, "{cancelled:?}");
+    assert_eq!(str_of(&cancelled, "state"), "cancelled");
+    assert!(
+        claim().is_none(),
+        "a cancelled run's jobs are not handed out"
+    );
+    assert_eq!(
+        c.admin("POST", &format!("/admin/v1/ci/runs/{third}/cancel"), None)
+            .0,
+        409
+    );
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(state_of(third), "cancelled");
+
+    // A submitter starts runs of the definitions and in the pools its
+    // token names, and sees and acts on its own runs only.
+    let lists: &[(&str, &[&str])] = &[("pools", &["pull-request"]), ("templates", &["core"])];
+    let (_, one) = create_token(&c, "submitter one", "submitter", lists);
+    let (_, two) = create_token(&c, "submitter two", "submitter", lists);
+    let (_, other) = create_token(
+        &c,
+        "another pool",
+        "submitter",
+        &[("pools", &["ci"]), ("templates", &["core"])],
+    );
+    let as_one = |token: &str, method: &str, path: &str, body: Option<&str>| {
+        as_token(
+            &c,
+            token,
+            method,
+            path,
+            body.map(|b| ci_json::parse(b).unwrap()),
+        )
+    };
+    let (status, reply) = as_one(&other, "POST", "/admin/v1/ci/runs", Some(&both));
+    assert_eq!(status, 403, "{reply:?}");
+    let (status, own) = as_one(&one, "POST", "/admin/v1/ci/runs", Some(&both));
+    assert_eq!(status, 201, "{own:?}");
+    let own = own.get("id").unwrap().as_i64().unwrap();
+    let path = format!("/admin/v1/ci/runs/{own}");
+    assert_eq!(as_one(&two, "GET", &path, None).0, 404);
+    assert_eq!(as_one(&two, "POST", &format!("{path}/cancel"), None).0, 404);
+    let (_, listed) = as_one(&one, "GET", "/admin/v1/ci/runs", None);
+    assert_eq!(listed.get("runs").unwrap().as_array().unwrap().len(), 1);
+    let (_, listed) = as_one(&two, "GET", "/admin/v1/ci/runs", None);
+    assert!(listed.get("runs").unwrap().as_array().unwrap().is_empty());
+    assert_eq!(as_one(&one, "POST", &format!("{path}/cancel"), None).0, 200);
+    assert_eq!(as_one(&one, "PUT", "/admin/v1/ci", Some(&settings)).0, 403);
+}
+
 /// Several repositories are served under one name, each for one release
 /// of an operating system, as the repositories of the existing build
 /// farm are: an apt one for each suite, an RPM one in a directory for

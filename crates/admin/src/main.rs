@@ -208,6 +208,27 @@ Commands:
       distribution. Everything that depends on it is then built again
       too. With more than one distribution, say which with --rosdistro
       or name a target.
+  ci-config <file>
+      Gives CI its settings, a JSON file: the definitions, each with the
+      repositories it is for, the repos file of its workspace, and for
+      each platform where its job runs and what it is.
+  ci-run <definition> <change> [<change> ...]
+      Starts a run that tests the changes together, on every platform of
+      the definition. A change is a repository's address followed by
+      #<number> for a pull request, @<branch> for a branch or @<commit>
+      for a commit: https://github.com/ros2/rcl#1234. Each is tested at
+      the commit it is at when the run starts.
+  ci-runs [--json]
+      Lists the runs, the newest first: a submitter's own, anyone else's
+      all.
+  ci-status <run> [--json]
+      Shows a run: its changes with the commits tested, and the job of
+      each platform. Exits with 1 if the run failed.
+  ci-cancel <run>
+      Cancels a run and its jobs.
+  ci-rerun <run>
+      Starts a new run of the same changes, each at the commit it is at
+      now.
   rebuild-tool <name>
       Has a tool of the build system built again: by one new job, for
       every target of the tools that takes its packages. The tools
@@ -486,6 +507,52 @@ fn job_id(positional: &[String]) -> Result<i64, String> {
         .and_then(|text| text.parse().ok())
         .filter(|id| *id > 0)
         .ok_or_else(|| "a job id is required".to_string())
+}
+
+const CI_RUN_USAGE: &str = "usage: ci-admin ci-run <definition> <change> [<change> ...], where a \
+     change is <repository>#<pull request>, <repository>@<branch> or <repository>@<commit>";
+
+/// Prints a CI run: a line for the run, one for each change and one for
+/// each platform's job.
+fn print_ci_run(run: &Value) {
+    let word = |value: &Value, name: &str| {
+        value
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let list = |name: &str| run.get(name).and_then(Value::as_array).unwrap_or_default();
+    println!(
+        "run {} of {}: {} ({}; by {})",
+        run.get("id").and_then(Value::as_i64).unwrap_or(0),
+        word(run, "definition"),
+        word(run, "state"),
+        word(run, "reason"),
+        word(run, "requested_by")
+    );
+    for member in list("members") {
+        println!(
+            "  {} {} at {}",
+            word(member, "repository"),
+            match member.get("pull").and_then(Value::as_i64) {
+                Some(number) => format!("#{number}"),
+                None => word(member, "ref"),
+            },
+            word(member, "commit")
+        );
+    }
+    for job in list("jobs") {
+        println!(
+            "  {:<28} job {} {}",
+            word(job, "platform"),
+            job.get("job_id").and_then(Value::as_i64).unwrap_or(0),
+            match word(job, "outcome").as_str() {
+                "" => word(job, "state"),
+                outcome => outcome.to_string(),
+            }
+        );
+    }
 }
 
 fn main() -> ExitCode {
@@ -1323,6 +1390,109 @@ fn run(admin: &Admin, command: &str, args: &[String]) -> Result<ExitCode, String
                 Some(&Value::object(body)),
             )?;
             Ok(ExitCode::SUCCESS)
+        }
+        "ci-config" => {
+            let (options, positional) = parse_args(args, &[])?;
+            only_options(&options, &[])?;
+            let [file] = positional.as_slice() else {
+                return Err("usage: ci-admin ci-config <file>".to_string());
+            };
+            let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+            let settings = ci_json::parse(&text).map_err(|e| format!("{file}: {e}"))?;
+            admin.json("PUT", "/admin/v1/ci", Some(&settings))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "ci-run" => {
+            let (options, positional) = parse_args(args, &[])?;
+            only_options(&options, &[])?;
+            let [definition, changes @ ..] = positional.as_slice() else {
+                return Err(CI_RUN_USAGE.to_string());
+            };
+            if changes.is_empty() {
+                return Err(CI_RUN_USAGE.to_string());
+            }
+            let mut named = Vec::new();
+            for change in changes {
+                // The last # or @ divides: an address has neither after
+                // its repository's name.
+                let at = change
+                    .rfind(['#', '@'])
+                    .filter(|at| *at > 0 && *at + 1 < change.len())
+                    .ok_or_else(|| format!("{change}: {CI_RUN_USAGE}"))?;
+                let (repository, which) = (&change[..at], &change[at + 1..]);
+                let is_commit = which.len() == 40 && which.chars().all(|c| c.is_ascii_hexdigit());
+                let what = if change.as_bytes()[at] == b'#' {
+                    let number: i64 = which
+                        .parse()
+                        .map_err(|_| format!("{change}: after # comes a pull request's number"))?;
+                    ("pull", Value::Int(number))
+                } else if is_commit {
+                    ("commit", Value::from(which))
+                } else {
+                    ("branch", Value::from(which))
+                };
+                named.push(Value::object([
+                    ("repository", Value::from(repository)),
+                    what,
+                ]));
+            }
+            let run = admin.json(
+                "POST",
+                "/admin/v1/ci/runs",
+                Some(&Value::object([
+                    ("definition", Value::from(definition.as_str())),
+                    ("changes", Value::Array(named)),
+                ])),
+            )?;
+            print_ci_run(&run);
+            Ok(ExitCode::SUCCESS)
+        }
+        "ci-runs" => {
+            let (options, positional) = parse_args(args, &["json"])?;
+            only_options(&options, &["json"])?;
+            if !positional.is_empty() {
+                return Err(format!("unexpected argument {:?}", positional[0]));
+            }
+            let listed = admin.json("GET", "/admin/v1/ci/runs", None)?;
+            if options.iter().any(|(name, _)| name == "json") {
+                print!("{}", listed.to_json_pretty());
+                return Ok(ExitCode::SUCCESS);
+            }
+            for run in listed
+                .get("runs")
+                .and_then(Value::as_array)
+                .unwrap_or_default()
+            {
+                print_ci_run(run);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "ci-status" | "ci-cancel" | "ci-rerun" => {
+            let (options, positional) = parse_args(args, &["json"])?;
+            only_options(&options, &["json"])?;
+            let [run] = positional.as_slice() else {
+                return Err(format!("usage: ci-admin {command} <run>"));
+            };
+            let id: i64 = run
+                .parse()
+                .map_err(|_| format!("{run} is not the number of a run"))?;
+            let (method, path) = match command {
+                "ci-status" => ("GET", format!("/admin/v1/ci/runs/{id}")),
+                "ci-cancel" => ("POST", format!("/admin/v1/ci/runs/{id}/cancel")),
+                _ => ("POST", format!("/admin/v1/ci/runs/{id}/rerun")),
+            };
+            let run = admin.json(method, &path, None)?;
+            if options.iter().any(|(name, _)| name == "json") {
+                print!("{}", run.to_json_pretty());
+            } else {
+                print_ci_run(&run);
+            }
+            // The status of a run that did not pass is a failure to a
+            // script that waits on it.
+            Ok(match run.get("state").and_then(Value::as_str) {
+                Some("failed") if command == "ci-status" => ExitCode::from(1),
+                _ => ExitCode::SUCCESS,
+            })
         }
         "rebuild-tool" => {
             let (options, positional) = parse_args(args, &[])?;

@@ -702,6 +702,10 @@ fn run(args: &[String]) -> Result<(), String> {
             loop {
                 thread::sleep(interval);
                 let started = std::time::Instant::now();
+                // CI's runs are followed at the same pace.
+                if let Err(message) = coordinator.ci_step() {
+                    eprintln!("ci: {message}");
+                }
                 let result = coordinator.reconcile();
                 coordinator.reconcile_millis.store(
                     started.elapsed().as_millis() as u64,

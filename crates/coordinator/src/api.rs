@@ -29,6 +29,7 @@ use crate::db::{self, AdminToken, Artifact, Db, JobOrigin, Requeue, Worker};
 
 pub mod alerts;
 mod archive;
+mod ci;
 pub mod control;
 mod docs;
 pub mod health;
@@ -778,6 +779,18 @@ impl Coordinator {
             }
             ("POST", ["admin", "v1", "jobs", id, "rerun"]) => {
                 self.rerun_job(caller, class, job(id)?)
+            }
+            ("PUT", ["admin", "v1", "ci"]) => self.configure_ci(admin, request),
+            ("GET", ["admin", "v1", "ci"]) => self.ci_status(),
+            ("GET", ["admin", "v1", "ci", "runs"]) => self.list_ci_runs(caller, class),
+            ("POST", ["admin", "v1", "ci", "runs"]) => self.start_ci_run(caller, class, request),
+            ("GET", ["admin", "v1", "ci", "runs", id]) => self.show_ci_run(caller, class, job(id)?),
+            ("POST", ["admin", "v1", "ci", "runs", id, "cancel"]) => {
+                self.cancel_ci_run(caller, class, job(id)?)
+            }
+            ("GET", ["admin", "v1", "ci", "changes", id]) => self.show_ci_change(job(id)?),
+            ("POST", ["admin", "v1", "ci", "runs", id, "rerun"]) => {
+                self.rerun_ci_run(caller, class, job(id)?)
             }
             ("POST", ["admin", "v1", "workers", id, "disconnect"]) => {
                 self.disconnect_worker(admin, id)

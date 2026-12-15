@@ -12,6 +12,8 @@
 //! - `data/overview.json`, `data/jobs.json`, `data/workers.json`,
 //!   `data/health.json`, `data/health-month.json` and
 //!   `data/distributions/<name>.json`: written when they change.
+//! - `data/ci.json`, `data/ci/runs/<id>.json`, `data/ci/changes/<id>.json`:
+//!   CI's overview, its latest runs and the changes they tested.
 //! - `data/tools.json`: the build system's tools, each with its build
 //!   on every target of every distribution.
 //! - `data/machines/<name>/day.json` and `.../month.json`: the history
@@ -551,6 +553,22 @@ impl Coordinator {
             ]),
             &mut done,
         )?;
+        // CI: its overview, its latest runs and the changes they tested.
+        let mut ci_running = 0;
+        let ci = self.ci_documents()?;
+        let ci_configured = !ci.is_empty();
+        for (key, document) in ci {
+            if key == "data/ci.json" {
+                ci_running = document
+                    .get("runs")
+                    .and_then(Value::as_array)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|run| run.get("state").and_then(Value::as_str) == Some("running"))
+                    .count() as i64;
+            }
+            publisher.document(&key, document, &mut done)?;
+        }
         publisher.document(
             "data/overview.json",
             Value::object([
@@ -573,6 +591,14 @@ impl Coordinator {
                 ),
                 ("problems", Value::Int(problem_count)),
                 ("distributions", Value::Array(distributions)),
+                // Null where CI has no settings.
+                (
+                    "ci",
+                    match ci_configured {
+                        true => Value::object([("running", Value::Int(ci_running))]),
+                        false => Value::Null,
+                    },
+                ),
             ]),
             &mut done,
         )?;

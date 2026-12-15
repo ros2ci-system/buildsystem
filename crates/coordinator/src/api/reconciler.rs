@@ -56,12 +56,12 @@ use crate::repo::Stage;
 
 /// Where a job runs.
 #[derive(Debug, Clone)]
-struct Place {
-    pool: String,
-    os: String,
-    arch: String,
+pub(super) struct Place {
+    pub(super) pool: String,
+    pub(super) os: String,
+    pub(super) arch: String,
     /// The job's description, to which parameters are added.
-    job: Value,
+    pub(super) job: Value,
     /// Where the job's container reaches a repository that holds the
     /// tool packages the job runs with, if it installs any.
     repository_url: Option<String>,
@@ -319,7 +319,7 @@ fn word<'a>(value: &'a Value, name: &str) -> &'a str {
     value.get(name).and_then(Value::as_str).unwrap_or("")
 }
 
-fn place(value: &Value, what: &str) -> Result<Place, String> {
+pub(super) fn place(value: &Value, what: &str) -> Result<Place, String> {
     let label = |name: &str| {
         text(value, name)
             .ok()
@@ -493,7 +493,11 @@ impl Config {
 }
 
 /// A job description with parameters added, and its inputs set if given.
-fn job_with(job: &Value, parameters: Vec<(&str, Value)>, inputs: Option<Value>) -> Value {
+pub(super) fn job_with(
+    job: &Value,
+    parameters: Vec<(&str, Value)>,
+    inputs: Option<Value>,
+) -> Value {
     let mut members: Vec<(String, Value)> = job.as_object().unwrap_or_default().to_vec();
     let mut merged = match members.iter().position(|(name, _)| name == "parameters") {
         Some(index) => match members.remove(index).1 {
