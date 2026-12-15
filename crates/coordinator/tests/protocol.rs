@@ -6505,6 +6505,397 @@ fn a_ci_run_tests_changes_together_on_every_platform() {
     assert_eq!(as_one(&one, "PUT", "/admin/v1/ci", Some(&settings)).0, 403);
 }
 
+/// A pull request of the stand-in: its state, head, author, body, and
+/// whether it is a draft.
+type HubPull = (String, String, String, String, bool);
+
+/// What a stand-in for GitHub holds: its pull requests, by repository
+/// and number, and every status it was given.
+#[derive(Default)]
+struct Hub {
+    pulls: BTreeMap<(String, i64), HubPull>,
+    /// (repository path, commit, state, description, target_url)
+    statuses: Vec<(String, String, String, String, String)>,
+}
+
+impl Hub {
+    fn pull_json(&self, path: &str, number: i64) -> Option<String> {
+        let (state, head, author, body, draft) = self.pulls.get(&(path.to_string(), number))?;
+        let (state, merged) = match state.as_str() {
+            "merged" => ("closed", r#""2026-12-01T00:00:00Z""#),
+            other => (other, "null"),
+        };
+        Some(format!(
+            r#"{{"number": {number}, "state": "{state}", "merged_at": {merged},
+                "title": "Change {number}", "body": {}, "draft": {draft},
+                "html_url": "https://hub.example.invalid/{path}/pull/{number}",
+                "user": {{"login": "{author}"}}, "base": {{"ref": "rolling"}},
+                "head": {{"sha": "{head}"}}}}"#,
+            Value::from(body.as_str()).to_json()
+        ))
+    }
+}
+
+/// Serves enough of GitHub's API for the adapter: the open pull
+/// requests of a repository, one pull request, and statuses. It wants
+/// the token.
+fn serve_hub(hub: Arc<Mutex<Hub>>) -> String {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 8192];
+            let (head, body) = loop {
+                let Ok(read) = stream.read(&mut buffer) else {
+                    break (String::new(), Vec::new());
+                };
+                if read == 0 {
+                    break (String::new(), Vec::new());
+                }
+                request.extend_from_slice(&buffer[..read]);
+                let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&request[..end]).into_owned();
+                let length = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + length {
+                    break (head, request[end + 4..end + 4 + length].to_vec());
+                }
+            };
+            let mut words = head.split_whitespace();
+            let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+            let authorized = head
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("authorization: bearer the-test-token"));
+            let path = target.split('?').next().unwrap_or("");
+            let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+            let mut hub = hub.lock().unwrap();
+            let (status, answer) = match (authorized, method, parts.as_slice()) {
+                (false, _, _) => (401, r#"{"message": "Bad credentials"}"#.to_string()),
+                (true, "GET", ["repos", owner, name, "pulls"]) => {
+                    let of = format!("{owner}/{name}");
+                    let listed: Vec<String> = hub
+                        .pulls
+                        .iter()
+                        .filter(|((path, _), pull)| *path == of && pull.0 == "open")
+                        .filter_map(|((path, number), _)| hub.pull_json(path, *number))
+                        .collect();
+                    (200, format!("[{}]", listed.join(",")))
+                }
+                (true, "GET", ["repos", owner, name, "pulls", number]) => {
+                    match hub.pull_json(&format!("{owner}/{name}"), number.parse().unwrap_or(0)) {
+                        Some(pull) => (200, pull),
+                        None => (404, r#"{"message": "Not Found"}"#.to_string()),
+                    }
+                }
+                (true, "POST", ["repos", owner, name, "statuses", commit]) => {
+                    let given = ci_json::parse_bytes(&body).unwrap();
+                    let word = |name: &str| {
+                        given
+                            .get(name)
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    assert_eq!(word("context"), "ci");
+                    hub.statuses.push((
+                        format!("{owner}/{name}"),
+                        commit.to_string(),
+                        word("state"),
+                        word("description"),
+                        word("target_url"),
+                    ));
+                    (201, "{}".to_string())
+                }
+                _ => (404, r#"{"message": "Not Found"}"#.to_string()),
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    format!("http://{address}")
+}
+
+/// CI through a forge adapter: a pull request is run when it is opened
+/// or pushed to, linked pull requests of one author are run together
+/// and reported on together, a stranger's link is one-way, and what
+/// cannot be run says why on the pull request.
+#[test]
+fn pull_requests_are_run_by_themselves_and_linked_ones_together() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(c) = Coordinator::start(&["--reconcile-interval-seconds", "1"]) else {
+        return;
+    };
+    let hub = Arc::new(Mutex::new(Hub::default()));
+    let web = serve_hub(Arc::clone(&hub));
+    let token_file = c.data_dir.join("forge-token");
+    fs::write(&token_file, "the-test-token\n").unwrap();
+    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let commit = |digits: &str| digits.repeat(40 / digits.len());
+    let settings = |repositories: &str| {
+        ci_json::parse(&format!(
+            r#"{{"settle_seconds": 2, "site_url": "https://site.example.invalid/ci/",
+                "forges": [{{"kind": "github", "web": "{web}", "api": "{web}",
+                             "token_file": "{}", "poll_seconds": 1}}],
+                "definitions": [{{"name": "core", "automatic": true, "base_branches": ["rolling"],
+                  "repos_file": "https://files.example.invalid/core.repos",
+                  "repositories": [{repositories}],
+                  "platforms": [{{"name": "ubuntu", "pool": "pull-request", "os": "linux",
+                    "arch": "amd64", "job": {{"image": "registry.example/image@sha256:0123",
+                                             "command": ["true"], "timeout_seconds": 60}}}}]}}]}}"#,
+            token_file.display()
+        ))
+        .unwrap()
+    };
+    // An automatic definition's repositories are of a forge that is named.
+    let (status, reply) = c.admin(
+        "PUT",
+        "/admin/v1/ci",
+        Some(settings(r#""https://elsewhere.example.invalid/o/a""#)),
+    );
+    assert_eq!(status, 400, "{reply:?}");
+    let (status, reply) = c.admin(
+        "PUT",
+        "/admin/v1/ci",
+        Some(settings(&format!(
+            r#""{web}/o/a", "{web}/o/b", "{web}/o/c""#
+        ))),
+    );
+    assert_eq!(status, 200, "{reply:?}");
+
+    let open = |path: &str, number: i64, head: &str, author: &str, body: &str, draft: bool| {
+        hub.lock().unwrap().pulls.insert(
+            (path.to_string(), number),
+            (
+                "open".to_string(),
+                commit(head),
+                author.to_string(),
+                body.to_string(),
+                draft,
+            ),
+        );
+    };
+    // The runs, the oldest first, each as its state, the members it
+    // tests and the members it reports on.
+    let runs = || -> Vec<(i64, String, Vec<String>, Vec<String>)> {
+        let (_, listed) = c.admin("GET", "/admin/v1/ci/runs", None);
+        let mut runs: Vec<_> = listed
+            .get("runs")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| {
+                let members = run.get("members").unwrap().as_array().unwrap();
+                let name = |member: &Value| {
+                    format!(
+                        "{}#{}@{}",
+                        str_of(member, "repository").rsplit('/').next().unwrap(),
+                        member.get("pull").unwrap().as_i64().unwrap(),
+                        &str_of(member, "commit")[..2]
+                    )
+                };
+                (
+                    run.get("id").unwrap().as_i64().unwrap(),
+                    str_of(run, "state").to_string(),
+                    members.iter().map(name).collect(),
+                    members
+                        .iter()
+                        .filter(|m| m.get("reports").unwrap().as_bool() == Some(true))
+                        .map(name)
+                        .collect(),
+                )
+            })
+            .collect();
+        runs.sort();
+        runs
+    };
+    let wait_for_runs = |count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while runs().len() < count {
+            assert!(Instant::now() < deadline, "the runs are {:?}", runs());
+            thread::sleep(Duration::from_millis(300));
+        }
+        runs()
+    };
+    // The statuses a commit was given, in order.
+    let statuses = |path: &str, head: &str| -> Vec<(String, String)> {
+        hub.lock()
+            .unwrap()
+            .statuses
+            .iter()
+            .filter(|(of, at, ..)| of == path && *at == commit(head))
+            .map(|(_, _, state, description, _)| (state.clone(), description.clone()))
+            .collect()
+    };
+    let wait_for_status = |path: &str, head: &str, state: &str| {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while statuses(path, head).last().map(|s| s.0.as_str()) != Some(state) {
+            assert!(
+                Instant::now() < deadline,
+                "{path} {head}: {:?}",
+                statuses(path, head)
+            );
+            thread::sleep(Duration::from_millis(300));
+        }
+        statuses(path, head).last().unwrap().1.clone()
+    };
+
+    // A pull request is run a while after it is opened, and says so.
+    open("o/a", 1, "a1", "ann", "A change.", false);
+    let listed = wait_for_runs(1);
+    let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(listed[0].2, names(&["a#1@a1"]));
+    assert_eq!(listed[0].3, names(&["a#1@a1"]));
+    assert_eq!(wait_for_status("o/a", "a1", "pending"), "Run 1 is going");
+    assert_eq!(
+        hub.lock().unwrap().statuses[0].4,
+        "https://site.example.invalid/ci/run.html?id=1"
+    );
+
+    // A second by the same author that names the first: the two are one
+    // group. The run of the first alone is out of date and is cancelled,
+    // and the new one tests both and is reported on both.
+    open(
+        "o/b",
+        2,
+        "b1",
+        "ann",
+        "Needs the other.\n\nDepends-On: o/a#1\n",
+        false,
+    );
+    let listed = wait_for_runs(2);
+    assert_eq!(listed[0].1, "cancelled");
+    assert!(listed[0].3.is_empty(), "the old run says no more");
+    assert_eq!(listed[1].2, names(&["a#1@a1", "b#2@b1"]));
+    assert_eq!(listed[1].3, names(&["a#1@a1", "b#2@b1"]));
+    wait_for_status("o/b", "b1", "pending");
+    assert_eq!(wait_for_status("o/a", "a1", "pending"), "Run 2 is going");
+
+    let session = c.register("pull-request", "linux", "amd64");
+    let finish_next = |outcome: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(job) = c.claim(&session) {
+                assert_eq!(c.finish(&session, job, outcome, Vec::new()).0, 200);
+                return;
+            }
+            assert!(Instant::now() < deadline, "no job was queued");
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+    finish_next("success");
+    assert_eq!(
+        wait_for_status("o/a", "a1", "success"),
+        "Run 2 passed on every platform"
+    );
+    wait_for_status("o/b", "b1", "success");
+
+    // Going back to the first to name the second changes nothing: the
+    // group already had that link.
+    open(
+        "o/a",
+        1,
+        "a1",
+        "ann",
+        "A change.\n\nDepends-On: o/b#2",
+        false,
+    );
+    thread::sleep(Duration::from_secs(6));
+    assert_eq!(runs().len(), 2);
+
+    // A push to one member runs the group at its new commits.
+    open(
+        "o/b",
+        2,
+        "b2",
+        "ann",
+        "Needs the other.\n\nDepends-On: o/a#1\n",
+        false,
+    );
+    let listed = wait_for_runs(3);
+    assert_eq!(listed[2].2, names(&["a#1@a1", "b#2@b2"]));
+    finish_next("build_failure");
+    assert_eq!(wait_for_status("o/b", "b2", "failure"), "Run 3 failed");
+    assert_eq!(wait_for_status("o/a", "a1", "failure"), "Run 3 failed");
+
+    // A stranger's pull request that names one of them is tested with
+    // the group, and its result is its own: the group is left alone.
+    open("o/c", 3, "c1", "bob", "Depends-On: o/b#2", false);
+    let listed = wait_for_runs(4);
+    assert_eq!(listed[3].2, names(&["a#1@a1", "b#2@b2", "c#3@c1"]));
+    assert_eq!(listed[3].3, names(&["c#3@c1"]));
+    finish_next("success");
+    wait_for_status("o/c", "c1", "success");
+    assert_eq!(statuses("o/a", "a1").last().unwrap().0, "failure");
+
+    // A draft is not run until it is ready.
+    hub.lock().unwrap().pulls.remove(&("o/c".to_string(), 3));
+    open("o/c", 4, "d1", "cat", "Not yet.", true);
+    thread::sleep(Duration::from_secs(6));
+    assert_eq!(runs().len(), 4);
+    open("o/c", 4, "d1", "cat", "Not yet.", false);
+    let listed = wait_for_runs(5);
+    assert_eq!(listed[4].2, names(&["c#4@d1"]));
+    finish_next("success");
+    wait_for_status("o/c", "d1", "success");
+
+    // A member that is closed without being merged stops the runs of
+    // what names it, and the pull request says why.
+    hub.lock()
+        .unwrap()
+        .pulls
+        .get_mut(&("o/b".to_string(), 2))
+        .unwrap()
+        .0 = "closed".to_string();
+    assert_eq!(
+        wait_for_status("o/a", "a1", "error"),
+        "Not run: it names o/b#2, which was closed without being merged"
+    );
+    assert_eq!(runs().len(), 5);
+    // With the link gone it is run again, alone.
+    open("o/a", 1, "a1", "ann", "A change.", false);
+    let listed = wait_for_runs(6);
+    assert_eq!(listed[5].2, names(&["a#1@a1"]));
+    finish_next("success");
+    assert_eq!(
+        wait_for_status("o/a", "a1", "success"),
+        "Run 6 passed on every platform"
+    );
+
+    // A line that names nothing readable stops the run, and says so.
+    open("o/a", 1, "a2", "ann", "Depends-On: somewhere else", false);
+    assert_eq!(
+        wait_for_status("o/a", "a2", "error"),
+        "Not run: the line \"Depends-On: somewhere else\" names nothing that can be read"
+    );
+    assert_eq!(runs().len(), 6);
+
+    // A token file that others can read is not used, and the trouble is
+    // shown with the repository.
+    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o644)).unwrap();
+    open("o/a", 1, "a3", "ann", "A change.", false);
+    thread::sleep(Duration::from_secs(5));
+    assert_eq!(
+        runs().len(),
+        6,
+        "nothing is read with a token others can read"
+    );
+}
+
 /// Several repositories are served under one name, each for one release
 /// of an operating system, as the repositories of the existing build
 /// farm are: an apt one for each suite, an RPM one in a directory for

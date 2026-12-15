@@ -793,6 +793,14 @@ function changeName(member) {
   return `${repository} ${String(member.ref).replace(/^refs\/heads\//, '')}`;
 }
 
+/** Where a change stands, in words: why it is not run, or what it waits for. */
+function changeStanding(change) {
+  if (change.blocked) return `not run: ${change.blocked}`;
+  if (change.draft) return 'a draft, which is not run until it is ready';
+  if (change.waiting) return 'waits for its settling time';
+  return '';
+}
+
 function changeLink(member) {
   return el('a', { href: `change.html?id=${encodeURIComponent(member.change || member.id)}`, text: changeName(member) });
 }
@@ -892,8 +900,26 @@ async function ci() {
     ...controlParts(),
     el('section', { class: 'panel' }, el('h2', { text: 'Going now' }),
       going.length ? table(RUN_HEADINGS, runRows(going)) : el('p', { class: 'note', text: 'No run is going.' })),
+    (c.changes || []).length ? el('section', { class: 'panel' },
+      el('div', { class: 'head' }, el('h2', { text: 'Open pull requests' }),
+        el('span', { class: 'quiet right', text: 'found on the forges, and run when they are opened or changed' })),
+      table(['Pull request', 'Title', 'By', 'For', 'Latest run', 'Standing'], c.changes.map((change) => {
+        const latest = c.runs.find((run) => run.members.some((member) => member.change === change.id && member.reports));
+        return el('tr', {},
+          el('td', {}, changeLink(change)),
+          el('td', { class: 'wrap', text: change.title }),
+          el('td', { text: change.author }),
+          el('td', { text: change.base }),
+          el('td', {}, latest ? [runLink(latest), ' ', statePill(latest.state)] : ''),
+          el('td', { class: 'wrap', text: changeStanding(change) }));
+      }))) : null,
     el('section', { class: 'panel' }, el('h2', { text: 'Latest runs' }),
       over.length ? table(RUN_HEADINGS, runRows(over)) : el('p', { class: 'note', text: 'No run has ended yet.' })),
+    (c.watched || []).length ? el('section', { class: 'panel' }, el('h2', { text: 'Watched repositories' }),
+      table(['Repository', 'Last looked at', 'Trouble'], c.watched.map((watched) => el('tr', {},
+        el('td', {}, el('a', { href: watched.repository, text: watched.repository.split('/').slice(-2).join('/') })),
+        el('td', {}, watched.looked_at ? when(watched.looked_at) : 'not yet'),
+        el('td', { class: watched.trouble ? 'wrap bad' : 'wrap quiet', text: watched.trouble || 'none' }))))) : null,
     el('section', { class: 'panel' }, el('h2', { text: 'What is tested' }),
       table(['Definition', 'Platforms', 'Workspace', 'Repositories'], c.definitions.map((definition) => el('tr', {},
         el('td', { text: definition.name }),
@@ -917,10 +943,11 @@ async function run() {
     runControls(r),
     ...controlParts(),
     el('section', { class: 'panel' }, el('h2', { text: 'What was tested' }),
-      table(['Change', 'Read from', 'Commit'], r.members.map((member) => el('tr', {},
+      table(['Change', 'Read from', 'Commit', 'Result said on it'], r.members.map((member) => el('tr', {},
         el('td', {}, changeLink(member)),
         el('td', { class: 'mono', text: member.ref }),
-        el('td', { class: 'mono', text: member.commit }))))),
+        el('td', { class: 'mono', text: member.commit }),
+        el('td', { text: member.reports ? 'yes' : 'no' }))))),
     el('section', { class: 'panel' }, el('h2', { text: 'Platforms' }),
       table(['Platform', 'State', 'Job'], r.jobs.map((job) => el('tr', {},
         el('td', { text: job.platform }),
@@ -940,7 +967,9 @@ async function change() {
       latest ? statePill(latest.state) : null,
       el('span', { class: 'quiet' }, 'at ', el('span', { class: 'mono', text: String(c.head).slice(0, 12) }))),
     el('p', { class: 'quiet' }, el('a', { href: c.url || c.repository, text: c.url || c.repository }),
-      c.title ? ` — ${c.title}` : '', c.author ? `, by ${c.author}` : ''),
+      c.title ? ` — ${c.title}` : '', c.author ? `, by ${c.author}` : '', c.base ? `, for ${c.base}` : '',
+      c.state && c.state !== 'open' ? ` (${c.state})` : ''),
+    changeStanding(c) ? el('p', { class: 'note', text: `This pull request is ${changeStanding(c)}.` }) : null,
     latest ? runControls(latest) : null,
     ...controlParts(),
     el('section', { class: 'panel' }, el('h2', { text: 'Runs' }),

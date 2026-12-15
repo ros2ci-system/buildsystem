@@ -17,7 +17,8 @@
 //! in this module knows a forge; a pull request is found by the git ref
 //! its forge serves its head under.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use ci_http::server::{Request, Response};
 use ci_json::Value;
@@ -26,7 +27,8 @@ use ci_protocol::Outcome;
 use super::control::{names, Class};
 use super::reconciler::{job_with, place, Place};
 use super::{did, int_field, json_ok, read_json, reject, str_field, Coordinator, Reject};
-use crate::db::{AdminToken, CiRun, JobOrigin};
+use crate::db::{AdminToken, CiChange, CiRun, JobOrigin};
+use crate::forge::{depends_on, Forge, Report};
 use crate::gitrefs;
 
 /// The most changes a run tests together.
@@ -51,6 +53,13 @@ struct Definition {
     /// The ref a forge serves a pull request's head under, with
     /// `{number}` for the pull request's number.
     pull_ref: String,
+    /// Whether its repositories are watched: their pull requests are
+    /// run without being asked for. Each is then of a forge the
+    /// settings name.
+    automatic: bool,
+    /// The branches a pull request must be for to be run by itself:
+    /// the ones the repos file is right for. Any, if none is given.
+    base_branches: Vec<String>,
     platforms: Vec<Platform>,
 }
 
@@ -58,8 +67,11 @@ struct Definition {
 struct Settings {
     /// How long after its last event a change is tested. A run that a
     /// person starts does not wait.
-    #[allow(dead_code)]
     settle_seconds: i64,
+    /// Where the site is read, for the link a forge is given to a run.
+    site_url: Option<String>,
+    /// The forges whose repositories are watched.
+    forges: Vec<Forge>,
     definitions: Vec<Definition>,
 }
 
@@ -148,11 +160,26 @@ impl Settings {
             if !platforms.iter().all(|p| seen.insert(p.name.as_str())) {
                 return Err(format!("{what}: two platforms have the same name"));
             }
+            let automatic = match definition.get("automatic") {
+                None | Some(Value::Null) => false,
+                Some(given) => given
+                    .as_bool()
+                    .ok_or_else(|| format!("{what}: \"automatic\" must be true or false"))?,
+            };
             definitions.push(Definition {
                 name,
                 repos_file,
                 repositories,
                 pull_ref,
+                automatic,
+                base_branches: definition
+                    .get("base_branches")
+                    .and_then(Value::as_array)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
                 platforms,
             });
         }
@@ -170,11 +197,124 @@ impl Settings {
                 .filter(|seconds| (0..=3600).contains(seconds))
                 .ok_or("\"settle_seconds\" must be a number of seconds, at most an hour")?,
         };
-        Ok(Settings {
+        let mut forges = Vec::new();
+        for forge in value
+            .get("forges")
+            .and_then(Value::as_array)
+            .unwrap_or_default()
+        {
+            if forge.get("kind").and_then(Value::as_str) != Some("github") {
+                return Err("a forge's \"kind\" must be \"github\"".to_string());
+            }
+            let web = text(forge, "web", "a forge")?;
+            let api = text(forge, "api", "a forge")?;
+            if !is_https(&web) || !is_https(&api) {
+                return Err("a forge's \"web\" and \"api\" must be http(s) URLs".to_string());
+            }
+            // The credential is a file's name, never the secret itself.
+            let token_file = PathBuf::from(text(forge, "token_file", "a forge")?);
+            if !token_file.is_absolute() {
+                return Err("a forge's \"token_file\" must be a whole path".to_string());
+            }
+            let poll_seconds = match forge.get("poll_seconds") {
+                None | Some(Value::Null) => 60,
+                Some(given) => given
+                    .as_i64()
+                    .filter(|seconds| (1..=86_400).contains(seconds))
+                    .ok_or("a forge's \"poll_seconds\" must be from 1 to 86400")?,
+            };
+            forges.push(Forge {
+                web,
+                api,
+                token_file,
+                poll_seconds,
+            });
+        }
+        let site_url = match value.get("site_url") {
+            None | Some(Value::Null) => None,
+            Some(given) => Some(
+                given
+                    .as_str()
+                    .filter(|url| is_https(url))
+                    .ok_or("\"site_url\" must be an http(s) URL")?
+                    .to_string(),
+            ),
+        };
+        let settings = Settings {
             settle_seconds,
+            site_url,
+            forges,
             definitions,
-        })
+        };
+        for definition in settings.definitions.iter().filter(|d| d.automatic) {
+            if let Some(alone) = definition
+                .repositories
+                .iter()
+                .find(|url| settings.forge_of(url).is_none())
+            {
+                return Err(format!(
+                    "definition {}: {alone} is of no forge in \"forges\", and an automatic \
+                     definition's repositories are watched through one",
+                    definition.name
+                ));
+            }
+        }
+        Ok(settings)
     }
+
+    /// The forge a repository is of, if the settings name it.
+    fn forge_of(&self, repository: &str) -> Option<&Forge> {
+        self.forges
+            .iter()
+            .find(|forge| forge.repository_path(repository).is_some())
+    }
+
+    /// The automatic definition a repository is watched for, with the
+    /// address the definition gives it.
+    fn watched(&self, repository: &str) -> Option<(&Definition, &str)> {
+        let key = repository_key(repository);
+        self.definitions
+            .iter()
+            .filter(|definition| definition.automatic)
+            .find_map(|definition| {
+                definition
+                    .repositories
+                    .iter()
+                    .find(|known| repository_key(known) == key)
+                    .map(|known| (definition, known.as_str()))
+            })
+    }
+}
+
+/// A change as it is shown, without its runs.
+fn change_json(change: &CiChange) -> Vec<(&'static str, Value)> {
+    vec![
+        ("id", Value::Int(change.id)),
+        ("repository", Value::from(change.repository.as_str())),
+        ("ref", Value::from(change.git_ref.as_str())),
+        ("pull", change.number.map_or(Value::Null, Value::Int)),
+        ("head", Value::from(change.head.as_str())),
+        ("base", Value::from(change.base.as_str())),
+        ("title", Value::from(change.title.as_str())),
+        ("author", Value::from(change.author.as_str())),
+        ("url", Value::from(change.url.as_str())),
+        ("state", Value::from(change.state.as_str())),
+        ("draft", Value::Bool(change.draft)),
+        // Whether a forge adapter found it, so that it is run by itself.
+        ("watched", Value::Bool(change.watched)),
+        // Whether something happened to it that is still to be tested.
+        ("waiting", Value::Bool(change.dirty)),
+        // Why it is not run, or nothing.
+        ("blocked", Value::from(change.blocked.as_str())),
+    ]
+}
+
+/// One member of a run that is about to be queued.
+struct Member {
+    change: i64,
+    repository: String,
+    git_ref: String,
+    head: String,
 }
 
 /// One change a person named for a run, before it is looked up.
@@ -341,7 +481,6 @@ impl Coordinator {
         rerun_of: Option<i64>,
     ) -> Result<i64, Reject> {
         let mut members = Vec::new();
-        let mut changes = Vec::new();
         for change in named {
             // A commit is tested as it is; a ref is asked for now.
             let head = match is_commit(&change.git_ref) {
@@ -355,20 +494,55 @@ impl Coordinator {
                 change.number,
                 &head,
             )?;
-            changes.push(Value::object([
-                ("url", Value::from(change.repository.as_str())),
-                ("ref", Value::from(change.git_ref.as_str())),
-                ("commit", Value::from(head.as_str())),
-            ]));
-            members.push((id, head));
+            members.push(Member {
+                change: id,
+                repository: change.repository.clone(),
+                git_ref: change.git_ref.clone(),
+                head,
+            });
         }
-        let run = self.db.create_ci_run(
-            &definition.name,
+        self.queue_ci_members(
+            definition,
+            &members,
             reason,
             &caller.name,
             Some(caller.id),
             rerun_of,
-            &members,
+        )
+    }
+
+    /// Records a run of changes at the commits given and queues a job
+    /// for each platform.
+    fn queue_ci_members(
+        &self,
+        definition: &Definition,
+        members: &[Member],
+        reason: &str,
+        requested_by: &str,
+        token: Option<i64>,
+        rerun_of: Option<i64>,
+    ) -> Result<i64, Reject> {
+        let changes: Vec<Value> = members
+            .iter()
+            .map(|member| {
+                Value::object([
+                    ("url", Value::from(member.repository.as_str())),
+                    ("ref", Value::from(member.git_ref.as_str())),
+                    ("commit", Value::from(member.head.as_str())),
+                ])
+            })
+            .collect();
+        let recorded: Vec<(i64, String)> = members
+            .iter()
+            .map(|member| (member.change, member.head.clone()))
+            .collect();
+        let run = self.db.create_ci_run(
+            &definition.name,
+            reason,
+            requested_by,
+            token,
+            rerun_of,
+            &recorded,
         )?;
         let inputs = Value::Array(vec![Value::object([
             ("name", Value::from("workspace.repos")),
@@ -390,7 +564,7 @@ impl Coordinator {
                 &platform.place.arch,
                 &description,
                 &JobOrigin {
-                    submitted_by: Some(caller.id),
+                    submitted_by: token,
                     ..JobOrigin::default()
                 },
             );
@@ -536,7 +710,7 @@ impl Coordinator {
             .db
             .ci_run_members(id)?
             .into_iter()
-            .map(|(change, _)| Named {
+            .map(|(change, _, _)| Named {
                 repository: change.repository,
                 git_ref: change.git_ref,
                 number: change.number,
@@ -592,13 +766,16 @@ impl Coordinator {
             .db
             .ci_run_members(id)?
             .into_iter()
-            .map(|(change, head)| {
+            .map(|(change, head, reports)| {
                 Value::object([
                     ("change", Value::Int(change.id)),
                     ("repository", Value::from(change.repository)),
                     ("ref", Value::from(change.git_ref)),
                     ("pull", change.number.map_or(Value::Null, Value::Int)),
                     ("commit", Value::from(head)),
+                    // Whether the run's result is said on this member's
+                    // pull request.
+                    ("reports", Value::Bool(reports)),
                 ])
             })
             .collect();
@@ -649,18 +826,9 @@ impl Coordinator {
         for run in self.db.ci_runs_of_change(id, 50)? {
             runs.push(self.ci_run_json(run.id)?);
         }
-        Ok(json_ok(Value::object([
-            ("id", Value::Int(change.id)),
-            ("repository", Value::from(change.repository)),
-            ("ref", Value::from(change.git_ref)),
-            ("pull", change.number.map_or(Value::Null, Value::Int)),
-            ("head", Value::from(change.head)),
-            ("title", Value::from(change.title)),
-            ("author", Value::from(change.author)),
-            ("url", Value::from(change.url)),
-            ("state", Value::from(change.state)),
-            ("runs", Value::Array(runs)),
-        ])))
+        let mut document = change_json(&change);
+        document.push(("runs", Value::Array(runs)));
+        Ok(json_ok(Value::object(document)))
     }
 
     /// What the site shows of CI, each document with the place it is
@@ -691,6 +859,14 @@ impl Coordinator {
             documents.push((format!("data/ci/runs/{}.json", run.id), document.clone()));
             runs.push(document);
         }
+        // And every open pull request an adapter found, run or not.
+        changes.extend(
+            self.db
+                .watched_ci_changes(0)
+                .map_err(err)?
+                .iter()
+                .map(|change| change.id),
+        );
         for change in changes {
             let Some(change) = self.db.ci_change(change).map_err(err)? else {
                 continue;
@@ -699,21 +875,11 @@ impl Coordinator {
             for run in self.db.ci_runs_of_change(change.id, 50).map_err(err)? {
                 of_change.push(self.ci_run_json(run.id).map_err(message)?);
             }
-            documents.push((
-                format!("data/ci/changes/{}.json", change.id),
-                Value::object([
-                    ("id", Value::Int(change.id)),
-                    ("repository", Value::from(change.repository)),
-                    ("ref", Value::from(change.git_ref)),
-                    ("pull", change.number.map_or(Value::Null, Value::Int)),
-                    ("head", Value::from(change.head)),
-                    ("title", Value::from(change.title)),
-                    ("author", Value::from(change.author)),
-                    ("url", Value::from(change.url)),
-                    ("state", Value::from(change.state)),
-                    ("runs", Value::Array(of_change)),
-                ]),
-            ));
+            documents.push((format!("data/ci/changes/{}.json", change.id), {
+                let mut document = change_json(&change);
+                document.push(("runs", Value::Array(of_change)));
+                Value::object(document)
+            }));
         }
         let definitions = settings
             .definitions
@@ -730,20 +896,60 @@ impl Coordinator {
                 ])
             })
             .collect();
+        // The open pull requests the adapters found, and the
+        // repositories they are found in.
+        let open = self
+            .db
+            .watched_ci_changes(0)
+            .map_err(err)?
+            .iter()
+            .map(|change| Value::object(change_json(change)))
+            .collect();
+        let watched = self
+            .db
+            .ci_watched()
+            .map_err(err)?
+            .into_iter()
+            .map(|(repository, polled_at, trouble)| {
+                Value::object([
+                    ("repository", Value::from(repository)),
+                    ("looked_at", polled_at.map_or(Value::Null, Value::from)),
+                    ("trouble", Value::from(trouble)),
+                ])
+            })
+            .collect();
         documents.push((
             "data/ci.json".to_string(),
             Value::object([
                 ("definitions", Value::Array(definitions)),
+                ("watched", Value::Array(watched)),
+                ("changes", Value::Array(open)),
                 ("runs", Value::Array(runs)),
             ]),
         ));
         Ok(documents)
     }
 
-    /// One step of CI, called every few seconds: a run whose jobs are
-    /// all over has passed if every one succeeded, and failed otherwise.
+    /// One step of CI, called every few seconds: the watched
+    /// repositories are looked at, the changes that are due are run, a
+    /// run whose jobs are all over is ended, and what is new is said on
+    /// the forges.
     pub fn ci_step(&self) -> Result<(), String> {
         let err = |e: ci_postgres::Error| e.to_string();
+        let settings = match self.db.ci_settings().map_err(err)? {
+            Some(stored) => Some(
+                ci_json::parse(&stored)
+                    .map_err(|e| e.to_string())
+                    .and_then(|value| Settings::parse(&value))?,
+            ),
+            None => None,
+        };
+        let mut trouble = Vec::new();
+        if let Some(settings) = &settings {
+            trouble.extend(self.ci_watch(settings).err());
+            trouble.extend(self.ci_schedule(settings).err());
+        }
+        // A run has passed if every job succeeded, and failed otherwise.
         for run in self.db.ci_runs(true, 1000).map_err(err)? {
             let mut over = true;
             let mut passed = true;
@@ -766,7 +972,456 @@ impl Coordinator {
                 }
             }
         }
+        if let Some(settings) = &settings {
+            trouble.extend(self.ci_report(settings).err());
+        }
+        match trouble.is_empty() {
+            true => Ok(()),
+            false => Err(trouble.join("; ")),
+        }
+    }
+
+    /// Looks at each watched repository whose time has come: records
+    /// its open pull requests as its forge describes them, and marks
+    /// the ones something happened to.
+    fn ci_watch(&self, settings: &Settings) -> Result<(), String> {
+        let err = |e: ci_postgres::Error| e.to_string();
+        for definition in settings.definitions.iter().filter(|d| d.automatic) {
+            for repository in &definition.repositories {
+                let Some(forge) = settings.forge_of(repository) else {
+                    continue;
+                };
+                if !self
+                    .db
+                    .ci_watch_due(repository, forge.poll_seconds)
+                    .map_err(err)?
+                {
+                    continue;
+                }
+                let listed = self.ci_watch_repository(settings, definition, forge, repository);
+                // The same trouble is said once, and so is its end.
+                let said = listed.as_ref().err().cloned().unwrap_or_default();
+                if self
+                    .db
+                    .set_ci_watch_trouble(repository, &said)
+                    .map_err(err)?
+                {
+                    match said.is_empty() {
+                        true => eprintln!("ci: {repository} is watched again"),
+                        false => eprintln!("ci: watching {repository}: {said}"),
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn ci_watch_repository(
+        &self,
+        settings: &Settings,
+        definition: &Definition,
+        forge: &Forge,
+        repository: &str,
+    ) -> Result<(), String> {
+        let err = |e: ci_postgres::Error| e.to_string();
+        let pulls = forge.open_pulls(&self.forges, repository)?;
+        let known: Vec<CiChange> = self
+            .db
+            .watched_ci_changes(0)
+            .map_err(err)?
+            .into_iter()
+            .filter(|change| change.repository == repository)
+            .collect();
+        let links = |description: &str| depends_on(description, &forge.web, repository).0;
+        // The changes whose group may have changed, by what names them.
+        let mut touched = Vec::new();
+        for pull in &pulls {
+            let before = known
+                .iter()
+                .find(|change| change.number == Some(pull.number));
+            // A pull request for a branch the workspace is not of is
+            // not run; one that was moved to such a branch is as closed.
+            let wanted = definition.base_branches.is_empty()
+                || definition.base_branches.contains(&pull.base);
+            if !wanted && before.is_none() {
+                continue;
+            }
+            let mut pull = pull.clone();
+            if !wanted {
+                pull.state = "closed".to_string();
+            }
+            let relinked =
+                before.is_some_and(|b| links(&b.description) != links(&pull.description));
+            // A draft is not run. It is from the moment it is ready.
+            let event = wanted
+                && !pull.draft
+                && match before {
+                    None => true,
+                    Some(before) => before.head != pull.head || before.draft || relinked,
+                };
+            let git_ref = definition
+                .pull_ref
+                .replace("{number}", &pull.number.to_string());
+            self.db
+                .save_watched_ci_change(repository, &git_ref, &definition.name, &pull, event)
+                .map_err(err)?;
+            if relinked {
+                // What it named before is no longer tested with it.
+                let before = before.map_or(Vec::new(), |b| links(&b.description));
+                touched.extend(before);
+            }
+            if !wanted || (pull.draft && before.is_some_and(|b| !b.draft)) {
+                touched.push(crate::forge::Named {
+                    repository: repository.to_string(),
+                    number: pull.number,
+                });
+            }
+        }
+        // One that is no longer listed was merged or closed.
+        for gone in known
+            .iter()
+            .filter(|change| !pulls.iter().any(|pull| Some(pull.number) == change.number))
+        {
+            let Some(number) = gone.number else { continue };
+            let mut now = forge
+                .pull(&self.forges, repository, number)?
+                .unwrap_or_else(|| crate::forge::Pull {
+                    number,
+                    head: gone.head.clone(),
+                    base: gone.base.clone(),
+                    title: gone.title.clone(),
+                    author: gone.author.clone(),
+                    description: gone.description.clone(),
+                    url: gone.url.clone(),
+                    draft: false,
+                    state: "closed".to_string(),
+                });
+            if now.state == "open" {
+                // Listed again by the next look.
+                continue;
+            }
+            now.head = gone.head.clone();
+            self.db
+                .save_watched_ci_change(repository, &gone.git_ref, &definition.name, &now, false)
+                .map_err(err)?;
+            touched.push(crate::forge::Named {
+                repository: repository.to_string(),
+                number,
+            });
+        }
+        // Whatever names one of these, or is named by what changed its
+        // links, is looked at again.
+        if !touched.is_empty() {
+            let keys: BTreeSet<(String, i64)> = touched
+                .iter()
+                .map(|named| (repository_key(&named.repository), named.number))
+                .collect();
+            let mut again = Vec::new();
+            for change in self.db.watched_ci_changes(0).map_err(err)? {
+                let Some(of) = settings.forge_of(&change.repository) else {
+                    continue;
+                };
+                let own = change
+                    .number
+                    .is_some_and(|n| keys.contains(&(repository_key(&change.repository), n)));
+                let names = depends_on(&change.description, &of.web, &change.repository)
+                    .0
+                    .iter()
+                    .any(|named| keys.contains(&(repository_key(&named.repository), named.number)));
+                if (own || names) && !change.draft {
+                    again.push(change.id);
+                }
+            }
+            self.db.touch_ci_changes(&again).map_err(err)?;
+        }
+        Ok(())
+    }
+
+    /// Runs the changes that are due: the groups something happened to,
+    /// once the settling time has passed since the last thing that did.
+    fn ci_schedule(&self, settings: &Settings) -> Result<(), String> {
+        let err = |e: ci_postgres::Error| e.to_string();
+        let changes: Vec<CiChange> = self
+            .db
+            .watched_ci_changes(settings.settle_seconds)
+            .map_err(err)?
+            .into_iter()
+            .filter(|change| !change.draft)
+            .collect();
+        if !changes.iter().any(|change| change.dirty) {
+            return Ok(());
+        }
+        let key = |change: &CiChange| {
+            (
+                repository_key(&change.repository),
+                change.number.unwrap_or(0),
+            )
+        };
+        let index: BTreeMap<(String, i64), usize> = changes
+            .iter()
+            .enumerate()
+            .map(|(at, change)| (key(change), at))
+            .collect();
+        // What each change names: the ones among these, and what stands
+        // in the way of a run.
+        let mut named: Vec<Vec<usize>> = Vec::new();
+        let mut problems: Vec<Option<String>> = Vec::new();
+        for change in &changes {
+            let mut targets = Vec::new();
+            let mut problem = None;
+            if let Some(forge) = settings.forge_of(&change.repository) {
+                let (links, unread) =
+                    depends_on(&change.description, &forge.web, &change.repository);
+                if let Some(line) = unread.first() {
+                    problem = Some(format!("the line {line:?} names nothing that can be read"));
+                }
+                for link in links {
+                    let name = format!(
+                        "{}#{}",
+                        forge.repository_path(&link.repository).unwrap_or_default(),
+                        link.number
+                    );
+                    let at = (repository_key(&link.repository), link.number);
+                    if at == key(change) {
+                        continue;
+                    }
+                    if let Some(target) = index.get(&at) {
+                        targets.push(*target);
+                        continue;
+                    }
+                    // Not an open pull request that is ready: why not.
+                    let state = match settings.watched(&link.repository) {
+                        None => Some(format!("it names {name}, which CI does not watch")),
+                        Some((definition, address)) => {
+                            let git_ref = definition
+                                .pull_ref
+                                .replace("{number}", &link.number.to_string());
+                            match self.db.ci_change_at(address, &git_ref).map_err(err)? {
+                                // What it brought is in the base branch.
+                                Some(target) if target.state == "merged" => None,
+                                Some(target) if target.state == "closed" => Some(format!(
+                                    "it names {name}, which was closed without being merged"
+                                )),
+                                Some(target) if target.draft => {
+                                    Some(format!("it names {name}, which is a draft"))
+                                }
+                                _ => Some(format!(
+                                    "it names {name}, which is not an open pull request"
+                                )),
+                            }
+                        }
+                    };
+                    problem = problem.or(state);
+                }
+            }
+            named.push(targets);
+            problems.push(problem);
+        }
+        // A link is two-way when it is accepted: here, when both changes
+        // have one author. The changes joined by such links are a group.
+        let mut group: Vec<usize> = (0..changes.len()).collect();
+        fn root(group: &mut [usize], mut at: usize) -> usize {
+            while group[at] != at {
+                group[at] = group[group[at]];
+                at = group[at];
+            }
+            at
+        }
+        let accepted = |from: usize, to: usize| {
+            !changes[from].author.is_empty() && changes[from].author == changes[to].author
+        };
+        for (from, targets) in named.iter().enumerate() {
+            for to in targets {
+                if accepted(from, *to) {
+                    let (a, b) = (root(&mut group, from), root(&mut group, *to));
+                    group[a.max(b)] = a.min(b);
+                }
+            }
+        }
+        let roots: Vec<usize> = (0..changes.len()).map(|at| root(&mut group, at)).collect();
+        let members_of = |of: usize| -> Vec<usize> {
+            (0..changes.len()).filter(|at| roots[*at] == of).collect()
+        };
+        for of in roots.iter().copied().collect::<BTreeSet<usize>>() {
+            let members = members_of(of);
+            if !members.iter().any(|at| changes[*at].dirty)
+                || !members.iter().all(|at| changes[*at].settled)
+            {
+                continue;
+            }
+            let ids: Vec<i64> = members.iter().map(|at| changes[*at].id).collect();
+            // A link that is not accepted is one-way: what it names, and
+            // that one's group, are tested with these and not reported on.
+            let mut with: BTreeSet<usize> = BTreeSet::new();
+            for at in &members {
+                for to in &named[*at] {
+                    if roots[*to] != of {
+                        with.extend(members_of(roots[*to]));
+                    }
+                }
+            }
+            let all: Vec<usize> = members.iter().copied().chain(with).collect();
+            let mut problem = members.iter().find_map(|at| problems[*at].clone());
+            if all.len() > MAX_MEMBERS {
+                problem =
+                    problem.or_else(|| Some(format!("more than {MAX_MEMBERS} changes are linked")));
+            }
+            let definition = &changes[members[0]].definition;
+            if all.iter().any(|at| &changes[*at].definition != definition) {
+                problem = problem.or_else(|| Some("its links cross CI definitions".to_string()));
+            }
+            let mut repositories = BTreeSet::new();
+            if !all
+                .iter()
+                .all(|at| repositories.insert(repository_key(&changes[*at].repository)))
+            {
+                problem = problem
+                    .or_else(|| Some("two linked changes are of one repository".to_string()));
+            }
+            let definition = settings
+                .definitions
+                .iter()
+                .find(|known| &known.name == definition);
+            if definition.is_none() {
+                problem = problem.or_else(|| Some("its CI definition is gone".to_string()));
+            }
+            // The members, each at its commit, and which are reported
+            // on: a run of exactly this was queued already if every
+            // member says so, and something happening that leaves it the
+            // same, such as a link the group already had, starts nothing.
+            let mut tested: Vec<String> = all
+                .iter()
+                .map(|at| format!("{}@{}", changes[*at].id, changes[*at].head))
+                .collect();
+            tested.sort();
+            let tested = format!(
+                "{} for {}",
+                tested.join(" "),
+                ids.iter().map(i64::to_string).collect::<Vec<_>>().join(" ")
+            );
+            if problem.is_none() && members.iter().all(|at| changes[*at].tested == tested) {
+                self.db.settle_ci_changes(&ids, "", &tested).map_err(err)?;
+                continue;
+            }
+            // What was going for these is out of date either way.
+            for run in self.db.ci_runs_reporting_on(&ids).map_err(err)? {
+                self.db.silence_ci_run(run).map_err(err)?;
+                if self.db.finish_ci_run(run, "cancelled").map_err(err)? {
+                    self.cancel_ci_run_jobs(run)
+                        .map_err(|Reject(_, message)| message)?;
+                    eprintln!("ci: run {run} is out of date and was cancelled");
+                }
+            }
+            let (Some(definition), None) = (definition, &problem) else {
+                let problem = problem.unwrap_or_default();
+                self.db.settle_ci_changes(&ids, &problem, "").map_err(err)?;
+                continue;
+            };
+            let queued: Vec<Member> = all
+                .iter()
+                .map(|at| Member {
+                    change: changes[*at].id,
+                    repository: changes[*at].repository.clone(),
+                    git_ref: changes[*at].git_ref.clone(),
+                    head: changes[*at].head.clone(),
+                })
+                .collect();
+            let reason = match members.len() {
+                1 => "its pull request was opened or changed".to_string(),
+                n => format!("{n} linked pull requests were opened or changed"),
+            };
+            match self.queue_ci_members(definition, &queued, &reason, "CI", None, None) {
+                Ok(run) => {
+                    self.db.set_ci_run_reports(run, &ids).map_err(err)?;
+                    self.db.settle_ci_changes(&ids, "", &tested).map_err(err)?;
+                    eprintln!(
+                        "ci: run {run} of {}: {} change(s), reported on {}",
+                        definition.name,
+                        queued.len(),
+                        ids.len()
+                    );
+                }
+                Err(Reject(_, message)) => {
+                    self.db
+                        .settle_ci_changes(
+                            &ids,
+                            &format!("the run could not be queued: {message}"),
+                            "",
+                        )
+                        .map_err(err)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Says on the forges what is new: how each run stands, on the
+    /// members it reports on, and why a change is not run.
+    fn ci_report(&self, settings: &Settings) -> Result<(), String> {
+        let err = |e: ci_postgres::Error| e.to_string();
+        let mut trouble = Vec::new();
+        for (run, state, change, repository, head) in self.db.ci_reports_due().map_err(err)? {
+            let Some(forge) = settings.forge_of(&repository) else {
+                self.db
+                    .ci_reported(run, change, Some(&state))
+                    .map_err(err)?;
+                continue;
+            };
+            let (report, text) = match state.as_str() {
+                "running" => (Report::Pending, format!("Run {run} is going")),
+                "passed" => (
+                    Report::Passed,
+                    format!("Run {run} passed on every platform"),
+                ),
+                "failed" => (Report::Failed, format!("Run {run} failed")),
+                _ => (Report::Error, format!("Run {run} was cancelled")),
+            };
+            let link = settings.site_url.as_ref().map_or(String::new(), |site| {
+                format!("{}/run.html?id={run}", site.trim_end_matches('/'))
+            });
+            match forge.report(&self.forges, &repository, &head, report, &text, &link) {
+                Ok(()) => self
+                    .db
+                    .ci_reported(run, change, Some(&state))
+                    .map_err(err)?,
+                Err(message) => {
+                    self.db.ci_reported(run, change, None).map_err(err)?;
+                    trouble.push(format!("reporting run {run}: {message}"));
+                }
+            }
+        }
+        for change in self.db.watched_ci_changes(0).map_err(err)? {
+            let said = match change.blocked.is_empty() {
+                true => String::new(),
+                false => format!("{} {}", change.head, change.blocked),
+            };
+            if change.dirty || said == change.blocked_reported {
+                continue;
+            }
+            if !said.is_empty() {
+                if let Some(forge) = settings.forge_of(&change.repository) {
+                    let text = format!("Not run: {}", change.blocked);
+                    if let Err(message) = forge.report(
+                        &self.forges,
+                        &change.repository,
+                        &change.head,
+                        Report::Error,
+                        &text,
+                        "",
+                    ) {
+                        trouble.push(format!("reporting on change {}: {message}", change.id));
+                    }
+                }
+            }
+            // Said once, whether or not the forge took it.
+            self.db
+                .set_ci_blocked_reported(change.id, &said)
+                .map_err(err)?;
+        }
+        match trouble.is_empty() {
+            true => Ok(()),
+            false => Err(trouble.join("; ")),
+        }
     }
 }
 

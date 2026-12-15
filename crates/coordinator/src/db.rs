@@ -577,6 +577,26 @@ const MIGRATIONS: &[&str] = &[
         job_id bigint NOT NULL REFERENCES jobs (id),
         PRIMARY KEY (run_id, platform)
     );",
+    // 24: changes that a forge adapter finds. Such a change is watched:
+    // it is run by itself when something happens to it, a while after
+    // the last thing that did, and a run says on the forge how it
+    // stands for the members it reports on.
+    "ALTER TABLE ci_changes ADD COLUMN watched boolean NOT NULL DEFAULT false;
+    ALTER TABLE ci_changes ADD COLUMN definition text NOT NULL DEFAULT '';
+    ALTER TABLE ci_changes ADD COLUMN draft boolean NOT NULL DEFAULT false;
+    ALTER TABLE ci_changes ADD COLUMN dirty boolean NOT NULL DEFAULT false;
+    ALTER TABLE ci_changes ADD COLUMN event_at timestamptz;
+    ALTER TABLE ci_changes ADD COLUMN blocked text NOT NULL DEFAULT '';
+    ALTER TABLE ci_changes ADD COLUMN blocked_reported text NOT NULL DEFAULT '';
+    ALTER TABLE ci_changes ADD COLUMN tested text NOT NULL DEFAULT '';
+    ALTER TABLE ci_run_members ADD COLUMN reports boolean NOT NULL DEFAULT false;
+    ALTER TABLE ci_run_members ADD COLUMN reported text NOT NULL DEFAULT '';
+    ALTER TABLE ci_run_members ADD COLUMN report_tried_at timestamptz;
+    CREATE TABLE ci_watched (
+        repository text PRIMARY KEY,
+        polled_at timestamptz,
+        trouble text NOT NULL DEFAULT ''
+    );",
 ];
 
 const TIMESTAMP: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
@@ -1390,10 +1410,276 @@ impl Db {
 
     pub fn ci_change(&self, id: i64) -> Result<Option<CiChange>, Error> {
         self.with(|c| {
-            c.query(&format!("{CI_CHANGE_SELECT} WHERE c.id = $1"), &[id.into()])?
-                .first()
-                .map(ci_change_from_row)
-                .transpose()
+            c.query(
+                &format!("{CI_CHANGE_SELECT} WHERE c.id = $2"),
+                &[0i64.into(), id.into()],
+            )?
+            .first()
+            .map(ci_change_from_row)
+            .transpose()
+        })
+    }
+
+    /// The change a ref of a repository is, if it is known.
+    pub fn ci_change_at(&self, repository: &str, git_ref: &str) -> Result<Option<CiChange>, Error> {
+        self.with(|c| {
+            c.query(
+                &format!("{CI_CHANGE_SELECT} WHERE c.repository = $2 AND c.ref = $3"),
+                &[0i64.into(), repository.into(), git_ref.into()],
+            )?
+            .first()
+            .map(ci_change_from_row)
+            .transpose()
+        })
+    }
+
+    /// The changes a forge adapter found that are open, each with
+    /// whether `settle_seconds` have passed since its last event.
+    pub fn watched_ci_changes(&self, settle_seconds: i64) -> Result<Vec<CiChange>, Error> {
+        self.with(|c| {
+            c.query(
+                &format!(
+                    "{CI_CHANGE_SELECT} WHERE c.watched AND c.state = 'open'
+                     ORDER BY c.repository, c.number"
+                ),
+                &[settle_seconds.into()],
+            )?
+            .iter()
+            .map(ci_change_from_row)
+            .collect()
+        })
+    }
+
+    /// Records a pull request as a forge describes it. With `event`,
+    /// something happened to it that is to be tested: it is marked, and
+    /// the settling time starts again. Returns its number here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_watched_ci_change(
+        &self,
+        repository: &str,
+        git_ref: &str,
+        definition: &str,
+        pull: &crate::forge::Pull,
+        event: bool,
+    ) -> Result<i64, Error> {
+        self.with(|c| {
+            c.query(
+                "INSERT INTO ci_changes
+                     (repository, ref, number, head, base, title, author, url, description,
+                      state, draft, watched, definition, dirty, event_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, true, $12, $13,
+                         CASE WHEN $13 THEN now() END)
+                 ON CONFLICT (repository, ref) DO UPDATE
+                 SET number = excluded.number, head = excluded.head, base = excluded.base,
+                     title = excluded.title, author = excluded.author, url = excluded.url,
+                     description = excluded.description, state = excluded.state,
+                     draft = excluded.draft, watched = true, definition = excluded.definition,
+                     dirty = ci_changes.dirty OR excluded.dirty,
+                     event_at = coalesce(excluded.event_at, ci_changes.event_at)
+                 RETURNING id",
+                &[
+                    repository.into(),
+                    git_ref.into(),
+                    pull.number.into(),
+                    (&pull.head).into(),
+                    (&pull.base).into(),
+                    (&pull.title).into(),
+                    (&pull.author).into(),
+                    (&pull.url).into(),
+                    (&pull.description).into(),
+                    (&pull.state).into(),
+                    pull.draft.into(),
+                    definition.into(),
+                    event.into(),
+                ],
+            )?
+            .first()
+            .ok_or_else(no_row)?
+            .int(0)
+        })
+    }
+
+    /// Marks changes as having something to test, from now.
+    pub fn touch_ci_changes(&self, ids: &[i64]) -> Result<(), Error> {
+        self.with(|c| {
+            for id in ids {
+                c.execute(
+                    "UPDATE ci_changes SET dirty = true, event_at = now() WHERE id = $1",
+                    &[(*id).into()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Records that changes have been looked at: they have nothing left
+    /// to test, and this is why they are not run, if they are not.
+    pub fn settle_ci_changes(&self, ids: &[i64], blocked: &str, tested: &str) -> Result<(), Error> {
+        self.with(|c| {
+            for id in ids {
+                c.execute(
+                    "UPDATE ci_changes SET dirty = false, blocked = $2, tested = $3 WHERE id = $1",
+                    &[(*id).into(), blocked.into(), tested.into()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Records what was said on the forge about a change's not being run.
+    pub fn set_ci_blocked_reported(&self, id: i64, said: &str) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE ci_changes SET blocked_reported = $2 WHERE id = $1",
+                &[id.into(), said.into()],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Whether it is time to look at a watched repository again. If it
+    /// is, the time is noted.
+    pub fn ci_watch_due(&self, repository: &str, seconds: i64) -> Result<bool, Error> {
+        self.with(|c| {
+            c.transaction(|c| {
+                c.execute(
+                    "INSERT INTO ci_watched (repository) VALUES ($1) ON CONFLICT DO NOTHING",
+                    &[repository.into()],
+                )?;
+                Ok(c.execute(
+                    "UPDATE ci_watched SET polled_at = now()
+                     WHERE repository = $1
+                       AND (polled_at IS NULL
+                            OR polled_at <= now() - $2::bigint * interval '1 second')",
+                    &[repository.into(), seconds.into()],
+                )? > 0)
+            })
+        })
+    }
+
+    /// Records the trouble a watched repository's forge gave, or that
+    /// it gave none. Returns whether that is news.
+    pub fn set_ci_watch_trouble(&self, repository: &str, trouble: &str) -> Result<bool, Error> {
+        self.with(|c| {
+            Ok(c.execute(
+                "UPDATE ci_watched SET trouble = $2 WHERE repository = $1 AND trouble <> $2",
+                &[repository.into(), trouble.into()],
+            )? > 0)
+        })
+    }
+
+    /// The watched repositories, each with when it was last looked at
+    /// and the trouble its forge gave.
+    pub fn ci_watched(&self) -> Result<Vec<(String, Option<String>, String)>, Error> {
+        self.with(|c| {
+            c.query(
+                &format!(
+                    "SELECT repository, to_char(polled_at AT TIME ZONE 'UTC', {TIMESTAMP}), trouble
+                     FROM ci_watched ORDER BY repository"
+                ),
+                &[],
+            )?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.text(0)?.to_string(),
+                    row.get(1).map(str::to_string),
+                    row.text(2)?.to_string(),
+                ))
+            })
+            .collect()
+        })
+    }
+
+    /// The runs that are going and report on any of these changes.
+    pub fn ci_runs_reporting_on(&self, changes: &[i64]) -> Result<Vec<i64>, Error> {
+        let mut runs = Vec::new();
+        self.with(|c| {
+            for change in changes {
+                let rows = c.query(
+                    "SELECT r.id FROM ci_runs r JOIN ci_run_members m ON m.run_id = r.id
+                     WHERE m.change_id = $1 AND m.reports AND r.state = 'running'",
+                    &[(*change).into()],
+                )?;
+                for row in rows.iter() {
+                    runs.push(row.int(0)?);
+                }
+            }
+            Ok(())
+        })?;
+        runs.sort_unstable();
+        runs.dedup();
+        Ok(runs)
+    }
+
+    /// Marks which members of a run it reports on.
+    pub fn set_ci_run_reports(&self, run: i64, changes: &[i64]) -> Result<(), Error> {
+        self.with(|c| {
+            for change in changes {
+                c.execute(
+                    "UPDATE ci_run_members SET reports = true WHERE run_id = $1 AND change_id = $2",
+                    &[run.into(), (*change).into()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A run that another takes the place of says no more on the forge.
+    pub fn silence_ci_run(&self, run: i64) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE ci_run_members SET reports = false WHERE run_id = $1",
+                &[run.into()],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// What is still to be said on a forge: for each member a run
+    /// reports on whose run's state is not the one last said, the run,
+    /// its state, the change, its repository and the commit tested. One
+    /// that was tried less than a minute ago is left for later.
+    pub fn ci_reports_due(&self) -> Result<Vec<CiReportDue>, Error> {
+        self.with(|c| {
+            c.query(
+                "SELECT r.id, r.state, m.change_id, c.repository, m.head
+                 FROM ci_run_members m
+                 JOIN ci_runs r ON r.id = m.run_id
+                 JOIN ci_changes c ON c.id = m.change_id
+                 WHERE m.reports AND m.reported <> r.state
+                   AND (m.report_tried_at IS NULL
+                        OR m.report_tried_at <= now() - interval '60 seconds')
+                 ORDER BY r.id, m.change_id",
+                &[],
+            )?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.int(0)?,
+                    row.text(1)?.to_string(),
+                    row.int(2)?,
+                    row.text(3)?.to_string(),
+                    row.text(4)?.to_string(),
+                ))
+            })
+            .collect()
+        })
+    }
+
+    /// Records that a run's state was said on the forge for a member,
+    /// or, with nothing, that it was tried and is to be tried again
+    /// later: only a try that failed holds the next one back.
+    pub fn ci_reported(&self, run: i64, change: i64, said: Option<&str>) -> Result<(), Error> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE ci_run_members
+                 SET reported = coalesce($3, reported),
+                     report_tried_at = CASE WHEN $3::text IS NULL THEN now() END
+                 WHERE run_id = $1 AND change_id = $2",
+                &[run.into(), change.into(), said.into()],
+            )
+            .map(|_| ())
         })
     }
 
@@ -1493,17 +1779,24 @@ impl Db {
     }
 
     /// The members of a run, each with the commit it was tested at.
-    pub fn ci_run_members(&self, run: i64) -> Result<Vec<(CiChange, String)>, Error> {
+    pub fn ci_run_members(&self, run: i64) -> Result<Vec<(CiChange, String, bool)>, Error> {
         self.with(|c| {
             c.query(
-                "SELECT c.id, c.repository, c.ref, c.number, c.head, c.title, c.author, c.url,
-                        c.state, m.head
-                 FROM ci_changes c JOIN ci_run_members m ON m.change_id = c.id
-                 WHERE m.run_id = $1 ORDER BY c.repository, c.ref",
-                &[run.into()],
+                &format!(
+                    "{} JOIN ci_run_members m ON m.change_id = c.id
+                     WHERE m.run_id = $2 ORDER BY c.repository, c.ref",
+                    CI_CHANGE_SELECT.replace("\n     FROM", ", m.head, m.reports\n     FROM")
+                ),
+                &[0i64.into(), run.into()],
             )?
             .iter()
-            .map(|row| Ok((ci_change_from_row(row)?, row.text(9)?.to_string())))
+            .map(|row| {
+                Ok((
+                    ci_change_from_row(row)?,
+                    row.text(19)?.to_string(),
+                    row.bool(20)?,
+                ))
+            })
             .collect()
         })
     }
@@ -4564,6 +4857,10 @@ fn admin_token_from_row(row: &Row) -> Result<AdminToken, Error> {
     })
 }
 
+/// Something still to be said on a forge: the run, its state, the
+/// change, its repository and the commit that was tested.
+pub type CiReportDue = (i64, String, i64, String, String);
+
 /// A change as CI keeps it: a pull request, or a branch or commit that
 /// a person named.
 #[derive(Debug, Clone)]
@@ -4578,6 +4875,26 @@ pub struct CiChange {
     pub author: String,
     pub url: String,
     pub state: String,
+    /// The branch it is to be merged into, where a forge said.
+    pub base: String,
+    pub description: String,
+    pub draft: bool,
+    /// Whether a forge adapter found it; such a change is run by itself.
+    pub watched: bool,
+    pub definition: String,
+    /// Whether something happened to it that no run has tested yet.
+    pub dirty: bool,
+    /// Whether the settling time has passed since the last thing that
+    /// happened to it.
+    pub settled: bool,
+    /// Why it is not run, or nothing.
+    pub blocked: String,
+    /// The commit and reason that were last said on the forge about
+    /// its not being run.
+    pub blocked_reported: String,
+    /// What the last run that was queued for it tested: its members,
+    /// each at its commit. The same again needs no new run.
+    pub tested: String,
 }
 
 /// One test of a set of changes.
@@ -4614,7 +4931,10 @@ fn ci_run_from_row(row: &Row) -> Result<CiRun, Error> {
 }
 
 const CI_CHANGE_SELECT: &str =
-    "SELECT c.id, c.repository, c.ref, c.number, c.head, c.title, c.author, c.url, c.state
+    "SELECT c.id, c.repository, c.ref, c.number, c.head, c.title, c.author, c.url, c.state,
+            c.base, c.description, c.draft, c.watched, c.definition, c.dirty,
+            coalesce(c.event_at <= now() - $1::bigint * interval '1 second', true),
+            c.blocked, c.blocked_reported, c.tested
      FROM ci_changes c";
 
 fn ci_change_from_row(row: &Row) -> Result<CiChange, Error> {
@@ -4628,6 +4948,16 @@ fn ci_change_from_row(row: &Row) -> Result<CiChange, Error> {
         author: row.text(6)?.to_string(),
         url: row.text(7)?.to_string(),
         state: row.text(8)?.to_string(),
+        base: row.text(9)?.to_string(),
+        description: row.text(10)?.to_string(),
+        draft: row.bool(11)?,
+        watched: row.bool(12)?,
+        definition: row.text(13)?.to_string(),
+        dirty: row.bool(14)?,
+        settled: row.bool(15)?,
+        blocked: row.text(16)?.to_string(),
+        blocked_reported: row.text(17)?.to_string(),
+        tested: row.text(18)?.to_string(),
     })
 }
 

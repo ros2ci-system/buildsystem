@@ -10,6 +10,7 @@
 
 mod api;
 mod db;
+mod forge;
 mod gitrefs;
 mod repo;
 

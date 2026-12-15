@@ -1173,9 +1173,42 @@ ci-admin ci-cancel 2
   for each change, with every run it was part of. The data is
   `data/ci.json`, `data/ci/runs/<id>.json` and
   `data/ci/changes/<id>.json`, for the latest hundred runs.
-- **Not done yet:** runs that start by themselves when a pull request is
-  opened, links between pull requests read from their descriptions, and
-  results reported on the pull request. These come with a forge adapter.
+- **A forge adapter** makes runs start by themselves. `forges` lists the
+  forges: for each its `kind`, which is `github`, where its
+  repositories' addresses begin (`web`), where its API is (`api`), the
+  `token_file` its credential is in, and `poll_seconds`, 60 unless
+  given. A definition with `"automatic": true` has its repositories
+  watched through their forge: the coordinator lists their open pull
+  requests on that timer, and runs one a while after it is opened,
+  pushed to or marked ready. `settle_seconds` is that while: several
+  events close together make one run. `base_branches` names the
+  branches a pull request must be for; a draft is not run.
+- **The credential** is never a setting: the settings name its file. The
+  file is read each time it is used, and one that anyone but its owner
+  can read is refused. For GitHub it is a token that may set commit
+  statuses.
+- **Linked pull requests.** A line `Depends-On:` in a description names
+  another pull request, by its address, as `owner/repository#number`,
+  or as `#number` in the same repository. The link is two-way when both
+  have one author: the two are then one group, whichever names the
+  other, groups are whole chains, and a group has one run, reported on
+  every member. A link to another author's pull request is one-way: it
+  and its group are tested with the one that names it, and the result
+  is said on that one alone. Nothing starts when an edit leaves the
+  group and its commits as they were.
+- **What stops a run** is said on the pull request and on its page here:
+  a `Depends-On:` line that cannot be read, one that names a pull
+  request that was closed without being merged, is a draft, or is not
+  watched, two linked changes of one repository, or more than ten. One
+  that names a merged pull request is run without it.
+- **On the forge** each pull request a run reports on carries the run's
+  state under the name `ci`, with a link to the run's page when
+  `site_url` is set: pending when it is queued, then success, failure,
+  or error for a run that was cancelled. A run that another takes the
+  place of says no more.
+- **Not done yet:** approval before a first-time author's pull request is
+  run, commands in comments, webhooks, accepting another author's link,
+  and a credential that is the build system's own and not a person's.
 
 ## Testing
 
