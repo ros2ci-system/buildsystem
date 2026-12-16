@@ -504,6 +504,7 @@ impl Coordinator {
         self.queue_ci_members(
             definition,
             &members,
+            &[],
             reason,
             &caller.name,
             Some(caller.id),
@@ -512,11 +513,14 @@ impl Coordinator {
     }
 
     /// Records a run of changes at the commits given and queues a job
-    /// for each platform.
+    /// for each platform. `reports` names the members whose pull
+    /// requests are told how the run stands.
+    #[allow(clippy::too_many_arguments)]
     fn queue_ci_members(
         &self,
         definition: &Definition,
         members: &[Member],
+        reports: &[i64],
         reason: &str,
         requested_by: &str,
         token: Option<i64>,
@@ -532,9 +536,15 @@ impl Coordinator {
                 ])
             })
             .collect();
-        let recorded: Vec<(i64, String)> = members
+        let recorded: Vec<(i64, String, bool)> = members
             .iter()
-            .map(|member| (member.change, member.head.clone()))
+            .map(|member| {
+                (
+                    member.change,
+                    member.head.clone(),
+                    reports.contains(&member.change),
+                )
+            })
             .collect();
         let run = self.db.create_ci_run(
             &definition.name,
@@ -1330,9 +1340,8 @@ impl Coordinator {
                 1 => "its pull request was opened or changed".to_string(),
                 n => format!("{n} linked pull requests were opened or changed"),
             };
-            match self.queue_ci_members(definition, &queued, &reason, "CI", None, None) {
+            match self.queue_ci_members(definition, &queued, &ids, &reason, "CI", None, None) {
                 Ok(run) => {
-                    self.db.set_ci_run_reports(run, &ids).map_err(err)?;
                     self.db.settle_ci_changes(&ids, "", &tested).map_err(err)?;
                     eprintln!(
                         "ci: run {run} of {}: {} change(s), reported on {}",
@@ -1395,7 +1404,35 @@ impl Coordinator {
                 true => String::new(),
                 false => format!("{} {}", change.head, change.blocked),
             };
-            if change.dirty || said == change.blocked_reported {
+            if change.dirty {
+                // Something happened to it and its run has not started:
+                // the pull request says so at once, so that it never
+                // stands without a word while the settling time passes.
+                let waiting = format!("{} waiting", change.head);
+                if !change.draft && waiting != change.blocked_reported {
+                    if let Some(forge) = settings.forge_of(&change.repository) {
+                        let text = format!(
+                            "Waiting: a run starts once nothing has changed for {} seconds",
+                            settings.settle_seconds
+                        );
+                        if let Err(message) = forge.report(
+                            &self.forges,
+                            &change.repository,
+                            &change.head,
+                            Report::Pending,
+                            &text,
+                            "",
+                        ) {
+                            trouble.push(format!("reporting on change {}: {message}", change.id));
+                        }
+                    }
+                    self.db
+                        .set_ci_blocked_reported(change.id, &waiting)
+                        .map_err(err)?;
+                }
+                continue;
+            }
+            if said == change.blocked_reported {
                 continue;
             }
             if !said.is_empty() {

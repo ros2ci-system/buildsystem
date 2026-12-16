@@ -6761,8 +6761,19 @@ fn pull_requests_are_run_by_themselves_and_linked_ones_together() {
     assert_eq!(listed[0].2, names(&["a#1@a1"]));
     assert_eq!(listed[0].3, names(&["a#1@a1"]));
     assert_eq!(wait_for_status("o/a", "a1", "pending"), "Run 1 is going");
+    // It said so from the moment it was found, before the run started.
     assert_eq!(
-        hub.lock().unwrap().statuses[0].4,
+        statuses("o/a", "a1"),
+        [
+            (
+                "pending".to_string(),
+                "Waiting: a run starts once nothing has changed for 2 seconds".to_string()
+            ),
+            ("pending".to_string(), "Run 1 is going".to_string()),
+        ]
+    );
+    assert_eq!(
+        hub.lock().unwrap().statuses[1].4,
         "https://site.example.invalid/ci/run.html?id=1"
     );
 

@@ -1612,19 +1612,6 @@ impl Db {
         Ok(runs)
     }
 
-    /// Marks which members of a run it reports on.
-    pub fn set_ci_run_reports(&self, run: i64, changes: &[i64]) -> Result<(), Error> {
-        self.with(|c| {
-            for change in changes {
-                c.execute(
-                    "UPDATE ci_run_members SET reports = true WHERE run_id = $1 AND change_id = $2",
-                    &[run.into(), (*change).into()],
-                )?;
-            }
-            Ok(())
-        })
-    }
-
     /// A run that another takes the place of says no more on the forge.
     pub fn silence_ci_run(&self, run: i64) -> Result<(), Error> {
         self.with(|c| {
@@ -1684,8 +1671,8 @@ impl Db {
     }
 
     /// Records a run with its members, each at the commit it is tested
-    /// at, and the job of each platform, in one transaction. `queue`
-    /// queues the jobs and is given the run's number.
+    /// at and with whether the run's result is said on it, in one
+    /// transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn create_ci_run(
         &self,
@@ -1694,7 +1681,7 @@ impl Db {
         requested_by: &str,
         requested_by_token: Option<i64>,
         rerun_of: Option<i64>,
-        members: &[(i64, String)],
+        members: &[(i64, String, bool)],
     ) -> Result<i64, Error> {
         self.with(|c| {
             c.transaction(|c| {
@@ -1714,10 +1701,11 @@ impl Db {
                     .first()
                     .ok_or_else(no_row)?
                     .int(0)?;
-                for (change, head) in members {
+                for (change, head, reports) in members {
                     c.execute(
-                        "INSERT INTO ci_run_members (run_id, change_id, head) VALUES ($1, $2, $3)",
-                        &[id.into(), (*change).into(), head.into()],
+                        "INSERT INTO ci_run_members (run_id, change_id, head, reports)
+                         VALUES ($1, $2, $3, $4)",
+                        &[id.into(), (*change).into(), head.into(), (*reports).into()],
                     )?;
                 }
                 Ok(id)
